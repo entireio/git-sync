@@ -390,7 +390,8 @@ func (r *responseEndReader) fill() error {
 // forwards reads from the (optionally response-end-bounded) helper stdout and,
 // on Close, tears the process down: closing both pipes (which unblocks the body
 // writer if the consumer bailed mid-stream), then joining the body-copy error,
-// the process exit status, and any captured stderr.
+// the process exit status, and any captured stderr. Close does not wait for a
+// body copy still blocked reading the body.
 type helperRPCStream struct {
 	ctx     context.Context
 	resp    io.Reader
@@ -408,12 +409,30 @@ func (s *helperRPCStream) Read(p []byte) (int, error) {
 
 func (s *helperRPCStream) Close() error {
 	s.closeOnce.Do(func() {
-		_ = s.proc.closeStdin() //nolint:errcheck // unblocks the body writer; the copy goroutine reports a failed close through copyErr
+		stdinErr := s.proc.closeStdin()
 		closeOut := s.proc.stdout.Close()
-		copyErr := <-s.copyErr
 		waitErr := s.proc.wait()
 
+		// With stdin closed, a body copy that is writing fails at once, so
+		// one still running now that the helper has exited is, short of a
+		// goroutine not yet scheduled, blocked reading the body. That read
+		// lasts as long as the body's source stalls: a relayed pack comes
+		// from a source fetch, which its owner closes only after this Close
+		// returns. The helper is gone, so nothing the copy still reads can
+		// reach it. Leave the copy to finish when the body ends or is closed,
+		// as net/http leaves a request body's writer, instead of waiting.
+		var copyErr error
+		select {
+		case copyErr = <-s.copyErr:
+		default:
+		}
+
 		s.closeErr = errors.Join(copyErr, waitErr)
+		// The copy reports a failed stdin close too, unless it is still
+		// reading; report it once either way.
+		if stdinErr != nil && !errors.Is(s.closeErr, stdinErr) {
+			s.closeErr = errors.Join(stdinErr, s.closeErr)
+		}
 		if s.closeErr == nil && closeOut != nil && !errors.Is(closeOut, os.ErrClosed) {
 			s.closeErr = closeOut
 		}

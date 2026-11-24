@@ -12,8 +12,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
@@ -203,16 +203,22 @@ func TestHelperConn_PostRPC_V2_StripsResponseEnd(t *testing.T) {
 
 // gatedBody yields its request, then holds the body copy open until release is
 // closed, so a test can close the stream while the copy goroutine still runs.
-// After release it yields tail, if any, before it ends.
+// After release it yields tail, if any, before it ends. If gated is set, it is
+// closed once the copy has sent the request and waits on release.
 type gatedBody struct {
 	r       io.Reader
 	release chan struct{}
 	tail    []byte
+	gated   chan struct{}
 }
 
 func (g *gatedBody) Read(p []byte) (int, error) {
 	if n, err := g.r.Read(p); n > 0 || !errors.Is(err, io.EOF) {
 		return n, err
+	}
+	if g.gated != nil {
+		close(g.gated)
+		g.gated = nil
 	}
 	<-g.release
 	if len(g.tail) > 0 {
@@ -223,11 +229,45 @@ func (g *gatedBody) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
-// closeWhileBodyCopies reads a v2 fetch response to its end, then closes the
-// stream and releases body only once Close has closed the helper's stdin, so
-// the rest of the body copy always runs into Close's teardown. It returns
-// Close's error.
-func closeWhileBodyCopies(t *testing.T, body *gatedBody) error {
+// closeWithin closes rc and fails the test if Close is still waiting after 5s,
+// releasing body first so the copy goroutine does not stay blocked.
+func closeWithin(t *testing.T, rc io.Closer, body *gatedBody) error {
+	t.Helper()
+	closed := make(chan error, 1)
+	go func() { closed <- rc.Close() }()
+	select {
+	case err := <-closed:
+		return err
+	case <-time.After(5 * time.Second):
+		close(body.release)
+		t.Fatal("Close waited on a body copy blocked reading its body")
+		return nil
+	}
+}
+
+// bodyCopyErr releases body and returns what the stream's body copy reports
+// once the body ends.
+func bodyCopyErr(t *testing.T, rc io.ReadCloser, body *gatedBody) error {
+	t.Helper()
+	stream, ok := rc.(*helperRPCStream)
+	if !ok {
+		t.Fatalf("stream is %T, want *helperRPCStream", rc)
+	}
+	close(body.release)
+	select {
+	case err := <-stream.copyErr:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("body copy did not finish once its body ended")
+		return nil
+	}
+}
+
+// closeWhileBodyCopies reads a v2 fetch response to its end and closes the
+// stream while the body copy is blocked reading body. Only once Close has
+// returned does it release body, so the rest of the copy always runs into
+// Close's teardown. It returns Close's error and the copy's.
+func closeWhileBodyCopies(t *testing.T, body *gatedBody) (closeErr, copyErr error) {
 	t.Helper()
 	c := fakeHelperConn(t, "")
 	rc, err := c.PostRPCStreamBody(context.Background(), "git-upload-pack", body, true, "fetch")
@@ -237,57 +277,89 @@ func closeWhileBodyCopies(t *testing.T, body *gatedBody) error {
 	if _, err := io.ReadAll(rc); err != nil {
 		t.Fatalf("read response: %v", err)
 	}
-	stream, ok := rc.(*helperRPCStream)
-	if !ok {
-		t.Fatalf("stream is %T, want *helperRPCStream", rc)
-	}
-	stdin, ok := stream.proc.stdin.(syscall.Conn)
-	if !ok {
-		t.Fatalf("helper stdin %T is no syscall.Conn", stream.proc.stdin)
-	}
-	closed := make(chan error, 1)
-	go func() { closed <- rc.Close() }()
-	deadline := time.After(5 * time.Second)
-	for { // wait until Close has closed stdin, then let the body copy finish
-		raw, err := stdin.SyscallConn()
-		if err != nil || raw.Control(func(uintptr) {}) != nil {
-			break
-		}
-		select {
-		case <-deadline:
-			close(body.release)
-			t.Fatal("Close did not close the helper's stdin within 5s")
-		case <-time.After(time.Millisecond):
-		}
-	}
-	close(body.release)
-	return <-closed
+	closeErr = closeWithin(t, rc, body)
+	return closeErr, bodyCopyErr(t, rc, body)
 }
 
 // The stream's Close closes the helper's stdin to unblock the body copy, which
 // closes stdin as well once its body ends. The second close must not fail the
-// RPC: os/exec's StdinPipe returns the bare *os.File as of Go 1.27, so a second
-// close of the pipe reports os.ErrClosed. Before 1.27 StdinPipe wrapped the
-// file to absorb a second close, so this test catches the bug only on 1.27+,
-// which go.mod's toolchain line selects.
+// copy: os/exec's StdinPipe returns the bare *os.File as of Go 1.27, so a
+// second close of the pipe reports os.ErrClosed. Before 1.27 StdinPipe wrapped
+// the file to absorb a second close, so this test catches the bug only on
+// 1.27+, which go.mod's toolchain line selects.
 func TestHelperConn_PostRPC_CloseBeforeBodyEnds(t *testing.T) {
 	body := &gatedBody{r: strings.NewReader(FormatPktLine("command=fetch\n") + "0000"), release: make(chan struct{})}
-	if err := closeWhileBodyCopies(t, body); err != nil {
-		t.Fatalf("close: %v", err)
+	closeErr, copyErr := closeWhileBodyCopies(t, body)
+	if closeErr != nil {
+		t.Fatalf("close: %v", closeErr)
+	}
+	if copyErr != nil {
+		t.Fatalf("body copy: %v", copyErr)
 	}
 }
 
 // When the body still has bytes to send after Close has closed stdin, the
 // copy's write fails with os.ErrClosed. That is Close's own teardown, not a
-// failed RPC, so Close must not report it.
+// failed copy.
 func TestHelperConn_PostRPC_CloseBeforeBodySendsRest(t *testing.T) {
 	body := &gatedBody{
 		r:       strings.NewReader(FormatPktLine("command=fetch\n") + "0000"),
 		release: make(chan struct{}),
 		tail:    []byte(FormatPktLine("extra\n")),
 	}
-	if err := closeWhileBodyCopies(t, body); err != nil {
-		t.Fatalf("close: %v", err)
+	closeErr, copyErr := closeWhileBodyCopies(t, body)
+	if closeErr != nil {
+		t.Fatalf("close: %v", closeErr)
+	}
+	if copyErr != nil {
+		t.Fatalf("body copy: %v", copyErr)
+	}
+}
+
+// A relayed push streams a pack from a source fetch, and the pusher closes
+// that pack only after the push stream's Close returns. When the source
+// stalls and the pusher gives up, Close must return while the body copy is
+// still blocked reading the pack, or neither ever finishes.
+func TestHelperConn_PostRPC_ReceivePack_CloseDoesNotWaitForStalledPack(t *testing.T) {
+	c := fakeHelperConn(t, "")
+	body := &gatedBody{
+		r:       strings.NewReader(FormatPktLine("0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\x00report-status\n") + "0000PACK"),
+		release: make(chan struct{}),
+		gated:   make(chan struct{}),
+	}
+	gated := body.gated
+	rc, err := c.PostRPCStreamBody(context.Background(), "git-receive-pack", body, false, "push")
+	if err != nil {
+		t.Fatalf("PostRPCStreamBody: %v", err)
+	}
+	<-gated
+	// The helper answers only once the pack ends, so give up without reading,
+	// as a pusher does when its source fails. Close's error is the helper's
+	// exit on the closed pipes; only that it returns matters here.
+	_ = closeWithin(t, rc, body) //nolint:errcheck // see above
+	if err := bodyCopyErr(t, rc, body); err != nil {
+		t.Fatalf("body copy: %v", err)
+	}
+}
+
+// A body that fails before the helper answers still fails the RPC: the copy
+// reports its error before the helper even sees the request end.
+func TestHelperConn_PostRPC_ReceivePack_CloseReportsBodyError(t *testing.T) {
+	c := fakeHelperConn(t, "")
+	errSource := errors.New("source fetch failed")
+	body := io.MultiReader(
+		strings.NewReader(FormatPktLine("0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\x00report-status\n")+"0000"),
+		iotest.ErrReader(errSource),
+	)
+	rc, err := c.PostRPCStreamBody(context.Background(), "git-receive-pack", body, false, "push")
+	if err != nil {
+		t.Fatalf("PostRPCStreamBody: %v", err)
+	}
+	if _, err := io.ReadAll(rc); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if err := rc.Close(); !errors.Is(err, errSource) {
+		t.Fatalf("close: %v, want %v", err, errSource)
 	}
 }
 
