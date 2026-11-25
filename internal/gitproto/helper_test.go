@@ -249,13 +249,18 @@ func closeWithin(t *testing.T, rc io.Closer, body *gatedBody) error {
 // once the body ends.
 func bodyCopyErr(t *testing.T, rc io.ReadCloser, body *gatedBody) error {
 	t.Helper()
-	stream, ok := rc.(*helperRPCStream)
-	if !ok {
-		t.Fatalf("stream is %T, want *helperRPCStream", rc)
+	var copyErr <-chan error
+	switch stream := rc.(type) {
+	case *helperRPCStream:
+		copyErr = stream.copyErr
+	case *sshRPCStream:
+		copyErr = stream.copyErr
+	default:
+		t.Fatalf("stream is %T, want a helper or SSH RPC stream", rc)
 	}
 	close(body.release)
 	select {
-	case err := <-stream.copyErr:
+	case err := <-copyErr:
 		return err
 	case <-time.After(5 * time.Second):
 		t.Fatal("body copy did not finish once its body ended")

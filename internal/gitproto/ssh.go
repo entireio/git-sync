@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"entire.io/entire/git-sync/internal/sanitize"
 )
@@ -117,7 +118,14 @@ func (c *SSHConn) PostRPCStreamBody(ctx context.Context, service string, body io
 	copyErr := make(chan error, 1)
 	go func() {
 		_, err := io.Copy(cmd.Stdin, body)
-		closeErr := cmd.Stdin.Close()
+		// This goroutine closes stdin only below, so a write that found stdin
+		// already closed ran into Close's teardown: the consumer is done with
+		// the response, and the unsent rest of the body is not an error.
+		if errors.Is(err, os.ErrClosed) && cmd.stdinClosed.Load() {
+			err = nil
+		}
+		// Close may have closed stdin already; closeStdin closes it once.
+		closeErr := cmd.closeStdin()
 		if err != nil {
 			copyErr <- err
 			return
@@ -125,11 +133,12 @@ func (c *SSHConn) PostRPCStreamBody(ctx context.Context, service string, body io
 		copyErr <- closeErr
 	}()
 	return &sshRPCStream{
-		ctx:     ctx,
-		stdout:  stdout,
-		wait:    cmd.wait,
-		copyErr: copyErr,
-		stderr:  stderr,
+		ctx:        ctx,
+		stdout:     stdout,
+		closeStdin: cmd.closeStdin,
+		wait:       cmd.wait,
+		copyErr:    copyErr,
+		stderr:     stderr,
 	}, nil
 }
 
@@ -255,6 +264,23 @@ type sshCommand struct {
 	Stdin  io.WriteCloser
 	Stdout io.ReadCloser
 	waitFn func() error
+
+	stdinOnce   sync.Once
+	stdinErr    error       // the one close's error, for every closeStdin caller
+	stdinClosed atomic.Bool // set before stdin is closed
+}
+
+// closeStdin closes ssh's stdin once, for an RPC's body copy and its stream's
+// Close alike. Every caller gets that close's error, so a failed close is not
+// lost to whichever caller came first.
+func (c *sshCommand) closeStdin() error {
+	c.stdinOnce.Do(func() {
+		c.stdinClosed.Store(true)
+		if err := c.Stdin.Close(); err != nil {
+			c.stdinErr = fmt.Errorf("close ssh stdin: %w", err)
+		}
+	})
+	return c.stdinErr
 }
 
 func (c *sshCommand) wait() error {
@@ -323,11 +349,12 @@ func looksLikePktlineHeader(header []byte) bool {
 }
 
 type sshRPCStream struct {
-	ctx     context.Context
-	stdout  io.ReadCloser
-	wait    func() error
-	copyErr <-chan error
-	stderr  *sshCommandError
+	ctx        context.Context
+	stdout     io.ReadCloser
+	closeStdin func() error
+	wait       func() error
+	copyErr    <-chan error
+	stderr     *sshCommandError
 
 	waitOnce sync.Once
 	waitErr  error
@@ -343,11 +370,36 @@ func (s *sshRPCStream) Read(p []byte) (int, error) {
 	return n, err //nolint:wrapcheck // io.Reader contract requires forwarding EOF and stream errors as-is
 }
 
+// Close tears the RPC down: it closes ssh's stdin, which ends the request and
+// unblocks a body copy that is writing, and its stdout, then waits for ssh to
+// exit. It does not wait for a body copy still blocked reading the body.
 func (s *sshRPCStream) Close() error {
+	var stdinErr error
+	if s.closeStdin != nil {
+		stdinErr = s.closeStdin()
+	}
 	closeErr := s.stdout.Close()
 	s.waitOnce.Do(func() {
-		copyErr := <-s.copyErr
-		s.waitErr = errors.Join(copyErr, s.stderr.wrap(s.wait()))
+		waitErr := s.stderr.wrap(s.wait())
+		// With stdin closed, a body copy that is writing fails at once, so
+		// one still running now that ssh has exited is, short of a goroutine
+		// not yet scheduled, blocked reading the body. That read lasts as
+		// long as the body's source stalls: a relayed pack comes from a
+		// source fetch, which its owner closes only after this Close returns.
+		// ssh is gone, so nothing the copy still reads can reach the remote.
+		// Leave the copy to finish when the body ends or is closed, as
+		// net/http leaves a request body's writer, instead of waiting.
+		var copyErr error
+		select {
+		case copyErr = <-s.copyErr:
+		default:
+		}
+		s.waitErr = errors.Join(copyErr, waitErr)
+		// The copy reports a failed stdin close too, unless it is still
+		// reading; report it once either way.
+		if stdinErr != nil && !errors.Is(s.waitErr, stdinErr) {
+			s.waitErr = errors.Join(stdinErr, s.waitErr)
+		}
 		// Cancellation kills ssh, so the body copy usually fails with EPIPE;
 		// report the cancellation, not just the broken pipe.
 		if s.ctx != nil && s.ctx.Err() != nil {
