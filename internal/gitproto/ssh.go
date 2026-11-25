@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"entire.io/entire/git-sync/internal/sanitize"
 )
@@ -115,29 +114,12 @@ func (c *SSHConn) PostRPCStreamBody(ctx context.Context, service string, body io
 		}
 		return nil, fmt.Errorf("%s advertisement: %w", service, errors.Join(stderr.wrap(err), waitErr))
 	}
-	copyErr := make(chan error, 1)
-	go func() {
-		_, err := io.Copy(cmd.Stdin, body)
-		// This goroutine closes stdin only below, so a write that found stdin
-		// already closed ran into Close's teardown: the consumer is done with
-		// the response, and the unsent rest of the body is not an error.
-		if errors.Is(err, os.ErrClosed) && cmd.stdinClosed.Load() {
-			err = nil
-		}
-		// Close may have closed stdin already; closeStdin closes it once.
-		closeErr := cmd.closeStdin()
-		if err != nil {
-			copyErr <- err
-			return
-		}
-		copyErr <- closeErr
-	}()
 	return &sshRPCStream{
 		ctx:        ctx,
 		stdout:     stdout,
 		closeStdin: cmd.closeStdin,
 		wait:       cmd.wait,
-		copyErr:    copyErr,
+		body:       startRequestBody(cmd.Stdin, cmd.closeStdin, body),
 		stderr:     stderr,
 	}, nil
 }
@@ -265,9 +247,8 @@ type sshCommand struct {
 	Stdout io.ReadCloser
 	waitFn func() error
 
-	stdinOnce   sync.Once
-	stdinErr    error       // the one close's error, for every closeStdin caller
-	stdinClosed atomic.Bool // set before stdin is closed
+	stdinOnce sync.Once
+	stdinErr  error // the one close's error, for every closeStdin caller
 }
 
 // closeStdin closes ssh's stdin once, for an RPC's body copy and its stream's
@@ -275,7 +256,6 @@ type sshCommand struct {
 // lost to whichever caller came first.
 func (c *sshCommand) closeStdin() error {
 	c.stdinOnce.Do(func() {
-		c.stdinClosed.Store(true)
 		if err := c.Stdin.Close(); err != nil {
 			c.stdinErr = fmt.Errorf("close ssh stdin: %w", err)
 		}
@@ -353,11 +333,12 @@ type sshRPCStream struct {
 	stdout     io.ReadCloser
 	closeStdin func() error
 	wait       func() error
-	copyErr    <-chan error
+	body       *requestBody
 	stderr     *sshCommandError
 
-	waitOnce sync.Once
-	waitErr  error
+	waitOnce    sync.Once
+	closeOutErr error
+	waitErr     error
 }
 
 type bufferedReadCloser struct {
@@ -374,29 +355,20 @@ func (s *sshRPCStream) Read(p []byte) (int, error) {
 // unblocks a body copy that is writing, and its stdout, then waits for ssh to
 // exit. It does not wait for a body copy still blocked reading the body.
 func (s *sshRPCStream) Close() error {
-	var stdinErr error
-	if s.closeStdin != nil {
-		stdinErr = s.closeStdin()
-	}
-	closeErr := s.stdout.Close()
 	s.waitOnce.Do(func() {
+		// A copy stalled reading the body is left to finish on its own; see
+		// requestBody.
+		stalled := s.body.stop()
+		stdinErr := s.closeStdin()
+		s.closeOutErr = s.stdout.Close()
 		waitErr := s.stderr.wrap(s.wait())
-		// With stdin closed, a body copy that is writing fails at once, so
-		// one still running now that ssh has exited is, short of a goroutine
-		// not yet scheduled, blocked reading the body. That read lasts as
-		// long as the body's source stalls: a relayed pack comes from a
-		// source fetch, which its owner closes only after this Close returns.
-		// ssh is gone, so nothing the copy still reads can reach the remote.
-		// Leave the copy to finish when the body ends or is closed, as
-		// net/http leaves a request body's writer, instead of waiting.
 		var copyErr error
-		select {
-		case copyErr = <-s.copyErr:
-		default:
+		if !stalled {
+			copyErr = s.body.wait()
 		}
 		s.waitErr = errors.Join(copyErr, waitErr)
-		// The copy reports a failed stdin close too, unless it is still
-		// reading; report it once either way.
+		// The copy reports a failed stdin close too, unless it is stalled;
+		// report it once either way.
 		if stdinErr != nil && !errors.Is(s.waitErr, stdinErr) {
 			s.waitErr = errors.Join(stdinErr, s.waitErr)
 		}
@@ -406,7 +378,7 @@ func (s *sshRPCStream) Close() error {
 			s.waitErr = errors.Join(s.ctx.Err(), s.waitErr)
 		}
 	})
-	return errors.Join(closeErr, s.waitErr)
+	return errors.Join(s.closeOutErr, s.waitErr)
 }
 
 type sshCommandError struct {

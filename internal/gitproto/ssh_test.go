@@ -568,7 +568,7 @@ func TestSSHRPCStreamCloseReportsContextOverCopyError(t *testing.T) {
 		stdout:     closeReaderFunc(func() error { return nil }),
 		closeStdin: func() error { return nil },
 		wait:       func() error { return errors.New("signal: killed") },
-		copyErr:    copyErr,
+		body:       &requestBody{result: copyErr},
 		stderr:     &sshCommandError{},
 	}
 	if err := stream.Close(); !errors.Is(err, context.Canceled) {
