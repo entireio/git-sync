@@ -1,0 +1,27 @@
+bump go-git to latest from main, same for sha1cd.
+
+revisit recent changes that may remove the need of some of the previous adhoc changes (e.g. object format on pushes for sha256 repos)
+
+---
+
+<task-notification>
+<task-id>b7g56gwxp</task-id>
+<tool-use-id>toolu_01SHeHXrtPZx8anbhp5phPvX</tool-use-id>
+<output-file>/tmp/claude-1000/-home-coder-git-entireio-git-sync/49539e0b-68dd-4cbf-8179-e1adae3e86ca/tasks/b7g56gwxp.output</output-file>
+<status>completed</status>
+<summary>Background command "cd /tmp/claude-1000/-home-coder-git-entireio-git-sync/49539e0b-68dd-4cbf-8179-e1adae3e86ca/scratchpad/tmp.xPmW4dnuvQ/go-git &amp;&amp; git log --oneline -S'Commands execute even when report-status is not requested' | cat; git merge-base --is-ancestor $(git log --format=%h -1 -S'Commands execute even when report-status is not requested') bbee1d214130 &amp;&amp; echo "already in old pin"; cd ~/git/entireio/git-sync &amp;&amp; grep -n 'receivePackNoReportStatus\|func (s \*.*) applyReceivePackBody' internal/syncer/*.go" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+fix it in go-git use ~/git/go-git/go-git
+
+create meaningful branch names for both
+
+---
+
+go ahead
+
+---
+
+go ahead
