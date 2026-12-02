@@ -182,6 +182,22 @@ func TestHelperConn_RequestInfoRefs_V2Advertisement(t *testing.T) {
 	}
 }
 
+func TestHelperConn_RequestInfoRefs_RejectsV1UploadPack(t *testing.T) {
+	t.Parallel()
+	ep, err := url.Parse("entire://example.test/repo")
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	c := NewHelperConn("/nonexistent/git-remote-entire", ep, ep.String(), "source")
+	_, err = c.RequestInfoRefs(context.Background(), "git-upload-pack", "")
+	if err == nil {
+		t.Fatal("expected an error for a v1 upload-pack request")
+	}
+	if !strings.Contains(err.Error(), "protocol v2") {
+		t.Fatalf("error = %v, want it to say the helper needs protocol v2", err)
+	}
+}
+
 func TestHelperConn_PostRPC_V2_StripsResponseEnd(t *testing.T) {
 	c := fakeHelperConn(t, "")
 	rc, err := c.PostRPCStreamBody(context.Background(), "git-upload-pack",

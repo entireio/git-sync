@@ -29,7 +29,7 @@ converted object converts back to its SHA1 original byte for byte.
 The source is an HTTP(S) URL or a URL whose scheme has a git remote helper
 named git-remote-<scheme> on PATH, such as entire:// with git-remote-entire.
 The helper handles authentication, so the --source-* auth flags do not apply
-to it. SSH sources are not supported.
+to it, and --protocol v1 is refused for it. SSH sources are not supported.
 
 All branches and tags on the source are always converted, so the opt-in
 --rewrite-messages never strands a cross-branch reference. Pass

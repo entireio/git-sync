@@ -49,6 +49,7 @@ git-sync convert-sha256 \
 
 The helper handles authentication, so `--source-token` and the other
 source auth flags, and `--source-follow-info-refs-redirect`, do not apply.
+Helper sources are fetched over protocol v2, so `--protocol v1` is refused.
 See [Remote-helper schemes](usage.md#remote-helper-schemes). SSH sources are
 not supported.
 

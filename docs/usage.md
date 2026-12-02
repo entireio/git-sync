@@ -167,7 +167,8 @@ This requires `git-remote-entire` (installed by the Entire CLI) on `PATH`.
 Authentication — including the Entire context model and OAuth token refresh —
 is handled entirely by the helper, so no `--target-token` is needed when you're
 already logged in via the CLI. Both fetch (upload-pack, protocol v2) and push
-(receive-pack) work through the helper.
+(receive-pack) work through the helper. Fetches through a helper are v2 only,
+so `--protocol v1` is refused for a helper source.
 
 `http`/`https`/`ssh` are never routed to a helper: `git-sync` always uses its
 own optimized transports for those, even though `git` ships
