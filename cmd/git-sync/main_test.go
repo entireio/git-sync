@@ -671,24 +671,34 @@ func TestRun_Fetch_SourceFollowInfoRefsRedirectFlag(t *testing.T) {
 	}
 }
 
-// A scheme-relative URL with an absolute URL in its query is rejected by
-// go-git with a plain error that quotes the whole input. Neither the
-// command output nor the error that main writes to stderr may carry the
-// credentials from the URL's userinfo.
-func TestRun_MalformedSourceURLDoesNotLeakCredentials(t *testing.T) {
+// Neither the command output nor the error that main writes to stderr may
+// carry the credentials from a URL's userinfo, whichever check rejects it.
+func TestRun_RejectedURLDoesNotLeakCredentials(t *testing.T) {
 	const secret = "s3cr3t-token-value"
-	sourceURL := "//user:" + secret + "@example.invalid/repo.git?next=https://example.invalid/"
+	// go-git rejects a scheme-relative URL with an absolute URL in its query
+	// with a plain error that quotes the whole input.
+	malformedURL := "//user:" + secret + "@example.invalid/repo.git?next=https://example.invalid/"
+	sshURL := "ssh://user:" + secret + "@example.invalid/repo.git"
+	helperURL := "entire://user:" + secret + "@example.invalid/repo.git"
+	httpsURL := "https://user:" + secret + "@example.invalid/repo.git"
 	const targetURL = "http://127.0.0.1:1/target.git"
+	const otherURL = "http://127.0.0.1:1/other.git"
 
 	tests := []struct {
 		name string
 		args []string
 	}{
-		{name: "convert-sha256", args: []string{"convert-sha256", sourceURL, filepath.Join(t.TempDir(), "out")}},
-		{name: "sync", args: []string{"sync", sourceURL, targetURL}},
-		{name: "replicate", args: []string{modeReplicate, sourceURL, targetURL}},
-		{name: "fetch", args: []string{"fetch", sourceURL}},
-		{name: "probe", args: []string{"probe", sourceURL}},
+		{name: "malformed source convert-sha256", args: []string{"convert-sha256", malformedURL, filepath.Join(t.TempDir(), "out")}},
+		{name: "malformed source sync", args: []string{"sync", malformedURL, targetURL}},
+		{name: "malformed source replicate", args: []string{modeReplicate, malformedURL, targetURL}},
+		{name: "malformed source fetch", args: []string{"fetch", malformedURL}},
+		{name: "malformed source probe", args: []string{"probe", malformedURL}},
+		{name: "same ssh endpoint sync", args: []string{"sync", sshURL, sshURL}},
+		{name: "same helper endpoint replicate", args: []string{modeReplicate, helperURL, helperURL}},
+		{name: "same helper endpoint plan", args: []string{"plan", helperURL, helperURL}},
+		{name: "same helper endpoint bootstrap", args: []string{"bootstrap", helperURL, helperURL}},
+		{name: "extra positional sync", args: []string{"sync", "--source-url", targetURL, "--target-url", otherURL, httpsURL}},
+		{name: "extra positional convert-sha256", args: []string{"convert-sha256", "--source-url", targetURL, "--target-dir", t.TempDir(), httpsURL}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
