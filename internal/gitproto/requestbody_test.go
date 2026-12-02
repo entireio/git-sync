@@ -3,7 +3,6 @@ package gitproto
 import (
 	"errors"
 	"io"
-	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -60,10 +59,9 @@ func TestRequestBodyKeepsErrorNotYetPublished(t *testing.T) {
 // A copy blocked inside a body read is stalled: Close must not wait for it.
 // The copy still publishes once the body ends.
 func TestRequestBodyLeavesStalledReadPending(t *testing.T) {
-	body := &gatedBody{r: strings.NewReader("request"), release: make(chan struct{}), gated: make(chan struct{})}
-	gated := body.gated
+	body := newGatedBody("request", "")
 	b := startRequestBody(io.Discard, func() error { return nil }, body)
-	<-gated
+	<-body.gated
 
 	if !b.stop() {
 		close(body.release)
@@ -102,7 +100,7 @@ func (w *gatedWriter) Write(p []byte) (int, error) {
 func TestRequestBodyStopsBeforeNextRead(t *testing.T) {
 	w := &gatedWriter{entered: make(chan struct{}), release: make(chan struct{})}
 	// After "request" the body stalls for good.
-	body := &gatedBody{r: strings.NewReader("request"), release: make(chan struct{})}
+	body := newGatedBody("request", "")
 	defer close(body.release)
 	b := startRequestBody(w, func() error { return nil }, body)
 	<-w.entered // the copy is writing, not reading

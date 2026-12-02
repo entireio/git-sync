@@ -595,13 +595,11 @@ func TestSSHConnPostRPCStreamBodyCloseDoesNotWaitForStalledBody(t *testing.T) {
 	// Like receive-pack: answer only once the request ends.
 	script := writeSSHShim(t, "printf '0000'\ncat >/dev/null\nprintf 'response'")
 	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
-	body := &gatedBody{r: strings.NewReader("request"), release: make(chan struct{}), gated: make(chan struct{})}
-	gated := body.gated
+	body := newGatedBody("request", "")
 	reader, err := conn.PostRPCStreamBody(t.Context(), "git-receive-pack", body, false, "push")
 	if err != nil {
 		t.Fatalf("PostRPCStreamBody: %v", err)
 	}
-	<-gated
 	// Give up without reading, as a pusher does when its source fails.
 	// Close's error is ssh's exit on the closed pipes; only that it returns
 	// matters here.
@@ -618,7 +616,7 @@ func TestSSHConnPostRPCStreamBodyCloseBeforeBodySendsRest(t *testing.T) {
 	// Like v2 upload-pack: answer once the request is read, then exit.
 	script := writeSSHShim(t, "printf '0000'\nhead -c 7 >/dev/null\nprintf 'response'")
 	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
-	body := &gatedBody{r: strings.NewReader("request"), release: make(chan struct{}), tail: []byte("extra")}
+	body := newGatedBody("request", "extra")
 	reader, err := conn.PostRPCStreamBody(t.Context(), "git-upload-pack", body, false, "fetch")
 	if err != nil {
 		t.Fatalf("PostRPCStreamBody: %v", err)

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -202,24 +203,31 @@ func TestHelperConn_PostRPC_V2_StripsResponseEnd(t *testing.T) {
 }
 
 // gatedBody yields its request, then holds the body copy open until release is
-// closed, so a test can close the stream while the copy goroutine still runs.
-// After release it yields tail, if any, before it ends. If gated is set, it is
-// closed once the copy has sent the request and waits on release.
+// closed, so a test can close the stream while the copy goroutine is blocked
+// reading it. gated is closed once the copy has read the request and waits on
+// release. After release it yields tail, if any, before it ends.
 type gatedBody struct {
-	r       io.Reader
-	release chan struct{}
-	tail    []byte
-	gated   chan struct{}
+	r        io.Reader
+	tail     []byte
+	release  chan struct{}
+	gated    chan struct{}
+	gateOnce sync.Once
+}
+
+func newGatedBody(request, tail string) *gatedBody {
+	return &gatedBody{
+		r:       strings.NewReader(request),
+		tail:    []byte(tail),
+		release: make(chan struct{}),
+		gated:   make(chan struct{}),
+	}
 }
 
 func (g *gatedBody) Read(p []byte) (int, error) {
 	if n, err := g.r.Read(p); n > 0 || !errors.Is(err, io.EOF) {
 		return n, err
 	}
-	if g.gated != nil {
-		close(g.gated)
-		g.gated = nil
-	}
+	g.gateOnce.Do(func() { close(g.gated) })
 	<-g.release
 	if len(g.tail) > 0 {
 		n := copy(p, g.tail)
@@ -231,8 +239,17 @@ func (g *gatedBody) Read(p []byte) (int, error) {
 
 // closeWithin closes rc and fails the test if Close is still waiting after 5s,
 // releasing body first so the copy goroutine does not stay blocked.
+//
+// It closes rc only once the copy is blocked on body, so Close always finds
+// the copy stalled and leaves its result for bodyCopyErr. A Close that ran
+// before the copy reached body would take that result itself.
 func closeWithin(t *testing.T, rc io.Closer, body *gatedBody) error {
 	t.Helper()
+	select {
+	case <-body.gated:
+	case <-time.After(5 * time.Second):
+		t.Fatal("body copy never reached the end of its request")
+	}
 	closed := make(chan error, 1)
 	go func() { closed <- rc.Close() }()
 	select {
@@ -293,7 +310,7 @@ func closeWhileBodyCopies(t *testing.T, body *gatedBody) (closeErr, copyErr erro
 // the file to absorb a second close, so this test catches the bug only on
 // 1.27+, which go.mod's toolchain line selects.
 func TestHelperConn_PostRPC_CloseBeforeBodyEnds(t *testing.T) {
-	body := &gatedBody{r: strings.NewReader(FormatPktLine("command=fetch\n") + "0000"), release: make(chan struct{})}
+	body := newGatedBody(FormatPktLine("command=fetch\n")+"0000", "")
 	closeErr, copyErr := closeWhileBodyCopies(t, body)
 	if closeErr != nil {
 		t.Fatalf("close: %v", closeErr)
@@ -307,11 +324,7 @@ func TestHelperConn_PostRPC_CloseBeforeBodyEnds(t *testing.T) {
 // copy's write fails with os.ErrClosed. That is Close's own teardown, not a
 // failed copy.
 func TestHelperConn_PostRPC_CloseBeforeBodySendsRest(t *testing.T) {
-	body := &gatedBody{
-		r:       strings.NewReader(FormatPktLine("command=fetch\n") + "0000"),
-		release: make(chan struct{}),
-		tail:    []byte(FormatPktLine("extra\n")),
-	}
+	body := newGatedBody(FormatPktLine("command=fetch\n")+"0000", FormatPktLine("extra\n"))
 	closeErr, copyErr := closeWhileBodyCopies(t, body)
 	if closeErr != nil {
 		t.Fatalf("close: %v", closeErr)
@@ -327,17 +340,11 @@ func TestHelperConn_PostRPC_CloseBeforeBodySendsRest(t *testing.T) {
 // still blocked reading the pack, or neither ever finishes.
 func TestHelperConn_PostRPC_ReceivePack_CloseDoesNotWaitForStalledPack(t *testing.T) {
 	c := fakeHelperConn(t, "")
-	body := &gatedBody{
-		r:       strings.NewReader(FormatPktLine("0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\x00report-status\n") + "0000PACK"),
-		release: make(chan struct{}),
-		gated:   make(chan struct{}),
-	}
-	gated := body.gated
+	body := newGatedBody(FormatPktLine("0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/main\x00report-status\n")+"0000PACK", "")
 	rc, err := c.PostRPCStreamBody(context.Background(), "git-receive-pack", body, false, "push")
 	if err != nil {
 		t.Fatalf("PostRPCStreamBody: %v", err)
 	}
-	<-gated
 	// The helper answers only once the pack ends, so give up without reading,
 	// as a pusher does when its source fails. Close's error is the helper's
 	// exit on the closed pipes; only that it returns matters here.
