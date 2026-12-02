@@ -1,0 +1,9 @@
+continue
+
+---
+
+newSourceConn only treats ssh and git+ssh as SSH, after url.Parse rather than git-style URL parsing. A normal SCP-style source such as git@host:path.git has an empty scheme, misses the new SSH error, and fails with a broken helper-not-found message naming git-remote- and ://. Sync already classifies that form as SSH.
+
+---
+
+go ahead
