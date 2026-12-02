@@ -19,12 +19,17 @@ func newConvertSHA256Cmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "convert-sha256 [flags] <source-url> <target-dir>",
 		Short: "One-off SHA1 → SHA256 conversion of a remote repo into a local bare repo",
-		Long: `convert-sha256 fetches a pack from a SHA1 HTTP source and writes a new
+		Long: `convert-sha256 fetches a pack from a SHA1 source and writes a new
 SHA256 bare repository on disk at <target-dir>. Every reachable object is
 re-hashed under SHA256 and tree/commit/tag references are rewritten, as
 git converts objects for extensions.compatObjectFormat: commit gpgsig and
 gpgsig-sha256 headers are kept, mergetag headers are converted, and every
 converted object converts back to its SHA1 original byte for byte.
+
+The source is an HTTP(S) URL or a URL whose scheme has a git remote helper
+named git-remote-<scheme> on PATH, such as entire:// with git-remote-entire.
+The helper handles authentication, so the --source-* auth flags do not apply
+to it. SSH sources are not supported.
 
 All branches and tags on the source are always converted, so the opt-in
 --rewrite-messages never strands a cross-branch reference. Pass

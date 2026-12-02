@@ -28,6 +28,7 @@ import (
 	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/storage/memory"
 
+	"entire.io/entire/git-sync/internal/gitproto"
 	"entire.io/entire/git-sync/internal/planner"
 	"entire.io/entire/git-sync/internal/translate"
 )
@@ -1823,5 +1824,138 @@ func TestPickHEAD(t *testing.T) {
 				t.Fatalf("pickHEAD = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestNewSourceConn swaps gitproto.RemoteHelperLookPath, so it cannot run in
+// parallel with other tests that resolve remote helpers.
+func TestNewSourceConn(t *testing.T) {
+	// Helpers for ssh, file and the SCP-style host must not divert SSH or
+	// local sources from being refused.
+	helpers := map[string]string{
+		"entire":  "/opt/bin/git-remote-entire",
+		"ssh":     "/opt/bin/git-remote-ssh",
+		"file":    "/opt/bin/git-remote-file",
+		"example": "/opt/bin/git-remote-example",
+	}
+	prev := gitproto.RemoteHelperLookPath
+	gitproto.RemoteHelperLookPath = func(scheme string) (string, bool) {
+		path, ok := helpers[scheme]
+		return path, ok
+	}
+	t.Cleanup(func() { gitproto.RemoteHelperLookPath = prev })
+
+	tests := []struct {
+		name       string
+		sourceURL  string
+		wantHelper string
+		wantHTTP   bool
+		wantErr    string
+	}{
+		{name: "https", sourceURL: "https://example.com/org/repo.git", wantHTTP: true},
+		{name: "http", sourceURL: "http://example.com/org/repo.git", wantHTTP: true},
+		{name: "entire helper", sourceURL: "entire://example.com/org/repo", wantHelper: "/opt/bin/git-remote-entire"},
+		{name: "scheme without helper", sourceURL: "foo://example.com/org/repo", wantErr: "git-remote-foo"},
+		{name: "ssh", sourceURL: "ssh://git@example.com/org/repo.git", wantErr: "SSH sources are not supported"},
+		{name: "scp-style ssh with user", sourceURL: "git@example.com:org/repo.git", wantErr: "SSH sources are not supported"},
+		{name: "scp-style ssh without user", sourceURL: "example:org/repo.git", wantErr: "SSH sources are not supported"},
+		{name: "local path", sourceURL: "/srv/git/repo.git", wantErr: "local sources are not supported"},
+		{name: "file url", sourceURL: "file:///srv/git/repo.git", wantErr: "local sources are not supported"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := newSourceConn(Request{SourceURL: tt.sourceURL})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("newSourceConn(%q) error = %v, want one naming %q", tt.sourceURL, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("newSourceConn(%q): %v", tt.sourceURL, err)
+			}
+			switch c := conn.(type) {
+			case *gitproto.HTTPConn:
+				if !tt.wantHTTP {
+					t.Fatalf("newSourceConn(%q) = HTTP connection, want helper %q", tt.sourceURL, tt.wantHelper)
+				}
+			case *gitproto.HelperConn:
+				if c.HelperPath != tt.wantHelper {
+					t.Fatalf("helper path = %q, want %q", c.HelperPath, tt.wantHelper)
+				}
+				if c.RawURL != tt.sourceURL {
+					t.Fatalf("helper URL = %q, want the URL as given, %q", c.RawURL, tt.sourceURL)
+				}
+			default:
+				t.Fatalf("newSourceConn(%q) = %T", tt.sourceURL, conn)
+			}
+		})
+	}
+}
+
+// TestRun_RemoteHelper converts a source reached through a git remote helper.
+// git's own git-remote-http stands in for git-remote-entire: both speak
+// stateless-connect, which is all HelperConn relies on. The stand-in is told
+// the git http-backend URL, and the entire:// URL it is also handed is
+// ignored. It swaps gitproto.RemoteHelperLookPath, so it does not run in
+// parallel.
+func TestRun_RemoteHelper(t *testing.T) {
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skipf("set %s=1 to run the convert-sha256 git-http-backend integration test", gitHTTPBackendEnv)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git binary not available: %v", err)
+	}
+
+	root := t.TempDir()
+	srcBare := filepath.Join(root, "source.git")
+	worktree := filepath.Join(root, "work")
+	dstDir := filepath.Join(root, "target.git")
+
+	mustGit(t, root, "init", "--bare", srcBare)
+	mustGit(t, root, "init", "-b", "main", worktree)
+	mustGit(t, worktree, "config", "user.name", "convert-sha256 test")
+	mustGit(t, worktree, "config", "user.email", "test@example.com")
+	mustWrite(t, filepath.Join(worktree, "README"), "hello\n")
+	mustGit(t, worktree, "add", "README")
+	mustGit(t, worktree, "commit", "-m", "initial")
+	mustGit(t, worktree, "tag", "-a", "v1", "-m", "first tag")
+	mustGit(t, worktree, "remote", "add", "origin", srcBare)
+	mustGit(t, worktree, "push", "origin", "HEAD:refs/heads/main", "v1")
+
+	srv := newCGIBackend(t, gitBin, root)
+	defer srv.Close()
+
+	helper := filepath.Join(root, "git-remote-entire")
+	script := fmt.Sprintf("#!/bin/sh\nexec %q remote-http \"$1\" %q\n", gitBin, srv.URL+"/source.git")
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+	prev := gitproto.RemoteHelperLookPath
+	gitproto.RemoteHelperLookPath = func(scheme string) (string, bool) {
+		return helper, scheme == "entire"
+	}
+	t.Cleanup(func() { gitproto.RemoteHelperLookPath = prev })
+
+	res, err := Run(context.Background(), Request{
+		SourceURL: "entire://example.test/org/source",
+		TargetDir: dstDir,
+		Check:     true,
+		Out:       io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("convert-sha256 run: %v", err)
+	}
+	if res.RefsConverted != 2 {
+		t.Errorf("refs converted = %d, want 2 (main + v1)", res.RefsConverted)
+	}
+	for _, c := range res.Checks {
+		if !c.OK {
+			t.Errorf("check %s failed: %s", c.Name, c.Detail)
+		}
+	}
+	if got := strings.TrimSpace(mustGitOutput(t, dstDir, "log", "-1", "--format=%s", "refs/heads/main")); got != "initial" {
+		t.Errorf("converted main tip subject = %q, want %q", got, "initial")
 	}
 }
