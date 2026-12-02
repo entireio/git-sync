@@ -1,0 +1,11 @@
+<pasted_content id="55e2">
+### Medium finding
+
+**Location:** `cmd/git-sync/internal/sha256convert/sha256convert.go:950`
+
+A malformed source URL can expose embedded credentials in CI logs. When a scheme-relative source URL contains an absolute URL in its query, go-git returns a plain error that includes the entire input. `redact.URLError` only unwraps `*url.Error`, so the CLI prints the original URL to stderr, including any credentials in its userinfo. I confirmed the full input reached stderr using a credential-free URL. Return a generic parse error for this path and add a CLI regression test that checks a dummy credential is absent from both stdout and stderr.
+</pasted_content id="55e2">
+
+---
+
+go ahead
