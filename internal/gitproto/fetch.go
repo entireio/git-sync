@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
+	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp/sideband"
@@ -541,7 +542,7 @@ func fetchToStoreV1(
 	if decErr := srvResp.Decode(buffered); decErr != nil {
 		return fmt.Errorf("decode server response: %w", decErr)
 	}
-	if drainErr := drainTrailingNAKs(buffered); drainErr != nil {
+	if drainErr := drainTrailingAcks(buffered); drainErr != nil {
 		return fmt.Errorf("drain server response: %w", drainErr)
 	}
 	sbReader := buildSidebandReader(caps, buffered, progressSink(verbose, "source: ", conn.ProgressWriter()))
@@ -575,7 +576,7 @@ func fetchPackV1(
 		_ = reader.Close()
 		return nil, fmt.Errorf("decode server response: %w", decErr)
 	}
-	if drainErr := drainTrailingNAKs(buffered); drainErr != nil {
+	if drainErr := drainTrailingAcks(buffered); drainErr != nil {
 		_ = reader.Close()
 		return nil, fmt.Errorf("drain server response: %w", drainErr)
 	}
@@ -585,27 +586,56 @@ func fetchPackV1(
 	}, nil
 }
 
-// drainTrailingNAKs consumes any extra "NAK\n" pktlines left in the stream
-// after ServerResponse.Decode. go-git's upload-pack server emits a second NAK
-// when haves were sent but none were reachable from the wants (see
-// plumbing/transport/upload_pack.go), while go-git's ServerResponse.Decode
-// stops after the first NAK. The remainder would otherwise be misread by the
-// sideband demuxer as a frame with channel byte 'N' ("unknown channel NAK").
+// drainTrailingAcks consumes the "ACK" and "NAK" pktlines left in the stream
+// after ServerResponse.Decode, which stops after the first one. The remainder
+// would otherwise be misread by the sideband demuxer as a frame on channel
+// 'A' or 'N' ("unknown channel ACK"). git-sync sends every have and "done"
+// in one request without multi_ack, and upload-pack answers that with more
+// than one line in two cases:
 //
-// A stream that runs out before we can peek 8 bytes carries no trailing NAK
-// to drain, so we silently stop. The downstream consumer observes the same
-// underlying read error on its first read.
-func drainTrailingNAKs(r *bufio.Reader) error {
+//   - When no have is common, it sends a NAK for the haves and another for
+//     "done".
+//   - It ACKs every have while only one object is known to be common. A
+//     commit whose child came earlier in the haves is already known, so it
+//     is ACKed too. See get_common_commits() in upload-pack.c.
+//
+// A sideband frame's payload starts with its channel byte and a bare pack
+// starts with "PACK", so neither is mistaken for one of these lines. A stream
+// that runs out before a whole line can be peeked carries no line to drain,
+// so we silently stop. The downstream consumer observes the same underlying
+// read error on its first read.
+func drainTrailingAcks(r *bufio.Reader) error {
 	for {
-		header, err := r.Peek(8)
-		if len(header) < 8 || !bytes.Equal(header, []byte("0008NAK\n")) {
-			_ = err
+		n := ackOrNakLen(r)
+		if n == 0 {
 			return nil
 		}
-		if _, err := r.Discard(8); err != nil {
-			return fmt.Errorf("discard trailing NAK: %w", err)
+		if _, err := r.Discard(n); err != nil {
+			return fmt.Errorf("discard trailing ACK or NAK: %w", err)
 		}
 	}
+}
+
+// ackOrNakLen returns the length of the "ACK" or "NAK" pktline at the head of
+// r, or 0 when r does not start with a whole one.
+func ackOrNakLen(r *bufio.Reader) int {
+	header, err := r.Peek(pktline.LenSize)
+	if err != nil {
+		return 0
+	}
+	n, err := pktline.ParseLength(header)
+	if err != nil || n < pktline.LenSize+len("NAK") {
+		return 0
+	}
+	line, err := r.Peek(n)
+	if err != nil {
+		return 0
+	}
+	payload := line[pktline.LenSize:]
+	if !bytes.HasPrefix(payload, []byte("ACK ")) && !bytes.HasPrefix(payload, []byte("NAK")) {
+		return 0
+	}
+	return n
 }
 
 // buildSidebandReader wraps a reader with sideband demuxing if the negotiated
