@@ -5605,17 +5605,6 @@ func (s *smartHTTPRepoServer) handleReceivePack(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	if s.receivePackNoReportStatus {
-		// go-git's server-side ReceivePack returns as soon as it has unpacked
-		// the objects when the client does not support report-status — it has
-		// nowhere to report the outcome, so it never applies the ref commands.
-		// A real receive-pack applies them regardless of what the client can
-		// be told, which is the whole point of a target that cannot report,
-		// so supply that here.
-		s.applyReceivePackBody(w, body)
-		return
-	}
-
 	var buf bytes.Buffer
 	reader := io.NopCloser(bytes.NewReader(body))
 	writer := nopWriteCloser{&buf}
@@ -5635,9 +5624,9 @@ func (s *smartHTTPRepoServer) handleReceivePack(w http.ResponseWriter, r *http.R
 }
 
 // applyReceivePackBody unpacks a receive-pack request's objects and applies
-// its ref commands, answering with an empty body — what a client that did not
-// negotiate report-status expects. Used only where go-git's server-side
-// ReceivePack declines to apply the commands itself.
+// its ref commands, answering with an empty body, which is what a client that
+// did not negotiate report-status expects. The pack-less path uses it, as
+// it applies commands without go-git's server-side ReceivePack.
 func (s *smartHTTPRepoServer) applyReceivePackBody(w http.ResponseWriter, body []byte) {
 	req := &packp.UpdateRequests{}
 	if err := req.Decode(bytes.NewReader(body)); err != nil {
