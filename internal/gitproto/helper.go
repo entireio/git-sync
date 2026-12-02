@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 // RemoteHelperLookPath resolves the git remote-helper binary for a URL scheme,
@@ -132,32 +131,16 @@ func (c *HelperConn) PostRPCStreamBody(ctx context.Context, service string, body
 		return nil, fmt.Errorf("%s advertisement: %w", service, errors.Join(err, proc.cleanup()))
 	}
 
-	copyErr := make(chan error, 1)
-	go func() {
-		_, err := io.Copy(proc.stdin, body)
-		// This goroutine closes stdin only below, so a write that found stdin
-		// already closed ran into Close's teardown: the consumer is done with
-		// the response, and the unsent rest of the body is not an error.
-		if errors.Is(err, os.ErrClosed) && proc.stdinClosed.Load() {
-			err = nil
-		}
-		// Closing stdin terminates the request: it bounds the v2
-		// flush-terminated read and, crucially, signals end-of-pack to the
-		// receive-pack handler, which copies the pack until EOF. Close may have
-		// closed stdin already; closeStdin closes it once.
-		closeErr := proc.closeStdin()
-		if err != nil {
-			copyErr <- err
-			return
-		}
-		copyErr <- closeErr
-	}()
+	// Closing stdin once the body ends terminates the request: it bounds the
+	// v2 flush-terminated read and, crucially, signals end-of-pack to the
+	// receive-pack handler, which copies the pack until EOF.
+	reqBody := startRequestBody(proc.stdin, proc.closeStdin, body)
 
 	var resp io.Reader = proc.out
 	if v2 {
 		resp = newResponseEndReader(proc.out)
 	}
-	return &helperRPCStream{ctx: ctx, resp: resp, proc: proc, copyErr: copyErr}, nil
+	return &helperRPCStream{ctx: ctx, resp: resp, proc: proc, body: reqBody}, nil
 }
 
 // dial starts the helper process and opens a stateless-connect session for the
@@ -221,9 +204,8 @@ type helperProcess struct {
 	out    *bufio.Reader
 	stderr *sshCommandError
 
-	stdinOnce   sync.Once
-	stdinErr    error       // the one close's error, for every closeStdin caller
-	stdinClosed atomic.Bool // set before stdin is closed
+	stdinOnce sync.Once
+	stdinErr  error // the one close's error, for every closeStdin caller
 }
 
 // readCapabilities issues the helper's `capabilities` command and returns the
@@ -269,7 +251,6 @@ func (p *helperProcess) readAck() error {
 // error, so a failed close is not lost to whichever caller came first.
 func (p *helperProcess) closeStdin() error {
 	p.stdinOnce.Do(func() {
-		p.stdinClosed.Store(true)
 		if err := p.stdin.Close(); err != nil {
 			p.stdinErr = fmt.Errorf("close helper stdin: %w", err)
 		}
@@ -390,12 +371,13 @@ func (r *responseEndReader) fill() error {
 // forwards reads from the (optionally response-end-bounded) helper stdout and,
 // on Close, tears the process down: closing both pipes (which unblocks the body
 // writer if the consumer bailed mid-stream), then joining the body-copy error,
-// the process exit status, and any captured stderr.
+// the process exit status, and any captured stderr. Close does not wait for a
+// body copy still blocked reading the body.
 type helperRPCStream struct {
-	ctx     context.Context
-	resp    io.Reader
-	proc    *helperProcess
-	copyErr <-chan error
+	ctx  context.Context
+	resp io.Reader
+	proc *helperProcess
+	body *requestBody
 
 	closeOnce sync.Once
 	closeErr  error
@@ -408,12 +390,23 @@ func (s *helperRPCStream) Read(p []byte) (int, error) {
 
 func (s *helperRPCStream) Close() error {
 	s.closeOnce.Do(func() {
-		_ = s.proc.closeStdin() //nolint:errcheck // unblocks the body writer; the copy goroutine reports a failed close through copyErr
+		// A copy stalled reading the body is left to finish on its own; see
+		// requestBody.
+		stalled := s.body.stop()
+		stdinErr := s.proc.closeStdin()
 		closeOut := s.proc.stdout.Close()
-		copyErr := <-s.copyErr
 		waitErr := s.proc.wait()
+		var copyErr error
+		if !stalled {
+			copyErr = s.body.wait()
+		}
 
 		s.closeErr = errors.Join(copyErr, waitErr)
+		// The copy reports a failed stdin close too, unless it is stalled;
+		// report it once either way.
+		if stdinErr != nil && !errors.Is(s.closeErr, stdinErr) {
+			s.closeErr = errors.Join(stdinErr, s.closeErr)
+		}
 		if s.closeErr == nil && closeOut != nil && !errors.Is(closeOut, os.ErrClosed) {
 			s.closeErr = closeOut
 		}

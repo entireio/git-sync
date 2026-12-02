@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-git/go-git/v6/plumbing/transport"
@@ -563,14 +564,90 @@ func TestSSHRPCStreamCloseReportsContextOverCopyError(t *testing.T) {
 	copyErr := make(chan error, 1)
 	copyErr <- errors.New("write |1: broken pipe")
 	stream := &sshRPCStream{
-		ctx:     ctx,
-		stdout:  closeReaderFunc(func() error { return nil }),
-		wait:    func() error { return errors.New("signal: killed") },
-		copyErr: copyErr,
-		stderr:  &sshCommandError{},
+		ctx:        ctx,
+		stdout:     closeReaderFunc(func() error { return nil }),
+		closeStdin: func() error { return nil },
+		wait:       func() error { return errors.New("signal: killed") },
+		body:       &requestBody{result: copyErr},
+		stderr:     &sshCommandError{},
 	}
 	if err := stream.Close(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Close error = %v, want context canceled", err)
+	}
+}
+
+// writeSSHShim writes an ssh stand-in that runs body as a shell script.
+func writeSSHShim(t *testing.T, body string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "ssh.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+	return script
+}
+
+// A relayed push streams a pack from a source fetch, and the pusher closes
+// that pack only after the push stream's Close returns. When the source
+// stalls and the pusher gives up, Close must end the request and return
+// while the body copy is still blocked reading the pack, or neither ever
+// finishes.
+func TestSSHConnPostRPCStreamBodyCloseDoesNotWaitForStalledBody(t *testing.T) {
+	// Like receive-pack: answer only once the request ends.
+	script := writeSSHShim(t, "printf '0000'\ncat >/dev/null\nprintf 'response'")
+	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
+	body := newGatedBody("request", "")
+	reader, err := conn.PostRPCStreamBody(t.Context(), "git-receive-pack", body, false, "push")
+	if err != nil {
+		t.Fatalf("PostRPCStreamBody: %v", err)
+	}
+	// Give up without reading, as a pusher does when its source fails.
+	// Close's error is ssh's exit on the closed pipes; only that it returns
+	// matters here.
+	_ = closeWithin(t, reader, body) //nolint:errcheck // see above
+	if err := bodyCopyErr(t, reader, body); err != nil {
+		t.Fatalf("body copy: %v", err)
+	}
+}
+
+// When the body still has bytes to send after Close has closed ssh's stdin,
+// the copy's write fails with os.ErrClosed, and the copy then closes stdin a
+// second time. Both are Close's own teardown, not a failed copy.
+func TestSSHConnPostRPCStreamBodyCloseBeforeBodySendsRest(t *testing.T) {
+	// Like v2 upload-pack: answer once the request is read, then exit.
+	script := writeSSHShim(t, "printf '0000'\nhead -c 7 >/dev/null\nprintf 'response'")
+	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
+	body := newGatedBody("request", "extra")
+	reader, err := conn.PostRPCStreamBody(t.Context(), "git-upload-pack", body, false, "fetch")
+	if err != nil {
+		t.Fatalf("PostRPCStreamBody: %v", err)
+	}
+	if data, err := io.ReadAll(reader); err != nil || string(data) != "response" {
+		t.Fatalf("read response = %q, %v; want %q", data, err, "response")
+	}
+	if err := closeWithin(t, reader, body); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	if err := bodyCopyErr(t, reader, body); err != nil {
+		t.Fatalf("body copy: %v", err)
+	}
+}
+
+// A body that fails before ssh answers still fails the RPC: the copy reports
+// its error before the remote even sees the request end.
+func TestSSHConnPostRPCStreamBodyCloseReportsBodyError(t *testing.T) {
+	script := writeSSHShim(t, "printf '0000'\ncat >/dev/null\nprintf 'response'")
+	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
+	errSource := errors.New("source fetch failed")
+	body := io.MultiReader(strings.NewReader("request"), iotest.ErrReader(errSource))
+	reader, err := conn.PostRPCStreamBody(t.Context(), "git-receive-pack", body, false, "push")
+	if err != nil {
+		t.Fatalf("PostRPCStreamBody: %v", err)
+	}
+	if _, err := io.ReadAll(reader); err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if err := reader.Close(); !errors.Is(err, errSource) {
+		t.Fatalf("close: %v, want %v", err, errSource)
 	}
 }
 
