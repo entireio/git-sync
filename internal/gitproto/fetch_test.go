@@ -811,53 +811,83 @@ func TestFetchPackV1ReturnedReaderErrorsOnMalformedMidStreamPacket(t *testing.T)
 	}
 }
 
-func TestFetchPackV1DrainsSecondNAK(t *testing.T) {
-	// go-git's upload-pack server emits two NAKs when haves were sent but none
-	// were reachable from the wants. ServerResponse.Decode only consumes the
-	// first; the second must be drained before sideband demux or the demuxer
-	// misreads "NAK\n" as a sideband frame with channel 'N'.
-	// This simulates that double-NAK followed by a sideband-wrapped PACK header
-	// (channel 0x01 + "PACK" magic).
-	payload := []byte("0008NAK\n0008NAK\n0009\x01PACK")
-	ep, err := transport.ParseURL("https://example.com/repo.git")
-	if err != nil {
-		t.Fatalf("parse endpoint: %v", err)
-	}
-	body := &trackingReadCloser{ReadCloser: io.NopCloser(bytes.NewReader(payload))}
-	conn := NewHTTPConn(ep, "source", nil, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Request:    req,
-			Body:       body,
-		}, nil
-	}))
-
-	adv := &packp.AdvRefs{}
-	adv.Capabilities.Set(capability.Sideband64k)
-	desired := map[plumbing.ReferenceName]DesiredRef{
-		plumbing.NewBranchReferenceName("main"): {
-			SourceRef:  plumbing.NewBranchReferenceName("main"),
-			TargetRef:  plumbing.NewBranchReferenceName("main"),
-			SourceHash: plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+func TestFetchPackV1DrainsServerResponsePreamble(t *testing.T) {
+	t.Parallel()
+	sha1A := strings.Repeat("a", 40)
+	sha1B := strings.Repeat("b", 40)
+	sha256A := strings.Repeat("a", 64)
+	sha256B := strings.Repeat("b", 64)
+	// ServerResponse.Decode consumes only the first ACK or NAK. Any later one
+	// must be drained before sideband demux, or the demuxer misreads it as a
+	// frame on channel 'A' or 'N'. Each payload ends in a sideband-wrapped
+	// PACK header (channel 0x01 + "PACK" magic).
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{
+			// No have was reachable from the wants: one NAK for the haves and
+			// one for "done".
+			name:    "second NAK",
+			payload: "0008NAK\n0008NAK\n",
+		},
+		{
+			// Without multi_ack, upload-pack ACKs every have while only one
+			// object is known to be common. A parent sent after its child
+			// is already known, so it gets an ACK too.
+			name:    "second ACK",
+			payload: "0031ACK " + sha1A + "\n0031ACK " + sha1B + "\n",
+		},
+		{
+			name:    "second SHA-256 ACK",
+			payload: "0049ACK " + sha256A + "\n0049ACK " + sha256B + "\n",
 		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			payload := []byte(tt.payload + "0009\x01PACK")
+			ep, err := transport.ParseURL("https://example.com/repo.git")
+			if err != nil {
+				t.Fatalf("parse endpoint: %v", err)
+			}
+			body := &trackingReadCloser{ReadCloser: io.NopCloser(bytes.NewReader(payload))}
+			conn := NewHTTPConn(ep, "source", nil, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Request:    req,
+					Body:       body,
+				}, nil
+			}))
 
-	rc, err := fetchPackV1(context.Background(), conn, adv, desired, nil, false, false)
-	if err != nil {
-		t.Fatalf("fetchPackV1 should tolerate double-NAK preamble, got: %v", err)
-	}
-	got, err := io.ReadAll(rc)
-	// Reader will error (or hit EOF) after the truncated sideband frame; what
-	// we care about is that the demuxed payload started with PACK, proving the
-	// second NAK was drained rather than fed into the demuxer.
-	if !bytes.HasPrefix(got, []byte("PACK")) {
-		t.Fatalf("expected demuxed pack bytes to start with PACK, got %q (err=%v)", got, err)
-	}
-	if closeErr := rc.Close(); closeErr != nil {
-		t.Fatalf("close returned reader: %v", closeErr)
-	}
-	if !body.closed {
-		t.Fatal("expected returned reader close to close underlying body")
+			adv := &packp.AdvRefs{}
+			adv.Capabilities.Set(capability.Sideband64k)
+			desired := map[plumbing.ReferenceName]DesiredRef{
+				plumbing.NewBranchReferenceName("main"): {
+					SourceRef:  plumbing.NewBranchReferenceName("main"),
+					TargetRef:  plumbing.NewBranchReferenceName("main"),
+					SourceHash: plumbing.NewHash(sha1A),
+				},
+			}
+
+			rc, err := fetchPackV1(context.Background(), conn, adv, desired, nil, false, false)
+			if err != nil {
+				t.Fatalf("fetchPackV1 should tolerate the preamble, got: %v", err)
+			}
+			got, err := io.ReadAll(rc)
+			// The truncated sideband frame ends the read with an error or EOF.
+			// A demuxed payload starting with PACK proves the preamble was
+			// drained rather than fed into the demuxer.
+			if !bytes.HasPrefix(got, []byte("PACK")) {
+				t.Fatalf("expected demuxed pack bytes to start with PACK, got %q (err=%v)", got, err)
+			}
+			if closeErr := rc.Close(); closeErr != nil {
+				t.Fatalf("close returned reader: %v", closeErr)
+			}
+			if !body.closed {
+				t.Fatal("expected returned reader close to close underlying body")
+			}
+		})
 	}
 }
 
