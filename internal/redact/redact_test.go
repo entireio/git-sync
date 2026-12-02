@@ -103,3 +103,44 @@ func TestURLError(t *testing.T) {
 		t.Errorf("URLError(nil) = %v, want nil", got)
 	}
 }
+
+func TestParseError(t *testing.T) {
+	t.Parallel()
+
+	malformed := []string{"https://tok@ho%zz/r.git"}
+	_, parseErr := url.Parse(malformed[0])
+	if parseErr == nil {
+		t.Fatal("expected a parse error to build the test on")
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "url.Error keeps its cause",
+			err:  parseErr,
+			want: `invalid URL escape "%zz"`,
+		},
+		{
+			name: "wrapped url.Error keeps its cause",
+			err:  fmt.Errorf("outer: %w", parseErr),
+			want: `invalid URL escape "%zz"`,
+		},
+		{
+			name: "other errors become generic",
+			err:  errors.New("invalid endpoint: //user:tok@host/r.git?n=https://a/"),
+			want: "invalid URL",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got := ParseError(tt.err)
+			if got.Error() != tt.want {
+				t.Errorf("ParseError() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

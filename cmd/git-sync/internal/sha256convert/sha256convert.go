@@ -946,8 +946,8 @@ func newSourceConn(req Request) (gitproto.Conn, error) {
 	if err != nil {
 		// The parse error can quote the raw URL, which would leak embedded
 		// credentials (https://user:token@host) into status output, logs,
-		// and CI. Surface only the underlying reason.
-		return nil, fmt.Errorf("parse source URL: %w", redact.URLError(err))
+		// and CI. Surface only a reason that cannot carry the URL.
+		return nil, fmt.Errorf("parse source URL: %w", redact.ParseError(err))
 	}
 	switch ep.Scheme {
 	case "http", "https":

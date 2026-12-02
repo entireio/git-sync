@@ -503,10 +503,11 @@ func effectiveMaxObjects(cfg Config) int {
 func newConn(raw Endpoint, label string, stats *statsCollector, httpClient *http.Client) (gitproto.Conn, error) {
 	ep, err := transport.ParseURL(raw.URL)
 	if err != nil {
-		// url.Parse wraps the raw URL in its error (`parse "<url>": ...`),
+		// The parse error can quote the raw URL, either as url.Parse's
+		// `parse "<url>": ...` or as go-git's "invalid endpoint: <url>",
 		// which would echo credentials embedded in userinfo into status
-		// output, logs, and CI. Report the cause without the URL string.
-		return nil, fmt.Errorf("parse endpoint: %w", redact.URLError(err))
+		// output, logs, and CI. Report only a cause without the URL string.
+		return nil, fmt.Errorf("parse endpoint: %w", redact.ParseError(err))
 	}
 	// Dispatch on scheme: ssh has a native transport; http/https fall through
 	// to the HTTP builder below. Any other scheme (e.g. entire://) is handed to
