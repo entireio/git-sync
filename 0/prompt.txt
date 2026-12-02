@@ -1,0 +1,43 @@
+pr title and desc
+
+---
+
+<pasted_content id="dc21">
+## Summary
+
+Moves `go-git` and `go-billy` to their `main` commits of 1 December 2026 (`892604cc673f`, `ce75b4f92640`) and `pjbgf/sha1cd` to `v0.8.0`. Indirect dependencies move with them.
+
+The bump exposed a bug in git-sync's protocol v0/v1 fetch. `TestRun_IntegrationReplicateOverwritesDivergentTag` began failing about half the time with `unknown channel ACK <hash>`. The first commit fixes it.
+
+## Extra ACKs before a v0/v1 pack
+
+git-sync sends every have and `done` in one request without `multi_ack`. It then read only the first acknowledgement before handing the stream to the sideband demuxer. Without `multi_ack`, upload-pack ACKs every have while only one object is known to be common (`get_common_commits()` in `upload-pack.c`). A commit sent after its child is already known, so it gets an ACK of its own. Haves are sent sorted by hash, so this only happens when the child sorts first, which is why the test failed half the time.
+
+- Real git's `upload-pack` sends both ACKs (checked with `GIT_TRACE_PACKET`).
+- go-git's upload-pack sends them too since go-git/go-git#2477 aligned its negotiation with git's.
+- The previous go-git pin sent one ACK, which hid the bug in git-sync's tests.
+- A git source over v0/v1 could trigger it in production.
+
+`drainTrailingNAKs` becomes `drainTrailingAcks`. It skips every `ACK` and `NAK` pkt-line, SHA-1 or SHA-256, until the pack starts. A sideband frame starts with its channel byte and a bare pack starts with `PACK`, so neither is mistaken for one of these lines.
+
+## Workarounds reviewed against the new go-git
+
+- **Removed:** the integration test server applied ref commands itself for a target without report-status. go-git's `ReceivePack` now applies them in that case too.
+- **Kept:** the pack-less path in the same test server. go-git's `ReceivePack` still fails on it.
+- **Not affected:** the sha256 push work in go-git/go-git#2675. git-sync builds its own receive-pack request and never calls `transport.SendPack`, and sync is SHA-1 only. `emptyPack()` is git-sync's only sha256-aware push code, and go-git offers nothing to replace it.
+- **Not affected:** go-git's new `ObjectID` rules. `== plumbing.ZeroHash` now matches only the SHA-1 zero and `FromHex` rejects short hashes. git-sync uses `IsZero()` and passes full-length hashes to `FromHex`.
+
+## Testing
+
+- `go test -race ./...` passes, and lint is clean.
+- The git-http-backend e2e suite passes.
+- `TestRun_IntegrationReplicateOv
+</pasted_content id="dc21">
+
+---
+
+Create a new branch off the current to add support for entire:// in the sha256 conversion tool. Currently that only supports http(s).
+
+---
+
+go ahead
