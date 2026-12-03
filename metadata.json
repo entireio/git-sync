@@ -3,7 +3,7 @@
   "checkpoint_id": "01M8WSAAZ555HREE29DMF3B9D8",
   "strategy": "manual-commit",
   "branch": "feat/convert-sha256-and-push",
-  "checkpoints_count": 8,
+  "checkpoints_count": 9,
   "files_touched": [
     "CHANGELOG.md",
     "README.md",
@@ -40,24 +40,31 @@
       "compact_transcript": "/1/transcript.jsonl",
       "content_hash": "/1/content_hash.txt",
       "prompt": "/1/prompt.txt"
+    },
+    {
+      "metadata": "/2/metadata.json",
+      "transcript": "/2/full.jsonl",
+      "compact_transcript": "/2/transcript.jsonl",
+      "content_hash": "/2/content_hash.txt",
+      "prompt": "/2/prompt.txt"
     }
   ],
   "token_usage": {
-    "input_tokens": 310,
-    "cache_creation_tokens": 390455,
-    "cache_read_tokens": 22935993,
-    "output_tokens": 126564,
-    "api_call_count": 148
+    "input_tokens": 312,
+    "cache_creation_tokens": 390977,
+    "cache_read_tokens": 23077650,
+    "output_tokens": 126737,
+    "api_call_count": 149
   },
   "redaction": {
-    "replacements": 56,
+    "replacements": 177,
     "layers": {
-      "betterleaks": 37,
+      "betterleaks": 142,
       "connection_string": 0,
       "credential_key": 0,
       "credential_value": 13,
-      "credentialed_uri": 31,
-      "entropy": 6,
+      "credentialed_uri": 119,
+      "entropy": 18,
       "key_context": 0,
       "provider_token": 0,
       "shell_stdin": 0
