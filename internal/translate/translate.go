@@ -7,7 +7,8 @@
 // and gpgsig-sha256 the SHA256 form). A tag keeps the signature over its own
 // format in its body and the other in a header, so converting a tag moves
 // each signature to the place the other format keeps it. A commit header git
-// does not know fails the conversion, because it might embed an object ID.
+// does not know fails the conversion, because it might embed an object ID,
+// unless Headers says to copy or translate it.
 //
 // Converting an object and converting the result back yields the original
 // bytes, so the two hashes identify one object, as with git's
@@ -19,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 
 	"github.com/go-git/go-git/v6/plumbing"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
@@ -29,6 +32,111 @@ import (
 // translation. The commit lives in another repository, so its other-format
 // hash cannot be computed here.
 var ErrGitlink = errors.New("submodule gitlink has no known translation")
+
+// ObjectError reports an object that could not be converted. Converting an
+// object converts everything it references first, so a failure deep in the
+// history passes up unchanged. The error then names the object at fault and
+// not every object on the way to it.
+type ObjectError struct {
+	Type plumbing.ObjectType
+	Hash plumbing.Hash
+	Err  error
+}
+
+func (e *ObjectError) Error() string { return fmt.Sprintf("%s %s: %v", e.Type, e.Hash, e.Err) }
+
+func (e *ObjectError) Unwrap() error { return e.Err }
+
+// NewObjectError reports that converting object h of type typ failed with
+// err. An ObjectError for an object h references is returned unchanged.
+func NewObjectError(typ plumbing.ObjectType, h plumbing.Hash, err error) error {
+	var oe *ObjectError
+	if errors.As(err, &oe) {
+		return err
+	}
+	return &ObjectError{Type: typ, Hash: h, Err: err}
+}
+
+// mapError wraps an error from a MapFunc with the reference that failed,
+// unless it already reports another object.
+func mapError(err error, format string, args ...any) error {
+	var oe *ObjectError
+	if errors.As(err, &oe) {
+		return err
+	}
+	return fmt.Errorf(format+": %w", append(args, err)...)
+}
+
+// DefaultCopyHeaders are the commit headers git does not convert that every
+// conversion copies. jj writes change-id, whose value uses only the letters
+// k to z, so it never holds a hex object ID.
+var DefaultCopyHeaders = []string{"change-id"}
+
+// Headers names commit headers git does not convert that a conversion
+// accepts anyway. git refuses them because one might embed an object ID. A
+// header converted one way must be converted the same way back, so both
+// directions take the same Headers. The zero value accepts only
+// DefaultCopyHeaders.
+type Headers struct {
+	// Copy names headers kept byte for byte, as git keeps author. Their
+	// values must not hold object IDs.
+	Copy []string
+	// Translate names headers whose value is a single object ID, mapped as a
+	// parent is.
+	Translate []string
+}
+
+// Validate refuses names that are not a single header key, that git
+// already converts, or that are both copied and translated.
+func (h Headers) Validate() error {
+	seen := map[string]string{}
+	check := func(names []string, how string) error {
+		for _, name := range names {
+			switch {
+			case name == "" || strings.ContainsAny(name, " \t\n\x00"):
+				return fmt.Errorf("commit header %q is not a header name", name)
+			case gitHeader(name):
+				return fmt.Errorf("commit header %q is one git converts, and cannot be %s", name, how)
+			}
+			if prev, ok := seen[name]; ok && prev != how {
+				return fmt.Errorf("commit header %q cannot be both copied and translated", name)
+			}
+			seen[name] = how
+		}
+		return nil
+	}
+	if err := check(DefaultCopyHeaders, "copied"); err != nil {
+		return err
+	}
+	if err := check(h.Copy, "copied"); err != nil {
+		return err
+	}
+	return check(h.Translate, "translated")
+}
+
+func gitHeader(name string) bool {
+	switch name {
+	case "tree", "parent", "mergetag", "author", "committer", "encoding":
+		return true
+	}
+	return strings.HasPrefix(name, "gpgsig")
+}
+
+func (h Headers) copies(key string) bool {
+	return slices.Contains(DefaultCopyHeaders, key) || slices.Contains(h.Copy, key)
+}
+
+// UnknownHeaderError reports a commit header git does not convert that the
+// conversion was not told to copy or translate.
+type UnknownHeaderError struct {
+	Key string
+}
+
+func (e *UnknownHeaderError) Error() string {
+	return fmt.Sprintf("unknown commit header %[1]q might embed an object ID: "+
+		"pass --copy-commit-header %[1]s if its value never holds one, "+
+		"or --translate-commit-header %[1]s if it is one object ID", e.Key)
+}
 
 // MapFunc returns the target-format ID of a source-format object. gitlink
 // is set for a tree entry naming a submodule commit, which is not in the
@@ -60,6 +168,9 @@ type Translator struct {
 	// gitlinks aside, each once.
 	seedsUsed []Pair
 	usedSeed  map[plumbing.Hash]struct{}
+
+	// Headers is the commit headers beyond git's set that Translate accepts.
+	Headers Headers
 }
 
 // New returns a Translator from src, holding objects in format from, into
@@ -114,9 +225,9 @@ func (t *Translator) Translate(h plumbing.Hash) (plumbing.Hash, error) {
 	if err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("read %s: %w", h, err)
 	}
-	content, err := ConvertObject(obj.Type(), raw, t.from, t.to, t.mapOID)
+	content, err := ConvertObject(obj.Type(), raw, t.from, t.to, t.Headers, t.mapOID)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("%s %s: %w", obj.Type(), h, err)
+		return plumbing.ZeroHash, NewObjectError(obj.Type(), h, err)
 	}
 	out, err := writeObject(t.dst, obj.Type(), content)
 	if err != nil {
@@ -142,14 +253,14 @@ func (t *Translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, err
 // ConvertObject converts the content of one object from format from to
 // format to, mapping each embedded object ID with mapOID. Blobs embed no
 // IDs and are returned unchanged.
-func ConvertObject(typ plumbing.ObjectType, raw []byte, from, to formatcfg.ObjectFormat, mapOID MapFunc) ([]byte, error) {
+func ConvertObject(typ plumbing.ObjectType, raw []byte, from, to formatcfg.ObjectFormat, headers Headers, mapOID MapFunc) ([]byte, error) {
 	switch typ {
 	case plumbing.BlobObject:
 		return raw, nil
 	case plumbing.TreeObject:
 		return ConvertTree(raw, from, to, mapOID)
 	case plumbing.CommitObject:
-		return ConvertCommit(raw, from, to, mapOID)
+		return ConvertCommit(raw, from, to, headers, mapOID)
 	case plumbing.TagObject:
 		return ConvertTag(raw, from, to, mapOID)
 	case plumbing.InvalidObject, plumbing.OFSDeltaObject, plumbing.REFDeltaObject, plumbing.AnyObject:
@@ -174,7 +285,7 @@ func ConvertTree(raw []byte, from, _ formatcfg.ObjectFormat, mapOID MapFunc) ([]
 		}
 		mapped, err := mapOID(oid, mode == 0o160000)
 		if err != nil {
-			return nil, fmt.Errorf("failed to map tree entry for %s: %w", oid, err)
+			return nil, mapError(err, "failed to map tree entry for %s", oid)
 		}
 		out = append(out, p[:pathEnd]...)
 		out = append(out, mapped.Bytes()...)
@@ -209,8 +320,9 @@ func decodeTreeEntry(p []byte, hashSize int) (uint32, int, error) {
 	return mode, path + nul + 1, nil
 }
 
-// ConvertCommit is convert_commit_object.
-func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, mapOID MapFunc) ([]byte, error) {
+// ConvertCommit is convert_commit_object. headers names the headers beyond
+// git's set it copies or translates.
+func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, headers Headers, mapOID MapFunc) ([]byte, error) {
 	out := make([]byte, 0, len(raw)+len(raw)/8)
 	hexSize := from.HexSize()
 	p := raw
@@ -246,7 +358,7 @@ func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, mapOID MapFunc) 
 			}
 			converted, err := ConvertTag(tag, from, to, mapOID)
 			if err != nil {
-				return nil, fmt.Errorf("mergetag: %w", err)
+				return nil, mapError(err, "mergetag")
 			}
 			out = append(out, "mergetag"...)
 			out = addLines(out, " ", converted)
@@ -257,8 +369,23 @@ func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, mapOID MapFunc) 
 			bytes.HasPrefix(p, []byte("gpgsig")):
 			out = append(out, p[:eol+1]...)
 		default:
-			key, _, _ := bytes.Cut(line, []byte{' '})
-			return nil, fmt.Errorf("unknown commit header %q might embed an object ID", key)
+			k, _, _ := bytes.Cut(line, []byte{' '})
+			key := string(k)
+			switch {
+			case headers.copies(key):
+				out = append(out, p[:eol+1]...)
+			case slices.Contains(headers.Translate, key):
+				if eol+1 < len(p) && p[eol+1] == ' ' {
+					return nil, fmt.Errorf("bad %s in commit: translated headers hold one object ID on one line", key)
+				}
+				mapped, err := mapHexLine(line, key+" ", hexSize, mapOID)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, key+" "+mapped.String()+"\n"...)
+			default:
+				return nil, &UnknownHeaderError{Key: key}
+			}
 		}
 		p = p[eol+1:]
 		for len(p) > 0 && p[0] == ' ' {
@@ -274,8 +401,11 @@ func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, mapOID MapFunc) 
 }
 
 func mapHexLine(line []byte, prefix string, hexSize int, mapOID MapFunc) (plumbing.Hash, error) {
-	hex := line[len(prefix):]
 	name := prefix[:len(prefix)-1]
+	if len(line) < len(prefix) {
+		return plumbing.ZeroHash, fmt.Errorf("bad %s in commit", name)
+	}
+	hex := line[len(prefix):]
 	if len(hex) != hexSize {
 		return plumbing.ZeroHash, fmt.Errorf("bad %s in commit", name)
 	}
@@ -285,7 +415,7 @@ func mapHexLine(line []byte, prefix string, hexSize int, mapOID MapFunc) (plumbi
 	}
 	mapped, err := mapOID(oid, false)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("unable to map %s %s in commit object: %w", name, oid, err)
+		return plumbing.ZeroHash, mapError(err, "unable to map %s %s in commit object", name, oid)
 	}
 	return mapped, nil
 }
@@ -316,7 +446,7 @@ func ConvertTag(raw []byte, from, to formatcfg.ObjectFormat, mapOID MapFunc) ([]
 	}
 	mapped, err := mapOID(oid, false)
 	if err != nil {
-		return nil, fmt.Errorf("unable to map %s in tag object: %w", oid, err)
+		return nil, mapError(err, "unable to map %s in tag object", oid)
 	}
 	rest := raw[len("object ")+from.HexSize()+1:]
 

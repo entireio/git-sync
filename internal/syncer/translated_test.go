@@ -320,6 +320,38 @@ func TestValidateTranslationFlags(t *testing.T) {
 	}
 }
 
+func TestValidateTranslationFlags_CommitHeaders(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		copyHeaders []string
+		translate   []string
+		translating bool
+		wantErr     string
+	}{
+		{name: "translating", copyHeaders: []string{"x-meta"}, translate: []string{"x-base"}, translating: true},
+		{name: "copy without translation", copyHeaders: []string{"x-meta"}, wantErr: "--copy-commit-header"},
+		{name: "translate without translation", translate: []string{"x-base"}, wantErr: "--translate-commit-header"},
+		{name: "invalid name", copyHeaders: []string{"parent"}, translating: true, wantErr: "one git converts"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateTranslationFlags(Config{CopyCommitHeaders: tt.copyHeaders, TranslateCommitHeaders: tt.translate}, tt.translating, false)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateTranslationFlags: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("validateTranslationFlags: got %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestReachableCommits(t *testing.T) {
 	t.Parallel()
 	f := newTranslatedFixture(t)

@@ -10,6 +10,7 @@ import (
 func TestResolveConvertSHA256Args(t *testing.T) {
 	const url = "http://example.invalid/repo.git"
 	const dir = "/tmp/out"
+	const target = "https://example.invalid/new.git"
 
 	tests := []struct {
 		name    string
@@ -17,6 +18,7 @@ func TestResolveConvertSHA256Args(t *testing.T) {
 		args    []string
 		wantURL string
 		wantDir string
+		wantTgt string
 		wantErr string
 	}{
 		{
@@ -45,6 +47,39 @@ func TestResolveConvertSHA256Args(t *testing.T) {
 			args:    nil,
 			wantURL: url,
 			wantDir: dir,
+		},
+		{
+			name:    "positional target URL",
+			args:    []string{url, target},
+			wantURL: url,
+			wantTgt: target,
+		},
+		{
+			name:    "dir flag plus positional target URL",
+			req:     sha256convert.Request{TargetDir: dir},
+			args:    []string{url, target},
+			wantURL: url,
+			wantDir: dir,
+			wantTgt: target,
+		},
+		{
+			name:    "target URL flag alone",
+			req:     sha256convert.Request{TargetURL: target},
+			args:    []string{url},
+			wantURL: url,
+			wantTgt: target,
+		},
+		{
+			name:    "positional dir with dir flag",
+			req:     sha256convert.Request{TargetDir: dir},
+			args:    []string{url, "/tmp/other"},
+			wantErr: "target is already set",
+		},
+		{
+			name:    "positional URL with target URL flag",
+			req:     sha256convert.Request{TargetURL: target},
+			args:    []string{url, target},
+			wantErr: "target is already set",
 		},
 		{
 			name:    "missing dir",
@@ -78,6 +113,9 @@ func TestResolveConvertSHA256Args(t *testing.T) {
 			}
 			if req.TargetDir != tt.wantDir {
 				t.Errorf("TargetDir: got %q, want %q", req.TargetDir, tt.wantDir)
+			}
+			if req.TargetURL != tt.wantTgt {
+				t.Errorf("TargetURL: got %q, want %q", req.TargetURL, tt.wantTgt)
 			}
 		})
 	}

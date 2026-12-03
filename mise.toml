@@ -28,6 +28,10 @@ run = "GITSYNC_E2E_GIT_HTTP_BACKEND=1 go test ./internal/syncer -run 'TestRun_Gi
 description = "Run the git-http-backend integration tests with SHA-256 repositories"
 run = "GIT_DEFAULT_HASH=sha256 GITSYNC_E2E_GIT_HTTP_BACKEND=1 go test ./internal/syncer -run 'TestRun_GitHTTPBackendSync|TestBootstrap_GitHTTPBackend|TestReplicate_GitHTTPBackend' -count=1 -v"
 
+[tasks."test:convert-sha256"]
+description = "Run the convert-sha256 end-to-end tests against git-http-backend"
+run = "GITSYNC_E2E_SHA256_HTTP_BACKEND=1 go test ./cmd/git-sync/internal/sha256convert -count=1 -v"
+
 [tasks."test:ssh-docker"]
 description = "Run optional Docker-based SSH integration test"
 run = "GITSYNC_E2E_SSH_DOCKER=1 go test ./internal/syncer -run TestRun_SSHDockerSync -v"

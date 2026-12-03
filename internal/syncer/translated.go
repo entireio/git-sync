@@ -89,9 +89,15 @@ func (s *syncSession) checkTranslationFlags() error {
 	return validateTranslationFlags(s.cfg, s.translating(), targetAtomic)
 }
 
-// validateTranslationFlags rejects --atomic and --retranslate-tags outside a
-// translated sync, and --atomic against a target that does not advertise
-// atomic.
+// commitHeaders is the commit headers beyond git's set a translated sync
+// accepts.
+func (c Config) commitHeaders() translate.Headers {
+	return translate.Headers{Copy: c.CopyCommitHeaders, Translate: c.TranslateCommitHeaders}
+}
+
+// validateTranslationFlags rejects --atomic, --retranslate-tags and the
+// commit header flags outside a translated sync, invalid commit header
+// names, and --atomic against a target that does not advertise atomic.
 func validateTranslationFlags(cfg Config, translating, targetAtomic bool) error {
 	const only = " is only supported when syncing a sha256 source into a sha1 target"
 	switch {
@@ -99,10 +105,12 @@ func validateTranslationFlags(cfg Config, translating, targetAtomic bool) error 
 		return errors.New("--atomic" + only)
 	case cfg.RetranslateTags && !translating:
 		return errors.New("--retranslate-tags" + only)
+	case (len(cfg.CopyCommitHeaders) > 0 || len(cfg.TranslateCommitHeaders) > 0) && !translating:
+		return errors.New("--copy-commit-header and --translate-commit-header" + only)
 	case cfg.Atomic && !targetAtomic:
 		return fmt.Errorf("--atomic: %w", gitproto.ErrAtomicPushUnsupported)
 	}
-	return nil
+	return cfg.commitHeaders().Validate() //nolint:wrapcheck // the message names the header.
 }
 
 // runTranslatedSync syncs a SHA256 source into a SHA1 target.
@@ -267,6 +275,7 @@ type translatedRefs struct {
 func (s *syncSession) translateRefs(sourceStore storer.EncodedObjectStorer, desiredRefs map[plumbing.ReferenceName]planner.DesiredRef, seed map[plumbing.Hash]plumbing.Hash) (translatedRefs, error) {
 	out := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA1))
 	tr := translate.New(sourceStore, out, formatcfg.SHA256, formatcfg.SHA1, seed)
+	tr.Headers = s.cfg.commitHeaders()
 	translated := make(map[plumbing.ReferenceName]plumbing.Hash, len(desiredRefs))
 	for _, name := range sortedRefNames(desiredRefs) {
 		want := desiredRefs[name]
@@ -609,7 +618,7 @@ func roundTrips(store storer.EncodedObjectStorer, from, to formatcfg.ObjectForma
 		return false, fmt.Errorf("read commit %s: %w", c, err)
 	}
 	// Lookup first, so the parents' seeds are not reported as used.
-	content, err := translate.ConvertCommit(raw, from, to, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+	content, err := translate.ConvertCommit(raw, from, to, tr.Headers, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
 		if out, ok := tr.Lookup(oid); ok {
 			return out, nil
 		}

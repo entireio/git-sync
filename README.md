@@ -27,7 +27,7 @@ The main commands are:
 
 `sync` automatically bootstraps an empty target, so the same command covers initial seeding and ongoing sync. To preview what would happen without pushing, run `git-sync plan` — it takes the same flags as `sync`, and `--mode replicate` previews a `replicate` run.
 
-For one-off SHA1 → SHA256 repo conversion, `git-sync convert-sha256` fetches from an HTTP(S) or remote-helper (e.g. `entire://`) source and writes a new SHA256 bare repo on disk, converting objects as git does for `extensions.compatObjectFormat` (signatures kept), with an origin-notes ref, a sidecar mapping file and optional commit-message hash rewrites. `sync` from that SHA256 repository back to the original SHA1 one translates objects the same way, so the original can stay as a read-only reference. See [docs/convert-sha256.md](docs/convert-sha256.md).
+For one-off SHA1 → SHA256 repo conversion, `git-sync convert-sha256` fetches from an HTTP(S) or remote-helper (e.g. `entire://`) source and writes a new SHA256 bare repo on disk or pushes it to a SHA256 remote, converting objects as git does for `extensions.compatObjectFormat` (signatures kept), with an origin-notes ref, a sidecar mapping file and optional commit-message hash rewrites. `sync` from that SHA256 repository back to the original SHA1 one translates objects the same way, so the original can stay as a read-only reference. See [docs/convert-sha256.md](docs/convert-sha256.md).
 
 For command examples, JSON output, auth, protocol flags, and advanced command notes, see [docs/usage.md](docs/usage.md).
 
@@ -154,7 +154,7 @@ Yes. `git-sync` supports SSH remotes through the local `ssh` binary, including
 For any scheme it has no native transport for, `git-sync` falls back to a git
 remote helper named `git-remote-<scheme>` on `PATH`, exactly as `git` does. With
 `git-remote-entire` installed, `entire://` URLs work for both fetch and push and
-authenticate through the helper. `convert-sha256` accepts them as a source too. See
+authenticate through the helper. `convert-sha256` accepts them as a source or a push target too. See
 [Remote-helper schemes](docs/usage.md#remote-helper-schemes).
 
 ### Does it run as a daemon or watch for changes?
