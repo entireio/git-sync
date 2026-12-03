@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	gitsync "entire.io/entire/git-sync"
 	"entire.io/entire/git-sync/cmd/git-sync/internal/sha256convert"
@@ -17,14 +18,21 @@ func newConvertSHA256Cmd() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "convert-sha256 [flags] <source-url> <target-dir>",
-		Short: "One-off SHA1 → SHA256 conversion of a remote repo into a local bare repo",
+		Use:   "convert-sha256 [flags] <source-url> <target-dir|target-url>",
+		Short: "One-off SHA1 → SHA256 conversion of a remote repo into a local bare repo or a remote one",
 		Long: `convert-sha256 fetches a pack from a SHA1 source and writes a new
 SHA256 bare repository on disk at <target-dir>. Every reachable object is
 re-hashed under SHA256 and tree/commit/tag references are rewritten, as
 git converts objects for extensions.compatObjectFormat: commit gpgsig and
 gpgsig-sha256 headers are kept, mergetag headers are converted, and every
 converted object converts back to its SHA1 original byte for byte.
+
+When the target is a URL (it contains "://") or --target-url is set, the
+result is pushed to that existing SHA256 repository after the conversion,
+and after --check when it is passed. Only refs the target lacks are created.
+A ref the target holds at another object fails the run before anything is
+pushed. The conversion goes to a temporary directory unless --target-dir
+is also set.
 
 The source is an HTTP(S) URL or a URL whose scheme has a git remote helper
 named git-remote-<scheme> on PATH, such as entire:// with git-remote-entire.
@@ -81,6 +89,8 @@ submodule repository first and re-point .gitmodules.`,
 		"send follow-up source RPCs to the final /info/refs redirect host")
 	addSourceAuth(cmd, &req.SourceAuth)
 	cmd.Flags().StringVar(&req.TargetDir, "target-dir", "", "directory to initialize as a SHA256 bare repository")
+	cmd.Flags().StringVar(&req.TargetURL, "target-url", "", "existing SHA256 repository to push the converted refs to")
+	addTargetAuth(cmd, &req.TargetAuth)
 
 	allRefsFlag(cmd, allRefsUsageScopeOnly, &req.AllRefs)
 	excludeRefPrefixFlag(cmd, &req.ExcludeRefPrefixes)
@@ -102,6 +112,10 @@ submodule repository first and re-point .gitmodules.`,
 		"write the full SHA1 → SHA256 mapping as a TSV to this path; useful for rewriting external references")
 	cmd.Flags().BoolVar(&req.RewriteMessages, "rewrite-messages", false,
 		"rewrite SHA1 hash references found in commit and tag messages to SHA256; rewritten objects no longer convert back to their SHA1 originals, so their signatures stop verifying")
+	cmd.Flags().StringSliceVar(&req.CommitHeaders.Copy, "copy-commit-header", nil,
+		"copy this commit header, which git does not convert, byte for byte; its value must never hold an object ID (repeatable; change-id is always copied)")
+	cmd.Flags().StringSliceVar(&req.CommitHeaders.Translate, "translate-commit-header", nil,
+		"translate the single object ID this commit header holds, as for a parent (repeatable)")
 	cmd.Flags().Bool("no-rewrite-messages", false, "no effect: messages are no longer rewritten unless --rewrite-messages is passed")
 	if err := cmd.Flags().MarkDeprecated("no-rewrite-messages", "messages are no longer rewritten by default; pass --rewrite-messages to opt in"); err != nil {
 		panic(err)
@@ -113,14 +127,26 @@ submodule repository first and re-point .gitmodules.`,
 	return cmd
 }
 
-// resolveConvertSHA256Args fills the source URL and target dir from flags
-// and/or positional args (see resolvePositionalEndpoints) and requires both.
+// resolveConvertSHA256Args fills the source URL and the target from flags
+// and/or positional args (see resolvePositionalEndpoints). A positional
+// target containing "://" is a URL to push to, anything else a directory.
 func resolveConvertSHA256Args(req *sha256convert.Request, args []string) error {
-	if err := resolvePositionalEndpoints(&req.SourceURL, &req.TargetDir, args); err != nil {
+	target := ""
+	if err := resolvePositionalEndpoints(&req.SourceURL, &target, args); err != nil {
 		return err
 	}
-	if req.SourceURL == "" || req.TargetDir == "" {
-		return errors.New("convert-sha256 requires a source URL and a target directory")
+	switch {
+	case target == "":
+	case strings.Contains(target, "://") && req.TargetURL == "":
+		req.TargetURL = target
+	case !strings.Contains(target, "://") && req.TargetDir == "":
+		req.TargetDir = target
+	default:
+		// The argument is not quoted. It may be a URL carrying credentials.
+		return errors.New("unexpected argument: the target is already set via flags")
+	}
+	if req.SourceURL == "" || (req.TargetDir == "" && req.TargetURL == "") {
+		return errors.New("convert-sha256 requires a source URL and a target directory or URL")
 	}
 	return nil
 }

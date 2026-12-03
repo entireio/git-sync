@@ -309,6 +309,8 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest) (syncer.C
 		BestEffort:                    req.Policy.BestEffort,
 		Atomic:                        req.Policy.Atomic,
 		RetranslateTags:               req.Policy.RetranslateTags,
+		CopyCommitHeaders:             req.Policy.CopyCommitHeaders,
+		TranslateCommitHeaders:        req.Policy.TranslateCommitHeaders,
 		AllowEmptySource:              req.Policy.AllowEmptySource,
 		AllowEmptyScope:               req.Policy.AllowEmptyScope,
 		SourceAssertedEmpty:           req.Policy.SourceAssertedEmpty,

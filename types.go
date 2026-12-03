@@ -189,8 +189,17 @@ type SyncPolicy struct {
 	// The tags themselves are never changed. A tag whose translation differs
 	// from the target's gets no notes. It translates the history of every
 	// tag on each run, so turn it on to repair notes, not on every run.
-	RetranslateTags bool         `json:"retranslateTags,omitempty"`
-	Protocol        ProtocolMode `json:"protocol"`
+	RetranslateTags bool `json:"retranslateTags,omitempty"`
+	// CopyCommitHeaders and TranslateCommitHeaders apply to a sync that
+	// translates a SHA256 source into a SHA1 target. They name commit
+	// headers git does not convert, which the translation otherwise
+	// refuses because one might embed an object ID. A copied header is kept
+	// byte for byte. A translated header holds one object ID, mapped as a
+	// parent is. change-id is always copied. Give the lists convert-sha256
+	// was given, or the commits do not convert back to their SHA1 originals.
+	CopyCommitHeaders      []string     `json:"copyCommitHeaders,omitempty"`
+	TranslateCommitHeaders []string     `json:"translateCommitHeaders,omitempty"`
+	Protocol               ProtocolMode `json:"protocol"`
 	// SourceAssertedEmpty and TargetAssertedEmpty are your authoritative
 	// statements that the source and target repositories hold no refs at all
 	// — from a repository-state query on each side, not from a ref listing.
