@@ -1,7 +1,8 @@
 // Package sha256convert implements a one-off SHA1 → SHA256 conversion for a
-// single repository. It fetches a pack from a remote SHA1 HTTP endpoint into
-// a temporary on-disk SHA1 bare repo, then walks every reachable object and
-// re-emits it under SHA256 into a new bare repo at the user-supplied path.
+// single repository. It fetches a pack from a remote SHA1 repository, over
+// HTTP(S) or a git remote helper such as git-remote-entire, into a temporary
+// on-disk SHA1 bare repo, then walks every reachable object and re-emits it
+// under SHA256 into a new bare repo at the user-supplied path.
 //
 // Objects are converted by package translate, as git converts them for
 // extensions.compatObjectFormat, so signatures are kept and each converted
@@ -25,7 +26,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -42,6 +42,7 @@ import (
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/storer"
+	"github.com/go-git/go-git/v6/plumbing/transport"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 
 	gitsync "entire.io/entire/git-sync"
@@ -913,25 +914,10 @@ func removeDirContents(dir string) {
 }
 
 func openSource(ctx context.Context, req Request, planCfg planner.PlanConfig) (gitproto.Conn, *gitproto.RefService, []*plumbing.Reference, error) {
-	ep, err := url.Parse(req.SourceURL)
+	conn, err := newSourceConn(req)
 	if err != nil {
-		// url.Parse wraps the raw URL in its error (`parse "<url>": ...`),
-		// which would leak embedded credentials (https://user:token@host)
-		// into status output, logs, and CI. Surface only the underlying reason.
-		return nil, nil, nil, fmt.Errorf("parse source URL: %w", redact.URLError(err))
+		return nil, nil, nil, err
 	}
-	if ep.Scheme != "http" && ep.Scheme != "https" {
-		return nil, nil, nil, fmt.Errorf("convert-sha256 currently supports HTTP/HTTPS sources only; got %q", ep.Scheme)
-	}
-	authMethod := auth.Resolve(auth.Endpoint{
-		Username:      req.SourceAuth.Username,
-		Token:         req.SourceAuth.Token,
-		BearerToken:   req.SourceAuth.BearerToken,
-		SkipTLSVerify: req.SourceAuth.SkipTLSVerify,
-	}, ep)
-	httpClient := &http.Client{Transport: gitproto.NewHTTPTransport(req.SourceAuth.SkipTLSVerify)}
-	conn := gitproto.NewHTTPConnWithClient(ep, "source", authMethod, httpClient)
-	conn.FollowInfoRefsRedirect = req.SourceFollowInfoRefsRedirect
 
 	mode := string(req.ProtocolMode)
 	if mode == "" {
@@ -944,6 +930,49 @@ func openSource(ctx context.Context, req Request, planCfg planner.PlanConfig) (g
 		return nil, nil, nil, fmt.Errorf("list source refs: %w", err)
 	}
 	return conn, svc, refs, nil
+}
+
+// newSourceConn returns the connection to the source. The URL is parsed the
+// way git and sync parse it, so an SCP-style address such as
+// git@host:repo.git is SSH and a bare path is a local repository. HTTP and
+// HTTPS use the native transport. SSH and local sources are not supported,
+// and as in sync neither is handed to a helper. Any other scheme, such as
+// entire://, goes through the git remote helper git-remote-<scheme>, as it
+// does for sync. The helper is handed the URL as given and owns
+// authentication, so the source auth flags and
+// --source-follow-info-refs-redirect do not apply to it.
+func newSourceConn(req Request) (gitproto.Conn, error) {
+	ep, err := transport.ParseURL(req.SourceURL)
+	if err != nil {
+		// The parse error can quote the raw URL, which would leak embedded
+		// credentials (https://user:token@host) into status output, logs,
+		// and CI. Surface only a reason that cannot carry the URL.
+		return nil, fmt.Errorf("parse source URL: %w", redact.ParseError(err))
+	}
+	switch ep.Scheme {
+	case "http", "https":
+		// native HTTP transport, built below
+	case "ssh", "git+ssh":
+		return nil, errors.New("SSH sources are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://")
+	case "file", "":
+		return nil, errors.New("local sources are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://")
+	default:
+		helperPath, ok := gitproto.LookupRemoteHelper(ep.Scheme)
+		if !ok {
+			return nil, fmt.Errorf("no git-remote-%s found on PATH for a %s:// source; sources must be HTTP(S) or have a git remote helper", ep.Scheme, ep.Scheme)
+		}
+		return gitproto.NewHelperConn(helperPath, ep, req.SourceURL, "source"), nil
+	}
+	authMethod := auth.Resolve(auth.Endpoint{
+		Username:      req.SourceAuth.Username,
+		Token:         req.SourceAuth.Token,
+		BearerToken:   req.SourceAuth.BearerToken,
+		SkipTLSVerify: req.SourceAuth.SkipTLSVerify,
+	}, ep)
+	httpClient := &http.Client{Transport: gitproto.NewHTTPTransport(req.SourceAuth.SkipTLSVerify)}
+	conn := gitproto.NewHTTPConnWithClient(ep, "source", authMethod, httpClient)
+	conn.FollowInfoRefsRedirect = req.SourceFollowInfoRefsRedirect
+	return conn, nil
 }
 
 // translator walks the SHA1 source store, rewrites object content with

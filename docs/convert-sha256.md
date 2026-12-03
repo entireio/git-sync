@@ -1,7 +1,7 @@
 # SHA1 → SHA256 Conversion
 
 `git-sync convert-sha256` is a one-off migration command that fetches a pack
-from a SHA1 HTTP source and writes a new SHA256 bare repository on disk.
+from a SHA1 source and writes a new SHA256 bare repository on disk.
 Every reachable object is re-hashed under SHA256 and tree, commit, and tag
 references are rewritten accordingly. The command does not push to a
 remote, does not modify the source, and is meant to run once per repo.
@@ -37,9 +37,26 @@ GITSYNC_SOURCE_TOKEN=ghp_xxx git-sync convert-sha256 \
   /path/to/out.git
 ```
 
+The source can also be any URL whose scheme has a git remote helper named
+`git-remote-<scheme>` on `PATH`, such as an `entire://` URL with
+`git-remote-entire` installed by the Entire CLI:
+
+```bash
+git-sync convert-sha256 \
+  entire://cluster-host/et/project/repo \
+  /path/to/out.git
+```
+
+The helper handles authentication, so `--source-token` and the other
+source auth flags, and `--source-follow-info-refs-redirect`, do not apply.
+Helper sources are fetched over protocol v2, so `--protocol v1` is refused.
+See [Remote-helper schemes](usage.md#remote-helper-schemes). SSH sources are
+not supported.
+
 ## What It Does
 
-1. Probes the source via smart HTTP and lists every in-scope ref.
+1. Probes the source via smart HTTP, or through its remote helper, and
+   lists every in-scope ref.
 2. Fetches a single self-contained pack via `upload-pack` into a
    temporary on-disk SHA1 bare repo (cleaned up at the end unless
    `--keep-source-objects` is passed).

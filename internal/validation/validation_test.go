@@ -1,6 +1,7 @@
 package validation
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-git/v6/plumbing"
@@ -110,6 +111,32 @@ func TestValidateEndpoints(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("ValidateEndpoints(%q, %q) = %v, want nil", tt.source, tt.target, err)
+			}
+		})
+	}
+}
+
+func TestValidateEndpointsDoesNotLeakCredentials(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+	urls := []string{
+		"https://user:" + secret + "@example.com/r.git",
+		"https://" + secret + "@example.com/r.git",
+		"ssh://user:" + secret + "@example.com/r.git",
+		"entire://user:" + secret + "@example.com/r.git",
+		secret + "@example.com:r.git",
+	}
+	for _, u := range urls {
+		t.Run(u, func(t *testing.T) {
+			t.Parallel()
+
+			err := ValidateEndpoints(u, u)
+			if err == nil {
+				t.Fatalf("ValidateEndpoints(%q, %q) = nil, want error", u, u)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error leaks the credential: %v", err)
 			}
 		})
 	}

@@ -62,3 +62,25 @@ func URLError(err error) error {
 	}
 	return err
 }
+
+// errInvalidURL replaces a URL parse error that may quote its input.
+var errInvalidURL = errors.New("invalid URL")
+
+// ParseError is URLError for errors returned by a URL parser that may also
+// fail with errors other than *url.Error. go-git's transport.ParseURL, for
+// instance, rejects a non-absolute URL with "invalid endpoint: <url>", which
+// quotes the input verbatim. A *url.Error yields its underlying cause, and
+// anything else yields a generic error, because its message cannot be
+// trusted to be free of the URL.
+//
+// A nil error yields nil.
+func ParseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Err
+	}
+	return errInvalidURL
+}

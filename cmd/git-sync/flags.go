@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -162,7 +163,9 @@ func resolvePositionalEndpoints(source, target *string, args []string) error {
 		positional = positional[1:]
 	}
 	if len(positional) > 0 {
-		return fmt.Errorf("unexpected argument %q: source and target are already set via flags or earlier positionals", positional[0])
+		// The leftover argument is not quoted. It is usually a URL and may
+		// carry credentials in its userinfo.
+		return errors.New("unexpected argument: source and target are already set via flags or earlier positionals")
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"entire.io/entire/git-sync/internal/redact"
 	"github.com/go-git/go-git/v6/plumbing"
 )
 
@@ -65,7 +66,9 @@ func ValidateEndpoints(sourceURL, targetURL string) error {
 		return nil
 	}
 	if src == dst {
-		return fmt.Errorf("source and target must not be the same repository: %s", src)
+		// src keeps the userinfo of anything but an HTTP(S) URL, so report
+		// the redacted input instead.
+		return fmt.Errorf("source and target must not be the same repository: %s", redact.URL(strings.TrimSpace(sourceURL)))
 	}
 	return nil
 }

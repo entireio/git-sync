@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/go-git/go-git/v6/plumbing/transport"
 )
 
 // RemoteHelperLookPath resolves the git remote-helper binary for a URL scheme,
@@ -95,8 +97,16 @@ func (c *HelperConn) Close() error { return nil }
 // The helper strips the smart-HTTP "# service=" banner itself, so the bytes
 // returned match what the SSH transport produces — bannerless and terminated by
 // a flush, which both DecodeV2Capabilities and decodeV1AdvRefs already accept.
+//
+// For upload-pack the helper always answers with a protocol v2 advertisement,
+// so a v1 request (an empty gitProtocol) is refused up front. Otherwise the
+// caller would decode the v2 capabilities as a v1 ref list and fail with an
+// unrelated error. receive-pack stays on v0, which the helper serves as is.
 func (c *HelperConn) RequestInfoRefs(ctx context.Context, service string, gitProtocol string) ([]byte, error) {
-	_ = gitProtocol // the helper negotiates v2 with the remote itself
+	if service == transport.UploadPackService && gitProtocol != GitProtocolV2 {
+		return nil, fmt.Errorf("%s remote helper %s supports only protocol v2 for fetches, so --protocol v1 cannot be used with it",
+			c.Label, c.HelperPath)
+	}
 	proc, err := c.dial(ctx, service)
 	if err != nil {
 		return nil, err
