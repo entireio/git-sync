@@ -39,7 +39,7 @@
       "transcript": "/1/full.jsonl",
       "compact_transcript": "/1/transcript.jsonl",
       "content_hash": "/1/content_hash.txt",
-      "prompt": "/1/prompt.txt"
+      "prompt": ""
     },
     {
       "metadata": "/2/metadata.json",
@@ -50,11 +50,11 @@
     }
   ],
   "token_usage": {
-    "input_tokens": 312,
-    "cache_creation_tokens": 390977,
-    "cache_read_tokens": 23077650,
-    "output_tokens": 126737,
-    "api_call_count": 149
+    "input_tokens": 34,
+    "cache_creation_tokens": 8555,
+    "cache_read_tokens": 2067883,
+    "output_tokens": 4906,
+    "api_call_count": 15
   },
   "redaction": {
     "replacements": 177,
