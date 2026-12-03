@@ -1,0 +1,43 @@
+{
+  "cli_version": "0.13.5-nightly.202611250617.c5f58fc0a.0.20261125200220-e362dd9f946a",
+  "checkpoint_id": "01M8WSAAZ555HREE29DMF3B9D8",
+  "strategy": "manual-commit",
+  "branch": "feat/convert-sha256-and-push",
+  "checkpoints_count": 3,
+  "files_touched": [
+    "CHANGELOG.md",
+    "README.md",
+    "cmd/git-sync/convert_sha256.go",
+    "docs/convert-sha256.md"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 30,
+    "cache_creation_tokens": 7218,
+    "cache_read_tokens": 1718299,
+    "output_tokens": 4344,
+    "api_call_count": 13
+  },
+  "redaction": {
+    "replacements": 38,
+    "layers": {
+      "betterleaks": 28,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 8,
+      "credentialed_uri": 22,
+      "entropy": 2,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
