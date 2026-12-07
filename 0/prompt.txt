@@ -1,0 +1,9 @@
+We should fail if there is a gitmodule in the repository, until support to it is properly added
+
+---
+
+go ahead
+
+---
+
+retry

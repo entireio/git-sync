@@ -1,0 +1,54 @@
+{
+  "cli_version": "0.13.7-nightly.202612040616.f95c480b1.0.20261205204342-11c2ddbeed8e",
+  "checkpoint_id": "01M9855EKVCHR2H59QMZPB3ZBN",
+  "session_id": "d9daad3c-b0b4-41b2-80c9-14545ea2d1f4",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-07T11:45:30.698683668Z",
+  "branch": "feat/convert-sha256-and-push",
+  "checkpoints_count": 3,
+  "save_step_count": 2,
+  "files_touched": [
+    "CHANGELOG.md",
+    "cmd/git-sync/internal/sha256convert/sha256convert.go",
+    "cmd/git-sync/internal/sha256convert/sha256convert_test.go",
+    "cmd/git-sync/internal/sha256convert/submodule_e2e_test.go",
+    "docs/convert-sha256.md"
+  ],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "f48e908b0741",
+  "checkpoint_transcript_start": 1050,
+  "transcript_lines_at_start": 1050,
+  "compact_transcript_start": 146,
+  "token_usage": {
+    "input_tokens": 60,
+    "cache_creation_tokens": 111013,
+    "cache_read_tokens": 3506473,
+    "output_tokens": 16530,
+    "api_call_count": 30
+  },
+  "session_token_usage": {
+    "input_tokens": 342,
+    "cache_creation_tokens": 495065,
+    "cache_read_tokens": 24932094,
+    "output_tokens": 139139,
+    "api_call_count": 166
+  },
+  "redaction": {
+    "replacements": 21,
+    "layers": {
+      "betterleaks": 12,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 5,
+      "credentialed_uri": 12,
+      "entropy": 4,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 8
+  }
+}
