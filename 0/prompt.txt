@@ -1,0 +1,55 @@
+Improve the UX for git-sync convert-sha256. Create a new branch off feat/convert-sha256-and-push.
+
+The output to the user should be more user friendly, here's the current:
+
+
+<pasted_content id="cf4a">
+ git-sync convert-sha256 --check --all-refs \
+    https://github.com/go-git/go-git.git \
+    entire://aws-eu-central-1.entire.io/et/go-git/go-git-sha256
+  excluding 1872 foreign pull/merge-request ref(s) from --all-refs (pass --include-pull-refs to convert them) ...
+  fetching 154 ref(s) from https://github.com/go-git/go-git.git ...
+  discovering reachable objects ...
+  translating objects to sha256 ...
+  verifying output ...
+    ✓ config: extensions.objectformat = sha256
+    ✓ HEAD: db9f2ac621f043c7ac33b987b91193b7ee428236d5adbe696934e88c5a387ae0
+    ✓ refs: 154 / 154 resolve to objects
+    ✓ git fsck --full: clean
+  pushing to entire://aws-eu-central-1.entire.io/et/go-git/go-git-sha256 ...
+  source: https://github.com/go-git/go-git.git (v2)
+  converted: 13785 blobs, 14160 trees, 4706 commits, 0 tags
+  refs written: 154
+  refs pushed to entire://aws-eu-central-1.entire.io/et/go-git/go-git-sha256: 155
+  excluded 1872 foreign pull/merge-request ref(s) (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*) from --all-refs; pass --include-pull-refs to convert them
+  origin notes ref: refs/notes/sha1-origin (use git notes --ref=sha1-origin show <sha256> to recover old SHA1)
+  I've then cloned both locally:
+  git clone https://github.com/go-git/go-git.git ~/git/tmp/git-sync/go-git-sha1
+  Cloning into '/home/levi/git/tmp/git-sync/go-git-sha1'...
+  remote: Enumerating objects: 32651, done.
+  remote: Counting objects: 100% (12516/12516), done.
+  remote: Compressing objects: 100% (2553/2553), done.
+  remote: Total 32651 (delta 11123), reused 9979 (delta 9963), pack-reused 20135 (from 3)
+  Receiving objects: 100% (32651/32651), 12.21 MiB | 36.14 MiB/s, done.
+  Resolving deltas: 100% (21832/21832), done.
+  entire repo clone /et/go-git/go-git-sha256 ~/git/tmp/git-sync/go-git-sha256
+  Using context 'github:pjbgf@eu.auth.entire.io'.
+  Cloning entire://aws-eu-central-1.entire.io/et/go-git/go-git-sha256
+  Cloning into '/home/levi/git/tmp/git-sync/go-git-sha256'...
+  remote: beep boop
+  Receiving objects: 100% (32651/32651), 25.08 MiB | 35.48 MiB/s, done.
+  Resolving deltas: 100% (15442/15442), done.
+  COnfirm that they are both the same in terms of contents. and that the latter can be reversed into the former.
+</pasted_content id="cf4a">
+
+
+I want it to:
+- Summarise push progress as opposed to show it verbose.
+- Have a high level line for each operation.
+- Add a flag whereby all the reference tips are cross check (transition back to sha1 and confirm if they still match the previous values)
+- Have better visual cues for successful operations
+- For HEAD, add the previous value as well so users can quickly tell previous vs new HEAD
+
+---
+
+go ahead
