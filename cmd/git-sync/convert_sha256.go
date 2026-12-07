@@ -99,9 +99,11 @@ submodule repository first and re-point .gitmodules.`,
 	addProtocolFlag(cmd, &protocolVal)
 	cmd.Flags().BoolVarP(&req.Verbose, "verbose", "v", false, "verbose logging")
 	cmd.Flags().BoolVar(&req.Progress, "progress", false,
-		"show live per-phase object counts on stderr (TTY only)")
+		"show live object counts beside the running phase on stderr (TTY only)")
 	cmd.Flags().BoolVar(&req.Check, "check", false,
 		"verify the output after conversion (config, HEAD, refs, git fsck --full)")
+	cmd.Flags().BoolVar(&req.VerifyTips, "verify-tips", false,
+		"also convert every ref tip back to SHA1, from its whole history, and confirm it matches the source; implies --check and cannot be combined with --rewrite-messages")
 	cmd.Flags().StringVar(&req.SignMode, "sign-mode", sha256convert.SignModeNone,
 		"post-conversion signing: `none` (default), or `tips` to sign each branch tip as refs/tags/converted/<branch> via `git tag -s`")
 	cmd.Flags().StringVar(&req.SignKey, "sign-key", "",

@@ -158,10 +158,12 @@ run after the conversion, leaving a valid repository without the tags.
 --translate-commit-header <h>  map the one object ID header h holds; repeatable
 --no-origin-notes          skip refs/notes/sha1-origin
 --check                    verify config, HEAD, refs and git fsck
+--verify-tips              also convert every ref tip back to SHA1 and compare
+                           with the source (implies --check)
 --sign-mode none|tips      sign each branch tip as refs/tags/converted/<branch>
 --sign-key <id>            key for git tag -s -u
 --keep-source-objects      keep the temporary SHA1 store and conversion
---progress                 live object counts (TTY only)
+--progress                 live object counts beside the running phase (TTY only)
 --json, --verbose
 ```
 
@@ -230,22 +232,69 @@ is decoded twice, once to discover the reachable set and once to translate.
 **Abbreviated hashes in messages are a linear scan** under
 `--rewrite-messages`, fine up to about 100k commits.
 
+## Output
+
+Each step prints one line on stderr when it ends, marked `✓` or `✗`, with
+the time it took. On a terminal the running step is shown in place with a
+spinner, and `--progress` adds live object counts to it. The lines are
+coloured unless `NO_COLOR` is set. Piped or redirected output gets the
+outcome lines only, without control sequences.
+
+```
+✓ Found 154 refs to convert on https://github.com/go-git/go-git.git, skipping 1,872 pull/merge-request refs (0.4s)
+✓ Fetched 154 refs over protocol v2 (1.6s)
+✓ Found 32,658 objects reachable from them (0.7s)
+✓ Converted 32,658 objects to SHA256: 13,790 blobs, 14,162 trees, 4,706 commits, 0 tags (4.5s)
+✓ Wrote 154 refs, HEAD → refs/heads/main
+✓ Recorded the original SHA1 of 4,706 commits in refs/notes/sha1-origin (0.2s)
+✓ Verified the converted repository (2.5s)
+    ✓ config           extensions.objectformat = sha256
+    ✓ HEAD             refs/heads/main
+                       sha1    9dd271421a590a82245357b60786f783de67678d
+                       sha256  db9f2ac621f043c7ac33b987b91193b7ee428236d5adbe696934e88c5a387ae0
+    ✓ refs             154 / 154 resolve to objects
+    ✓ git fsck --full  clean
+    ✓ tips             154 / 154 convert back to their source SHA1
+✓ Pushed 155 refs and 32,658 objects to entire://example.test/org/repo (8.4s)
+```
+
+A summary of what the run produced follows on stdout, or as JSON with
+`--json`, where `head` holds HEAD's branch with its SHA1 and SHA256 tips:
+
+```
+source   https://github.com/go-git/go-git.git (protocol v2)
+target   entire://example.test/org/repo
+objects  13,790 blobs, 14,162 trees, 4,706 commits, 0 tags
+refs     154 refs converted, 155 pushed
+HEAD     refs/heads/main
+         sha1    9dd271421a590a82245357b60786f783de67678d
+         sha256  db9f2ac621f043c7ac33b987b91193b7ee428236d5adbe696934e88c5a387ae0
+notes    refs/notes/sha1-origin maps each commit to its SHA1: git notes --ref=sha1-origin show <sha256>
+skipped  1,872 pull/merge-request refs (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*). Pass --include-pull-refs to convert them.
+```
+
+The pushed count includes `refs/notes/sha1-origin`. `--verbose` prints the
+protocol detail of the fetch and the push, and turns off the in-place line.
+
 ## Verifying the Output
 
-`--check` prints one line per check and fails the run on any failure:
+`--check` lists one line per check under the verification step and fails
+the run on any failure. The refs count excludes the side outputs. fsck is
+skipped when `git` is not on `PATH`. Results are also in `--json`'s
+`checks`.
 
-```
-  ✓ config: extensions.objectformat = sha256
-  ✓ HEAD: ffe9fff421b77f2dcc049a95b3b8ba7b9da8976dd61bcf35e9fe2d993babc470
-  ✓ refs: 37 / 37 resolve to objects
-  ✓ git fsck --full: clean
-```
+`--check` alone does not compare the result with the source.
+`--verify-tips` does: it converts every converted ref tip back to SHA1 and
+checks that it is the source tip. Each object is converted back from what
+the SHA256 repository holds, the objects it names first, and the mapping
+built during the conversion is not consulted. A tip therefore matches only
+when its whole history converts back to the source byte for byte. It reads
+every object once more, so on a large repository it takes about as long as
+the conversion. It implies `--check` and cannot be combined with
+`--rewrite-messages`, whose rewritten objects no longer convert back.
 
-The refs count excludes the side outputs. fsck is skipped when `git` is not
-on `PATH`. Results are also in `--json`'s `checks`.
-
-`--check` does not compare the result with the source. Two checks do, and
-the second relies on git alone.
+Two manual checks cover the same ground, and the second relies on git
+alone.
 
 **Every source ref points at the right object.** Map each converted ref
 back through the `--write-mapping` file and diff it with the source:

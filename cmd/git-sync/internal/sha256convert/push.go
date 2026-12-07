@@ -41,43 +41,44 @@ func openTarget(ctx context.Context, req Request) (gitproto.Conn, *packp.AdvRefs
 }
 
 // pushConverted pushes every ref of the converted repository, and every
-// object in it, to req.TargetURL. It returns how many refs it updated.
-func pushConverted(ctx context.Context, req Request, store storer.Storer, head plumbing.ReferenceName) (int, error) {
+// object in it, to req.TargetURL. It returns how many refs it updated and
+// how many objects it sent.
+func pushConverted(ctx context.Context, req Request, store storer.Storer, head plumbing.ReferenceName) (int, int, error) {
 	conn, adv, err := openTarget(ctx, req)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer conn.Close()
 
 	remoteRefs, _, err := gitproto.AdvRefsToSlice(adv)
 	if err != nil {
-		return 0, fmt.Errorf("decode target refs: %w", err)
+		return 0, 0, fmt.Errorf("decode target refs: %w", err)
 	}
 	local, err := localRefs(store)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	commands, err := planPush(local, gitproto.RefHashMap(remoteRefs), head)
 	if err != nil || len(commands) == 0 {
-		return 0, err
+		return 0, 0, err
 	}
 	hashes, err := allObjects(store)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	pusher := gitproto.NewPusher(conn, adv, req.Verbose)
 	// The pack goes with the first command. receive-pack keeps every object
 	// it receives, so the remaining commands only move ref pointers.
 	if err := pusher.PushObjects(ctx, commands[:1], store, hashes); err != nil {
-		return 0, fmt.Errorf("push %s: %w", commands[0].Name, err)
+		return 0, 0, fmt.Errorf("push %s: %w", commands[0].Name, err)
 	}
 	if len(commands) > 1 {
 		if err := pusher.PushCommands(ctx, commands[1:]); err != nil {
-			return 1, fmt.Errorf("push refs: %w", err)
+			return 1, len(hashes), fmt.Errorf("push refs: %w", err)
 		}
 	}
-	return len(commands), nil
+	return len(commands), len(hashes), nil
 }
 
 // planPush lists the ref creations that publish every ref in local on the

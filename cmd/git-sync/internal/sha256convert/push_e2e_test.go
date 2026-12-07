@@ -59,6 +59,7 @@ func TestRun_PushToRemote(t *testing.T) {
 		TargetAuth:  gitsync.EndpointAuth{Username: "git-sync", Token: token},
 		AllRefs:     true,
 		Check:       true,
+		VerifyTips:  true,
 		MappingFile: filepath.Join(root, "mapping.tsv"),
 		Out:         io.Discard,
 	}
@@ -77,9 +78,26 @@ func TestRun_PushToRemote(t *testing.T) {
 		t.Fatalf("refused runs changed the target refs:\n%s", got)
 	}
 
+	var progress strings.Builder
+	req.Out = &progress
 	res, err := Run(context.Background(), req)
 	if err != nil {
 		t.Fatalf("convert-sha256 push: %v", err)
+	}
+	tipsChecked := false
+	for _, c := range res.Checks {
+		if !c.OK {
+			t.Errorf("check %s failed: %s", c.Name, c.Detail)
+		}
+		tipsChecked = tipsChecked || c.Name == checkTips
+	}
+	if !tipsChecked {
+		t.Errorf("--verify-tips did not run, checks: %+v", res.Checks)
+	}
+	for _, want := range []string{"✓ Converted ", "✓ Verified the converted repository", "✓ Pushed "} {
+		if !strings.Contains(progress.String(), want) {
+			t.Errorf("status output lacks %q:\n%s", want, progress.String())
+		}
 	}
 	if res.TargetDir != "" {
 		t.Errorf("temporary conversion %s reported after a successful push", res.TargetDir)
@@ -117,6 +135,9 @@ func TestRun_PushToRemote(t *testing.T) {
 		if got := backToSHA1([]string{targetRefs[name]})[0]; got != sha1 {
 			t.Errorf("%s converts back to %s, want the source's %s", name, got, sha1)
 		}
+	}
+	if res.Head == nil || res.Head.SHA1 != sourceRefs[res.Head.Ref] || res.Head.SHA256 != targetRefs[res.Head.Ref] {
+		t.Errorf("Head = %+v, want the source and target tips of the same branch", res.Head)
 	}
 
 	sourceObjects := reachableObjects(t, origin, "--exclude=refs/pull/*")
