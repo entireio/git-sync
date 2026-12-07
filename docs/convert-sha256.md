@@ -48,8 +48,8 @@ The output has `extensions.objectformat = sha256` and a
 
 1. Lists the in-scope source refs and fetches one self-contained pack
    into a temporary SHA1 store (kept with `--keep-source-objects`).
-2. Walks every reachable object. An unresolvable submodule gitlink fails
-   the run here, before any output is written.
+2. Walks every reachable object. A submodule gitlink fails the run here,
+   before any output is written.
 3. Initializes a bare SHA256 repository and translates every object in
    dependency order:
    - **Blobs** are re-hashed, content unchanged.
@@ -178,9 +178,11 @@ after the cutover carry. Earlier versions of this command stripped
 signatures and `mergetag` headers and rewrote messages, so their output
 does not convert back; `refs/notes/sha1-origin` still records the origin.
 
-**Submodule gitlinks fail the run.** A gitlink names a commit in another
-repository, and a SHA1 hash cannot sit in a SHA256 tree. Convert the
-submodule repository first.
+**Submodules are not supported yet.** Any submodule gitlink in the
+converted history fails the run before anything is written, and the error
+names the submodule. A gitlink names a commit in the repository
+`.gitmodules` points at, which still serves SHA1 objects, so a gitlink
+rewritten to SHA256 would name a commit no clone can fetch.
 
 **Replace refs and source notes detach.** `refs/replace/<sha1>` and the
 entries of source `refs/notes/*` trees are named by SHA1 hashes, so they no

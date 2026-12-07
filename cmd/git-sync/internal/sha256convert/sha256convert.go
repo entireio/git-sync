@@ -6,11 +6,8 @@
 //
 // Objects are converted by package translate, as git converts them for
 // extensions.compatObjectFormat, so signatures are kept and each converted
-// object converts back to its SHA1 original. Any submodule gitlink fails
-// the run so the caller chooses which refs to exclude. The linked-to repository's URL
-// still points at an upstream SHA1 store, which has no way to resolve a
-// SHA256-rewritten gitlink, so rewriting would produce a tree that
-// fsck-passes but breaks `git submodule update`.
+// object converts back to its SHA1 original. Submodules are not supported
+// yet, so any submodule gitlink fails the run before the target is written.
 //
 // The SHA1 → SHA256 mapping is preserved, so the original hashes stay
 // recoverable: by default as a refs/notes/sha1-origin notes ref in the
@@ -326,6 +323,16 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
+	// cleanupTarget restores the target directory to its state before the
+	// run when the conversion fails. A directory this run created is
+	// removed. One the user created, empty, keeps only what it held.
+	// --keep-source-objects keeps partial state for inspection.
+	cleanupTarget := true
+	defer func() {
+		if cleanupTarget && !req.KeepSourceObjects {
+			cleanupConvertedTarget(targetDir, targetCreated)
+		}
+	}()
 
 	tempDir, err := os.MkdirTemp("", "git-sync-sha256-src-")
 	if err != nil {
@@ -335,23 +342,6 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	defer func() {
 		if cleanupTemp {
 			_ = os.RemoveAll(tempDir)
-		}
-	}()
-
-	// cleanupTarget fires when set, undoing the SHA256 bare repo we
-	// initialize below. Without it, any error after PlainInit leaves
-	// config/objects/refs/HEAD behind, and the next retry hits
-	// ensureEmptyTarget's "not empty" refusal with no indication of how
-	// to recover. We restore the exact pre-run state: if this run created
-	// the target directory, remove it entirely; if the user pre-created it
-	// (empty — a mountpoint, or a dir whose ownership/ACLs they set up),
-	// remove only the entries we added and leave the directory in place.
-	// Suppressed by --keep-source-objects so users can inspect partial
-	// state.
-	cleanupTarget := false
-	defer func() {
-		if cleanupTarget && !req.KeepSourceObjects {
-			cleanupConvertedTarget(targetDir, targetCreated)
 		}
 	}()
 
@@ -439,10 +429,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		return res, fmt.Errorf("fetch source pack: %w", err)
 	}
 
-	// Discover reachable set before initing the target. Submodule
-	// errors surface here, so a failed run leaves the target dir
-	// untouched (it was only ensured-empty so far) rather than half
-	// converted.
+	// Discover the reachable set before initializing the target, so a
+	// submodule fails the run before anything is converted.
 	rootSHA1s := make([]plumbing.Hash, 0, len(desired))
 	for _, d := range desired {
 		rootSHA1s = append(rootSHA1s, d.SourceHash)
@@ -463,7 +451,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		stopDisc()
 	}
 	if err != nil {
-		return res, fmt.Errorf("discover reachable: %w", err)
+		return res, fmt.Errorf("discover reachable objects: %w", err)
 	}
 
 	// Discovery succeeded — safe to materialize the SHA256 target.
@@ -471,11 +459,6 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if err != nil {
 		return res, fmt.Errorf("init SHA256 target at %s: %w", targetDir, err)
 	}
-	// Anything that fails past here would leave the target dir
-	// non-empty (config + HEAD + maybe objects/refs), blocking a
-	// retry on ensureEmptyTarget; arm the deferred cleanup now.
-	cleanupTarget = true
-
 	tr, err := newTranslator(ctx, srcRepo.Storer, dstRepo.Storer, req.RewriteMessages, reachable)
 	if err != nil {
 		return res, err
@@ -1177,15 +1160,27 @@ func newTranslator(ctx context.Context, src storer.Storer, dst storer.EncodedObj
 	}, nil
 }
 
+// SubmoduleError reports a submodule gitlink in the history being
+// converted. convert-sha256 does not support submodules yet.
+type SubmoduleError struct {
+	Tree   plumbing.Hash
+	Name   string
+	Commit plumbing.Hash
+}
+
+func (e *SubmoduleError) Error() string {
+	return fmt.Sprintf("submodule %q (commit %s, in tree %s): convert-sha256 does not support submodules yet",
+		e.Name, e.Commit, e.Tree)
+}
+
 // discoverReachable walks every object reachable from roots (via tree
 // entries, commit tree+parent links, and tag targets) and returns a
 // (SHA1 → object type) map covering the full in-scope set.
 //
-// Submodule gitlinks: any submodule entry (mode 160000) fails the run
-// here, before the target bare repo is initialized — failing fast
-// keeps half-converted state off disk. Rewriting the gitlink to SHA256
-// would produce a tree the upstream .gitmodules repo can never
-// resolve, since it advertises only SHA1.
+// A submodule gitlink (mode 160000) fails the run, since submodules are not
+// supported yet. A gitlink names a commit in the repository .gitmodules
+// points at. That repository still serves SHA1 objects, so a gitlink
+// rewritten to SHA256 would name a commit no clone can fetch.
 //
 // Message-reference edges are not part of this pass; those are added
 // during translation, where the partial mapping is updated as we go.
@@ -1238,22 +1233,7 @@ func discoverReachable(ctx context.Context, src storer.Storer, roots []plumbing.
 			}
 			for _, e := range tree.Entries {
 				if e.Mode == filemode.Submodule {
-					// A submodule gitlink stores a hash that refers to a
-					// commit in a *different* repository — the one named
-					// by the matching .gitmodules URL. Even when that
-					// commit happens to be in our source store, the URL
-					// still points at an upstream SHA1 repo, so rewriting
-					// the gitlink to SHA256 produces a tree that fsck-
-					// passes but breaks `git submodule update` forever:
-					// the upstream advertises only SHA1 hashes. The only
-					// safe answer is to refuse and let the caller scope
-					// the offending ref out (or convert the submodule
-					// upstream first and re-point .gitmodules).
-					return nil, fmt.Errorf(
-						"tree %s contains a submodule gitlink %q at %s; convert-sha256 cannot rewrite submodule pointers "+
-							"because the linked-to repository would still advertise SHA1 hashes — "+
-							"exclude refs that reference it or convert the submodule repository first",
-						sha1, e.Name, e.Hash)
+					return nil, &SubmoduleError{Tree: sha1, Name: e.Name, Commit: e.Hash}
 				}
 				stack = append(stack, e.Hash)
 			}
@@ -1355,7 +1335,7 @@ func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObjec
 // never reach it: discoverReachable refuses them before anything is written.
 func (t *translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
 	if gitlink {
-		return plumbing.ZeroHash, fmt.Errorf("submodule gitlink %s; convert-sha256 refuses to rewrite submodule pointers", oid)
+		return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
 	}
 	return t.translate(oid)
 }
