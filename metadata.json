@@ -22,15 +22,15 @@
       "transcript": "/0/full.jsonl",
       "compact_transcript": "/0/transcript.jsonl",
       "content_hash": "/0/content_hash.txt",
-      "prompt": "/0/prompt.txt"
+      "prompt": ""
     }
   ],
   "token_usage": {
-    "input_tokens": 100,
-    "cache_creation_tokens": 179970,
-    "cache_read_tokens": 7286178,
-    "output_tokens": 59491,
-    "api_call_count": 49
+    "input_tokens": 2,
+    "cache_creation_tokens": 596,
+    "cache_read_tokens": 210295,
+    "output_tokens": 248,
+    "api_call_count": 1
   },
   "redaction": {
     "replacements": 4,
