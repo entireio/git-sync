@@ -1,0 +1,34 @@
+{
+  "cli_version": "0.13.7-nightly.202612040616.f95c480b1.0.20261205204342-11c2ddbeed8e",
+  "checkpoint_id": "01M986PDPDYFFZ7T7S2PWPDPXT",
+  "strategy": "manual-commit",
+  "branch": "deps/go-git-main-sha1cd-v0.8.0",
+  "checkpoints_count": 3,
+  "files_touched": [
+    "internal/gitproto/fetch.go",
+    "internal/gitproto/fetch_test.go"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "redaction": {
+    "replacements": 38,
+    "layers": {
+      "betterleaks": 28,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 8,
+      "credentialed_uri": 22,
+      "entropy": 2,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
