@@ -144,7 +144,9 @@ type Request struct {
 	Out io.Writer
 }
 
-// Counts tallies converted objects by kind.
+// Counts tallies converted objects by kind. Tags counts annotated tag
+// objects only. A lightweight tag is a ref naming a commit and has no
+// object of its own, see RefCounts.
 type Counts struct {
 	Blobs   int `json:"blobs"`
 	Trees   int `json:"trees"`
@@ -152,25 +154,86 @@ type Counts struct {
 	Tags    int `json:"tags"`
 }
 
+// String lists the object counts by kind.
+func (c Counts) String() string {
+	return fmt.Sprintf("%s, %s, %s, %s",
+		plural(c.Blobs, "blob", "blobs"), plural(c.Trees, "tree", "trees"),
+		plural(c.Commits, "commit", "commits"), plural(c.Tags, "annotated tag", "annotated tags"))
+}
+
+// RefCounts tallies converted refs by kind. AnnotatedTags is how many of
+// the Tags refs name a tag object rather than a commit. Other counts refs
+// outside refs/heads/ and refs/tags/, such as refs/notes/*.
+type RefCounts struct {
+	Branches      int `json:"branches"`
+	Tags          int `json:"tags"`
+	AnnotatedTags int `json:"annotatedTags"`
+	Other         int `json:"other"`
+}
+
+// countRefs sorts the converted refs by kind, reading each tip's object
+// type from reachable.
+func countRefs(desired map[plumbing.ReferenceName]planner.DesiredRef, reachable map[plumbing.Hash]plumbing.ObjectType) RefCounts {
+	var c RefCounts
+	for _, d := range desired {
+		switch {
+		case d.TargetRef.IsBranch():
+			c.Branches++
+		case d.TargetRef.IsTag():
+			c.Tags++
+			if reachable[d.SourceHash] == plumbing.TagObject {
+				c.AnnotatedTags++
+			}
+		default:
+			c.Other++
+		}
+	}
+	return c
+}
+
+// String lists the non-zero kinds, splitting tags into lightweight and
+// annotated.
+func (c RefCounts) String() string {
+	var parts []string
+	if c.Branches > 0 {
+		parts = append(parts, plural(c.Branches, "branch", "branches"))
+	}
+	if c.Tags > 0 {
+		var kinds []string
+		if light := c.Tags - c.AnnotatedTags; light > 0 {
+			kinds = append(kinds, formatCount(light)+" lightweight")
+		}
+		if c.AnnotatedTags > 0 {
+			kinds = append(kinds, formatCount(c.AnnotatedTags)+" annotated")
+		}
+		parts = append(parts, plural(c.Tags, "tag", "tags")+" ("+strings.Join(kinds, ", ")+")")
+	}
+	if c.Other > 0 {
+		parts = append(parts, plural(c.Other, "other ref", "other refs"))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // Result is the conversion summary, suitable for JSON output.
 type Result struct {
-	SourceURL            string   `json:"sourceUrl"`
-	TargetDir            string   `json:"targetDir,omitempty"`
-	TargetURL            string   `json:"targetUrl,omitempty"`
-	RefsPushed           int      `json:"refsPushed,omitempty"`
-	ObjectsPushed        int      `json:"objectsPushed,omitempty"`
-	Protocol             string   `json:"protocol"`
-	RefsConverted        int      `json:"refsConverted"`
-	Head                 *Head    `json:"head,omitempty"`
-	Counts               Counts   `json:"counts"`
-	MessageRewrites      int      `json:"messageRewrites"`
-	AmbiguousMessageRefs []string `json:"ambiguousMessageRefs,omitempty"`
-	SkippedPullRefs      int      `json:"skippedPullRefs,omitempty"`
-	OriginNotesRef       string   `json:"originNotesRef,omitempty"`
-	MappingFile          string   `json:"mappingFile,omitempty"`
-	SignedTags           []string `json:"signedTags,omitempty"`
-	Checks               []Check  `json:"checks,omitempty"`
-	TempDir              string   `json:"tempDir,omitempty"`
+	SourceURL            string    `json:"sourceUrl"`
+	TargetDir            string    `json:"targetDir,omitempty"`
+	TargetURL            string    `json:"targetUrl,omitempty"`
+	RefsPushed           int       `json:"refsPushed,omitempty"`
+	ObjectsPushed        int       `json:"objectsPushed,omitempty"`
+	Protocol             string    `json:"protocol"`
+	RefsConverted        int       `json:"refsConverted"`
+	Refs                 RefCounts `json:"refs"`
+	Head                 *Head     `json:"head,omitempty"`
+	Counts               Counts    `json:"counts"`
+	MessageRewrites      int       `json:"messageRewrites"`
+	AmbiguousMessageRefs []string  `json:"ambiguousMessageRefs,omitempty"`
+	SkippedPullRefs      int       `json:"skippedPullRefs,omitempty"`
+	OriginNotesRef       string    `json:"originNotesRef,omitempty"`
+	MappingFile          string    `json:"mappingFile,omitempty"`
+	SignedTags           []string  `json:"signedTags,omitempty"`
+	Checks               []Check   `json:"checks,omitempty"`
+	TempDir              string    `json:"tempDir,omitempty"`
 }
 
 // Head is the branch the converted repository's HEAD points at, with the
@@ -242,14 +305,15 @@ func (r Result) Lines() []string {
 	}
 	// A run that failed before the conversion finished has nothing to count.
 	if r.Counts != (Counts{}) || r.RefsConverted > 0 {
-		add("objects", fmt.Sprintf("%s, %s, %s, %s",
-			plural(r.Counts.Blobs, "blob", "blobs"), plural(r.Counts.Trees, "tree", "trees"),
-			plural(r.Counts.Commits, "commit", "commits"), plural(r.Counts.Tags, "tag", "tags")))
-		refs := plural(r.RefsConverted, "ref", "refs") + " converted"
-		if r.TargetURL != "" {
-			refs += fmt.Sprintf(", %s pushed", formatCount(r.RefsPushed))
+		add("objects", r.Counts.String())
+		refs := formatCount(r.RefsConverted) + " converted"
+		if kinds := r.Refs.String(); kinds != "" {
+			refs += ": " + kinds
 		}
 		add("refs", refs)
+		if r.TargetURL != "" {
+			add("", formatCount(r.RefsPushed)+" pushed")
+		}
 	}
 	if r.Head != nil {
 		add("HEAD", r.Head.Ref)
@@ -531,10 +595,8 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 		}
 	}
 	counts := tr.snapshotCounts()
-	translating.done(fmt.Sprintf("Converted %s to SHA256: %s, %s, %s, %s",
-		plural(counts.Blobs+counts.Trees+counts.Commits+counts.Tags, "object", "objects"),
-		plural(counts.Blobs, "blob", "blobs"), plural(counts.Trees, "tree", "trees"),
-		plural(counts.Commits, "commit", "commits"), plural(counts.Tags, "tag", "tags")))
+	translating.done(fmt.Sprintf("Converted %s to SHA256: %s",
+		plural(counts.Blobs+counts.Trees+counts.Commits+counts.Tags, "object", "objects"), counts))
 
 	// Write refs ---------------------------------------------------------
 	writing := st.begin("Writing refs", nil)
@@ -558,9 +620,10 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 			}
 		}
 	}
-	wrote := "Wrote " + plural(refsWritten, "ref", "refs")
+	res.Refs = countRefs(desired, reachable)
+	wrote := fmt.Sprintf("Wrote %s: %s", plural(refsWritten, "ref", "refs"), res.Refs)
 	if headRef != "" {
-		wrote += ", HEAD → " + headRef.String()
+		wrote += ". HEAD → " + headRef.String()
 	}
 	writing.done(wrote)
 

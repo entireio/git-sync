@@ -244,8 +244,8 @@ outcome lines only, without control sequences.
 ✓ Found 154 refs to convert on https://github.com/go-git/go-git.git, skipping 1,872 pull/merge-request refs (0.4s)
 ✓ Fetched 154 refs over protocol v2 (1.6s)
 ✓ Found 32,658 objects reachable from them (0.7s)
-✓ Converted 32,658 objects to SHA256: 13,790 blobs, 14,162 trees, 4,706 commits, 0 tags (4.5s)
-✓ Wrote 154 refs, HEAD → refs/heads/main
+✓ Converted 32,658 objects to SHA256: 13,790 blobs, 14,162 trees, 4,706 commits, 0 annotated tags (4.5s)
+✓ Wrote 154 refs: 54 branches, 100 tags (100 lightweight). HEAD → refs/heads/main
 ✓ Recorded the original SHA1 of 4,706 commits in refs/notes/sha1-origin (0.2s)
 ✓ Verified the converted repository (2.5s)
     ✓ config           extensions.objectformat = sha256
@@ -264,8 +264,9 @@ A summary of what the run produced follows on stdout, or as JSON with
 ```
 source   https://github.com/go-git/go-git.git (protocol v2)
 target   entire://example.test/org/repo
-objects  13,790 blobs, 14,162 trees, 4,706 commits, 0 tags
-refs     154 refs converted, 155 pushed
+objects  13,790 blobs, 14,162 trees, 4,706 commits, 0 annotated tags
+refs     154 converted: 54 branches, 100 tags (100 lightweight)
+         155 pushed
 HEAD     refs/heads/main
          sha1    9dd271421a590a82245357b60786f783de67678d
          sha256  db9f2ac621f043c7ac33b987b91193b7ee428236d5adbe696934e88c5a387ae0
@@ -273,7 +274,10 @@ notes    refs/notes/sha1-origin maps each commit to its SHA1: git notes --ref=sh
 skipped  1,872 pull/merge-request refs (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*). Pass --include-pull-refs to convert them.
 ```
 
-The pushed count includes `refs/notes/sha1-origin`. `--verbose` prints the
+Only annotated tags are objects, so a lightweight tag, a ref naming a
+commit, shows up in the refs row but not in the objects row. `--json`
+carries the same split in `refs`. The pushed count includes
+`refs/notes/sha1-origin`. `--verbose` prints the
 protocol detail of the fetch and the push, and turns off the in-place line.
 
 ## Verifying the Output

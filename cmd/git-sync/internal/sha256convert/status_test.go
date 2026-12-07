@@ -9,6 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-git/go-git/v6/plumbing"
+
+	"entire.io/entire/git-sync/internal/planner"
 )
 
 // fakeClock advances by step on every reading, so each phase takes step.
@@ -167,6 +171,7 @@ func TestResultLines(t *testing.T) {
 		TargetURL:       "entire://example.test/org/repo",
 		Protocol:        "v2",
 		RefsConverted:   154,
+		Refs:            RefCounts{Branches: 53, Tags: 100, AnnotatedTags: 2, Other: 1},
 		RefsPushed:      155,
 		Counts:          Counts{Blobs: 13785, Trees: 14160, Commits: 4706},
 		Head:            &Head{Ref: "refs/heads/main", SHA1: sha1, SHA256: sha256},
@@ -177,8 +182,9 @@ func TestResultLines(t *testing.T) {
 	want := []string{
 		"source   https://github.com/go-git/go-git.git (protocol v2)",
 		"target   entire://example.test/org/repo",
-		"objects  13,785 blobs, 14,160 trees, 4,706 commits, 0 tags",
-		"refs     154 refs converted, 155 pushed",
+		"objects  13,785 blobs, 14,160 trees, 4,706 commits, 0 annotated tags",
+		"refs     154 converted: 53 branches, 100 tags (98 lightweight, 2 annotated), 1 other ref",
+		"         155 pushed",
 		"HEAD     refs/heads/main",
 		"         sha1    " + sha1,
 		"         sha256  " + sha256,
@@ -209,5 +215,47 @@ func TestRun_VerifyTipsRefusesRewriteMessages(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "--verify-tips") {
 		t.Fatalf("Run = %v, want a refusal naming --verify-tips", err)
+	}
+}
+
+func TestCountRefs(t *testing.T) {
+	t.Parallel()
+	annotated := plumbing.NewHash(strings.Repeat("1", 40))
+	commit := plumbing.NewHash(strings.Repeat("2", 40))
+	desired := map[plumbing.ReferenceName]planner.DesiredRef{}
+	for name, h := range map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main":        commit,
+		"refs/heads/dev":         commit,
+		"refs/tags/v1":           annotated,
+		"refs/tags/v0":           commit,
+		"refs/tags/v0.1":         commit,
+		"refs/notes/commits":     commit,
+		"refs/changes/01/1/head": commit,
+	} {
+		desired[name] = planner.DesiredRef{SourceRef: name, TargetRef: name, SourceHash: h}
+	}
+	reachable := map[plumbing.Hash]plumbing.ObjectType{annotated: plumbing.TagObject, commit: plumbing.CommitObject}
+
+	want := RefCounts{Branches: 2, Tags: 3, AnnotatedTags: 1, Other: 2}
+	if got := countRefs(desired, reachable); got != want {
+		t.Errorf("countRefs = %+v, want %+v", got, want)
+	}
+}
+
+func TestRefCountsString(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		in   RefCounts
+		want string
+	}{
+		{RefCounts{Branches: 1}, "1 branch"},
+		{RefCounts{Branches: 2, Tags: 1}, "2 branches, 1 tag (1 lightweight)"},
+		{RefCounts{Branches: 2, Tags: 3, AnnotatedTags: 3}, "2 branches, 3 tags (3 annotated)"},
+		{RefCounts{Tags: 4, AnnotatedTags: 1, Other: 3}, "4 tags (3 lightweight, 1 annotated), 3 other refs"},
+	}
+	for _, tt := range tests {
+		if got := tt.in.String(); got != tt.want {
+			t.Errorf("%+v.String() = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
