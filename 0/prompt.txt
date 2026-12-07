@@ -1,0 +1,9 @@
+As we don't break down light tags vs annotated tags, this gets confusing to users:
+
+objects  13,790 blobs, 14,162 trees, 4,706 commits, 0 tags
+
+However, this repository has 100 lightweight tags.
+
+---
+
+commit changes
