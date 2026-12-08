@@ -491,3 +491,84 @@ exec %[1]q receive-pack --stateless-rpc %[2]q < %[3]q
 	}
 	assertFsckStrict(t, target)
 }
+
+// TestRun_PushSignedRerun reruns a signed push. Each run signs the branch tip
+// anew, so the target keeps the attestation tag the first run pushed, but
+// only while that tag still tags the same commit.
+func TestRun_PushSignedRerun(t *testing.T) {
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skipf("set %s=1 to run the convert-sha256 push end-to-end test", gitHTTPBackendEnv)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git binary not available: %v", err)
+	}
+	sshKeygenBin, err := exec.LookPath("ssh-keygen")
+	if err != nil {
+		t.Skipf("ssh-keygen not available: %v", err)
+	}
+
+	root := t.TempDir()
+	configureSSHSigning(t, sshKeygenBin, root)
+	origin := filepath.Join(root, "origin.git")
+	target := filepath.Join(root, "target.git")
+	seed := filepath.Join(root, "seed")
+	gitAt(t, root, "", "init", "--bare", "--object-format=sha1", origin)
+	gitAt(t, root, "", "init", "-b", "main", seed)
+	configIdentity(t, seed)
+	mustWrite(t, filepath.Join(seed, "README"), "hello\n")
+	gitAt(t, seed, "1700000000 +0000", "add", "README")
+	gitAt(t, seed, "1700000000 +0000", "commit", "-m", "initial")
+	gitAt(t, seed, "", "push", "-q", origin, "main")
+	gitAt(t, root, "", "init", "--bare", "--object-format=sha256", target)
+	gitAt(t, target, "", "config", "http.receivepack", "true")
+
+	srv := newReadOnlyOriginServer(t, gitBin, root, "none.git", "unused")
+	defer srv.Close()
+	req := Request{
+		SourceURL: srv.URL + "/origin.git",
+		TargetURL: srv.URL + "/target.git",
+		SignMode:  SignModeTips,
+		Out:       io.Discard,
+	}
+	const tag = "refs/tags/converted/main"
+
+	// The tagger date sets the signed tag apart between runs, as the clock
+	// does between real runs.
+	t.Setenv("GIT_COMMITTER_DATE", "1700000000 +0000")
+	if _, err := Run(context.Background(), req); err != nil {
+		t.Fatalf("first run: %v", err)
+	}
+	first := refMap(t, target)[tag]
+	if first == "" {
+		t.Fatalf("first run did not push %s", tag)
+	}
+
+	t.Setenv("GIT_COMMITTER_DATE", "1700000100 +0000")
+	res, err := Run(context.Background(), req)
+	if err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	if res.RefsPushed != 0 || !slices.Equal(res.KeptTags, []string{tag}) {
+		t.Errorf("rerun pushed %d refs and kept %v, want none pushed and %s kept", res.RefsPushed, res.KeptTags, tag)
+	}
+	if got := refMap(t, target)[tag]; got != first {
+		t.Errorf("rerun moved %s from %s to %s", tag, first, got)
+	}
+	if lines := strings.Join(res.Lines(), "\n"); !strings.Contains(lines, "kept instead: "+tag) {
+		t.Errorf("summary does not say the earlier tag was kept:\n%s", lines)
+	}
+
+	tree := strings.TrimSpace(mustGitOutput(t, target, "rev-parse", "refs/heads/main^{tree}"))
+	other := strings.TrimSpace(mustGitOutput(t, target, "commit-tree", tree, "-m", "another commit"))
+	mainTip := strings.TrimSpace(mustGitOutput(t, target, "rev-parse", "refs/heads/main"))
+	for _, forge := range [][]string{
+		{"tag", "-f", "-a", "-m", "tags another commit", "converted/main", other},
+		{"update-ref", tag, mainTip},
+	} {
+		gitAt(t, target, "", forge...)
+		if _, err := Run(context.Background(), req); err == nil || !strings.Contains(err.Error(), "target already has "+tag) {
+			t.Errorf("after git %s: rerun = %v, want a refusal of %s", forge[0], err, tag)
+		}
+	}
+}

@@ -299,8 +299,15 @@ the SHA256 repository holds, the objects it names first, and the mapping
 built during the conversion is not consulted. A tip therefore matches only
 when its whole history converts back to the source byte for byte. It reads
 every object once more, so on a large repository it takes about as long as
-the conversion. It implies `--check` and cannot be combined with
+the conversion, and it holds one entry per object in memory, as the
+conversion did. It implies `--check` and cannot be combined with
 `--rewrite-messages`, whose rewritten objects no longer convert back.
+
+It converts back with the same code that converted, so it catches objects
+that were stored, mapped or pointed at wrongly, but not a fault that code
+makes the same way in both directions. The second check below relies on
+git alone, so it is the independent one. git-sync's end-to-end tests run
+it.
 
 Two manual checks cover the same ground, and the second relies on git
 alone.

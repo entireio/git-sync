@@ -106,7 +106,7 @@ submodule repository first and re-point .gitmodules.`,
 	cmd.Flags().BoolVar(&req.Check, "check", false,
 		"verify the output after conversion (config, HEAD, refs, git fsck --full)")
 	cmd.Flags().BoolVar(&req.VerifyTips, "verify-tips", false,
-		"also convert every ref tip back to SHA1, from its whole history, and confirm it matches the source; implies --check and cannot be combined with --rewrite-messages")
+		"also convert every ref tip back to SHA1, from its whole history, and confirm it matches the source; takes about as long as the conversion and reuses its code, so see the docs for a check with git alone; implies --check and cannot be combined with --rewrite-messages")
 	cmd.Flags().StringVar(&req.SignMode, "sign-mode", sha256convert.SignModeNone,
 		"post-conversion signing: `none` (default), or `tips` to sign each branch tip as refs/tags/converted/<branch> via `git tag -s`")
 	cmd.Flags().StringVar(&req.SignKey, "sign-key", "",

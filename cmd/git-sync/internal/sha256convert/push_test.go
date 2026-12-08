@@ -25,7 +25,7 @@ func TestPlanPush(t *testing.T) {
 		name    string
 		remote  map[plumbing.ReferenceName]plumbing.Hash
 		head    plumbing.ReferenceName
-		signed  bool
+		kept    map[plumbing.ReferenceName]plumbing.Hash
 		want    []plumbing.ReferenceName
 		wantErr string
 	}{
@@ -57,7 +57,7 @@ func TestPlanPush(t *testing.T) {
 			wantErr: "target already has refs/heads/main (" + a.String() + "), refs/tags/v1 (" + a.String() + ")",
 		},
 		{
-			name:    "attestation tag at another object without signing",
+			name:    "attestation tag at another object not kept",
 			remote:  map[plumbing.ReferenceName]plumbing.Hash{"refs/tags/converted/main": b},
 			head:    "refs/heads/main",
 			wantErr: "target already has refs/tags/converted/main",
@@ -66,21 +66,21 @@ func TestPlanPush(t *testing.T) {
 			name:   "attestation tag from an earlier signed run is kept",
 			remote: map[plumbing.ReferenceName]plumbing.Hash{"refs/heads/main": b, "refs/tags/converted/main": b},
 			head:   "refs/heads/main",
-			signed: true,
+			kept:   map[plumbing.ReferenceName]plumbing.Hash{"refs/tags/converted/main": b},
 			want:   []plumbing.ReferenceName{"refs/heads/feature", "refs/notes/sha1-origin", "refs/tags/v1"},
 		},
 		{
-			name:    "signing keeps other refs strict",
-			remote:  map[plumbing.ReferenceName]plumbing.Hash{"refs/tags/v1": a},
+			name:    "keeping an attestation tag keeps other refs strict",
+			remote:  map[plumbing.ReferenceName]plumbing.Hash{"refs/tags/v1": a, "refs/tags/converted/main": b},
 			head:    "refs/heads/main",
-			signed:  true,
+			kept:    map[plumbing.ReferenceName]plumbing.Hash{"refs/tags/converted/main": b},
 			wantErr: "target already has refs/tags/v1",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			commands, err := planPush(local, tt.remote, tt.head, tt.signed)
+			commands, err := planPush(local, tt.remote, tt.kept, tt.head)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("planPush error = %v, want one containing %q", err, tt.wantErr)

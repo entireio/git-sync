@@ -239,8 +239,12 @@ type Result struct {
 	OriginNotesRef       string    `json:"originNotesRef,omitempty"`
 	MappingFile          string    `json:"mappingFile,omitempty"`
 	SignedTags           []string  `json:"signedTags,omitempty"`
-	Checks               []Check   `json:"checks,omitempty"`
-	TempDir              string    `json:"tempDir,omitempty"`
+	// KeptTags lists the attestation tags the target already held for the
+	// same commits, from an earlier run. They stay, so the tags of the same
+	// name in SignedTags never reach the target.
+	KeptTags []string `json:"keptTags,omitempty"`
+	Checks   []Check  `json:"checks,omitempty"`
+	TempDir  string   `json:"tempDir,omitempty"`
 }
 
 // Head is the branch the converted repository's HEAD points at, with the
@@ -337,6 +341,10 @@ func (r Result) Lines() []string {
 	if n := len(r.SignedTags); n > 0 {
 		add("signed", fmt.Sprintf("%s: %s", plural(n, "attestation tag", "attestation tags"),
 			previewJoin(r.SignedTags, "; full list in --json")))
+		if k := len(r.KeptTags); k > 0 {
+			add("", fmt.Sprintf("%s already on the target from an earlier run, kept instead: %s",
+				plural(k, "tag was", "tags were"), previewJoin(r.KeptTags, "; full list in --json")))
+		}
 	}
 	if r.MessageRewrites > 0 {
 		add("messages", fmt.Sprintf("rewrote %s in commit and tag messages",
@@ -700,10 +708,23 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 	}
 
 	if req.Check || req.VerifyTips {
+		var tips []tip
+		total := len(tr.mapping)
+		if req.VerifyTips {
+			tips = make([]tip, 0, len(desired))
+			for _, d := range desired {
+				tips = append(tips, tip{Ref: d.TargetRef, SHA1: d.SourceHash, SHA256: tr.mapping[d.SourceHash]})
+			}
+			// verifyTips builds its own map of every object, as large as
+			// the mapping. Nothing after this point reads the mapping or
+			// the reachable set, so release both to keep peak memory near
+			// that of the conversion.
+			tr.mapping, tr.reachable, reachable = nil, nil, nil
+		}
 		verifyCounter := new(atomic.Int64)
 		verifying := st.begin("Verifying the converted repository", func() string {
 			if n := verifyCounter.Load(); n > 0 {
-				return fmt.Sprintf("%s / %s objects converted back", formatCount(int(n)), formatCount(len(tr.mapping)))
+				return fmt.Sprintf("%s / %s objects converted back", formatCount(int(n)), formatCount(total))
 			}
 			return ""
 		})
@@ -724,18 +745,9 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 				break
 			}
 		}
-		res.Checks = runChecks(ctx, targetDir, dstRepo, refsWritten, sideOutputs, hasBranches)
+		res.Checks = runChecks(ctx, targetDir, dstRepo, refsWritten, sideOutputs, hasBranches, res.Head)
 		if req.VerifyTips {
-			tips := make([]tip, 0, len(desired))
-			for _, d := range desired {
-				tips = append(tips, tip{Ref: d.TargetRef, SHA1: d.SourceHash, SHA256: tr.mapping[d.SourceHash]})
-			}
 			res.Checks = append(res.Checks, verifyTips(ctx, dstRepo.Storer, req.CommitHeaders, tips, verifyCounter))
-		}
-		for i, c := range res.Checks {
-			if c.Name == checkHEAD && c.OK && !c.Skipped && res.Head != nil && res.Head.SHA256 == c.Detail {
-				res.Checks[i].Detail = fmt.Sprintf("%s\nsha1    %s\nsha256  %s", res.Head.Ref, res.Head.SHA1, res.Head.SHA256)
-			}
 		}
 		failed := 0
 		for _, c := range res.Checks {
@@ -763,19 +775,23 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 
 	if req.TargetURL != "" {
 		pushing := st.begin("Pushing to "+res.TargetURL, nil)
-		pushed, objects, err := pushConverted(ctx, req, dstRepo.Storer, headRef, len(res.SignedTags) > 0)
+		pushed, err := pushConverted(ctx, req, dstRepo.Storer, headRef, len(res.SignedTags) > 0)
 		res.pushRan = true
-		res.RefsPushed = pushed
-		res.ObjectsPushed = objects
+		res.RefsPushed = pushed.Refs
+		res.ObjectsPushed = pushed.Objects
+		res.KeptTags = pushed.Kept
 		if err != nil {
 			return res, fmt.Errorf("push to target: %w", err)
 		}
-		if pushed == 0 {
-			pushing.done(res.TargetURL + " already has every converted ref, nothing to push")
-		} else {
-			pushing.done(fmt.Sprintf("Pushed %s and %s to %s",
-				plural(pushed, "ref", "refs"), plural(objects, "object", "objects"), res.TargetURL))
+		msg := res.TargetURL + " already has every converted ref, nothing to push"
+		if pushed.Refs > 0 {
+			msg = fmt.Sprintf("Pushed %s and %s to %s",
+				plural(pushed.Refs, "ref", "refs"), plural(pushed.Objects, "object", "objects"), res.TargetURL)
 		}
+		if n := len(pushed.Kept); n > 0 {
+			msg += fmt.Sprintf(", kept %s from an earlier run", plural(n, "attestation tag", "attestation tags"))
+		}
+		pushing.done(msg)
 		if tempTarget {
 			_ = os.RemoveAll(targetDir)
 			res.TargetDir = ""
@@ -861,7 +877,10 @@ func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, d
 // false, this is a tags-only conversion and HEAD is left at the
 // PlainInit default (refs/heads/master, which won't exist); the HEAD
 // check is then a no-op rather than a guaranteed failure.
-func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refsExpected int, sideOutputs map[plumbing.ReferenceName]struct{}, hasBranches bool) []Check {
+//
+// head, when not nil, is the branch the conversion pointed HEAD at. The
+// HEAD check shows its SHA1 and SHA256 commits when HEAD resolves to it.
+func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refsExpected int, sideOutputs map[plumbing.ReferenceName]struct{}, hasBranches bool, head *Head) []Check {
 	checks := []Check{}
 
 	// 1. Config: extensions.objectformat = sha256. Parse the file
@@ -892,17 +911,22 @@ func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refs
 	case !hasBranches:
 		checks = append(checks, Check{Name: checkHEAD, OK: true, Skipped: true, Detail: "tags-only conversion; no branch to point at"})
 	default:
-		head, err := repo.Reference(plumbing.HEAD, true)
+		resolved, err := repo.Reference(plumbing.HEAD, true)
 		switch {
 		case err != nil:
 			checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: err.Error()})
-		case head.Hash().IsZero():
+		case resolved.Hash().IsZero():
 			checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: "resolves to zero hash"})
 		default:
-			if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, head.Hash()); err != nil {
-				checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: fmt.Sprintf("%s: %v", head.Hash(), err)})
+			hash := resolved.Hash().String()
+			if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, resolved.Hash()); err != nil {
+				checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: fmt.Sprintf("%s: %v", hash, err)})
 			} else {
-				checks = append(checks, Check{Name: checkHEAD, OK: true, Detail: head.Hash().String()})
+				detail := hash
+				if head != nil && head.SHA256 == hash {
+					detail = fmt.Sprintf("%s\nsha1    %s\nsha256  %s", head.Ref, head.SHA1, head.SHA256)
+				}
+				checks = append(checks, Check{Name: checkHEAD, OK: true, Detail: detail})
 			}
 		}
 	}
@@ -1215,7 +1239,13 @@ func newConn(rawURL string, endpointAuth gitsync.EndpointAuth, followRedirect bo
 	case "http", "https":
 		// native HTTP transport, built below
 	case "ssh", "git+ssh":
-		return nil, fmt.Errorf("SSH %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
+		err := fmt.Errorf("SSH %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
+		if side == "target" && !strings.Contains(rawURL, "://") && !strings.Contains(rawURL, "@") {
+			// git reads host:path as SSH, so a directory named out:2024
+			// lands here. Without a user part it is safe to repeat.
+			err = fmt.Errorf("%w. To write to a local directory with a colon in its name, start it with ./, as in ./%s", err, rawURL)
+		}
+		return nil, err
 	case "file", "":
 		return nil, fmt.Errorf("local %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
 	default:
