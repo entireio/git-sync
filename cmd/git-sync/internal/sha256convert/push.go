@@ -95,12 +95,17 @@ func pushConverted(ctx context.Context, req Request, store storer.Storer, head p
 	// The pack goes with the first command. receive-pack keeps every object
 	// it receives, so the remaining commands only move ref pointers.
 	if err := pusher.PushObjects(ctx, commands[:1], store, hashes); err != nil {
+		// The target may have taken the pack and the ref even though the
+		// response was lost.
+		if out.Refs = landedRefs(ctx, req, commands[:1], 0); out.Refs > 0 {
+			out.Objects = len(hashes)
+		}
 		return out, fmt.Errorf("push %s: %w", commands[0].Name, err)
 	}
 	out.Objects = len(hashes)
 	if len(commands) > 1 {
 		if err := pusher.PushCommands(ctx, commands[1:]); err != nil {
-			out.Refs = landedRefs(ctx, req, commands)
+			out.Refs = landedRefs(ctx, req, commands, 1)
 			return out, fmt.Errorf("push refs: %w", err)
 		}
 	}
@@ -163,19 +168,20 @@ func targetPeeledTags(ctx context.Context, req Request) (map[plumbing.ReferenceN
 	return peeled, nil
 }
 
-// landedRefs counts the commands the target now holds. PushCommands splits
-// a large push into several requests, so some may have landed before the
-// one that failed. When the target cannot be read again, only the first
-// command, which carried the pack, is known to have landed.
-func landedRefs(ctx context.Context, req Request, commands []gitproto.PushCommand) int {
+// landedRefs counts the commands the target now holds, after a push that
+// failed. A failed push may still have landed some of them: PushCommands
+// splits a large push into several requests, and a lost response says
+// nothing of what the target applied. known is how many are known to have
+// landed, returned when the target cannot be read again.
+func landedRefs(ctx context.Context, req Request, commands []gitproto.PushCommand, known int) int {
 	conn, adv, err := openTarget(ctx, req)
 	if err != nil {
-		return 1
+		return known
 	}
 	defer conn.Close()
 	remote, err := targetRefs(adv)
 	if err != nil {
-		return 1
+		return known
 	}
 	landed := 0
 	for _, c := range commands {
@@ -183,7 +189,7 @@ func landedRefs(ctx context.Context, req Request, commands []gitproto.PushComman
 			landed++
 		}
 	}
-	return max(landed, 1)
+	return max(landed, known)
 }
 
 func targetRefs(adv *packp.AdvRefs) (map[plumbing.ReferenceName]plumbing.Hash, error) {

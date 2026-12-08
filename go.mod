@@ -9,6 +9,7 @@ require (
 	github.com/go-git/go-git/v6 v6.0.0-beta.1.0.20261201234527-892604cc673f
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
+	golang.org/x/term v0.48.0
 )
 
 require (

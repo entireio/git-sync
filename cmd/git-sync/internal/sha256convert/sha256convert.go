@@ -694,7 +694,9 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 
 	if req.SignMode == SignModeTips {
 		signing := st.beginQuiet("Signing branch tips")
-		signed, err := signBranchTips(ctx, targetDir, req.SignKey, redactedSourceURL, desired)
+		signed, err := signBranchTips(ctx, targetDir, req.SignKey, redactedSourceURL, desired, func(tag string) {
+			st.note("signing " + tag)
+		})
 		// signBranchTips returns the tags it had already created
 		// when it failed mid-iteration. Surface that partial list
 		// even on error so the caller can clean up — without it,
@@ -813,7 +815,10 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 // stdin/stderr are inherited so gpg/ssh-agent prompts work
 // interactively. A failure short-circuits the run; tags signed before
 // the failure stay in the target repo.
-func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef) ([]string, error) {
+//
+// announce is called with each tag's ref name before it is signed, so a
+// passphrase prompt can be told apart from the next.
+func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef, announce func(tag string)) ([]string, error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return nil, fmt.Errorf("git binary required to sign: %w", err)
@@ -844,6 +849,7 @@ func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, d
 		}
 		args = append(args, tagName, refName)
 
+		announce("refs/tags/" + tagName)
 		cmd := exec.CommandContext(ctx, gitBin, args...)
 		// Deliberate departure from the req.Out plumbing the rest of
 		// Run uses: gpg/ssh-agent and pinentry need a real TTY for

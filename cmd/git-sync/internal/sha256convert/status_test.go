@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-git/go-git/v6/plumbing"
 
@@ -296,5 +297,43 @@ func TestRun_QuietSilencesStatus(t *testing.T) {
 		if !quiet && !strings.Contains(buf.String(), "✗ Checking http://127.0.0.1:1/target.git") {
 			t.Errorf("status output = %q, want the failed step", buf.String())
 		}
+	}
+}
+
+func TestStatus_RunningLine(t *testing.T) {
+	t.Parallel()
+	url := "https://example.com/" + strings.Repeat("a", 100) + ".git"
+	tests := []struct {
+		name   string
+		width  int
+		label  string
+		counts string
+		want   string
+	}{
+		{"no counts, no colon", 0, "Verifying", "", "⠋ Verifying (3.2s)"},
+		{"counts", 0, "Converting", "10 / 20", "⠋ Converting: 10 / 20 (3.2s)"},
+		{"fits", 40, "Pushing", "", "⠋ Pushing (3.2s)"},
+		{"cut to width", 40, "Pushing to " + url, "", "⠋ Pushing to https://example.co… (3.2s)"},
+		{"too narrow for the body", 10, "Pushing", "", "⠋  (3.2s)"},
+	}
+	for _, tt := range tests {
+		s, _ := newTestStatus(time.Second)
+		s.width = func() int { return tt.width }
+		got := s.runningLine("⠋", tt.label, tt.counts, 3200*time.Millisecond)
+		if got != tt.want {
+			t.Errorf("%s: runningLine = %q, want %q", tt.name, got, tt.want)
+		}
+		if tt.width > 0 && utf8.RuneCountInString(got) >= tt.width {
+			t.Errorf("%s: line of %d columns does not fit in %d", tt.name, utf8.RuneCountInString(got), tt.width)
+		}
+	}
+}
+
+func TestStatus_Note(t *testing.T) {
+	t.Parallel()
+	s, buf := newTestStatus(time.Second)
+	s.note("signing refs/tags/converted/main")
+	if got, want := buf.String(), "    signing refs/tags/converted/main\n"; got != want {
+		t.Errorf("note wrote %q, want %q", got, want)
 	}
 }

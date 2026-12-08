@@ -8,6 +8,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/term"
 )
 
 // ANSI styles for the status lines. They are written only when status.color
@@ -39,23 +42,41 @@ type status struct {
 	// counts adds the live object counts of --progress to the running line.
 	counts bool
 	now    func() time.Time
+	// width returns the terminal's width in columns, or 0 when unknown.
+	// The running line is cut to fit, since clearing it rewrites only the
+	// last screen row of a line that wrapped.
+	width func() int
 
 	mu      sync.Mutex
 	current *phase
 }
 
-// newStatus returns a status writing to out. Live redraws and colour are
-// on when out is a terminal, colour unless NO_COLOR is set or TERM is
-// dumb.
+// newStatus returns a status writing to out. Live redraws are on when out
+// is a terminal that handles cursor control, so not when TERM is dumb.
+// Colour also needs NO_COLOR unset.
 func newStatus(out io.Writer, counts bool) *status {
-	tty := isTTY(out)
+	capable := isTTY(out) && os.Getenv("TERM") != "dumb"
 	return &status{
 		out:    out,
-		live:   tty,
-		color:  tty && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb",
+		live:   capable,
+		color:  capable && os.Getenv("NO_COLOR") == "",
 		counts: counts,
 		now:    time.Now,
+		width:  func() int { return terminalWidth(out) },
 	}
+}
+
+// terminalWidth returns the width of the terminal out writes to, or 0.
+func terminalWidth(out io.Writer) int {
+	f, ok := out.(*os.File)
+	if !ok {
+		return 0
+	}
+	w, _, err := term.GetSize(int(f.Fd()))
+	if err != nil {
+		return 0
+	}
+	return w
 }
 
 // phase is one step of the conversion, reported with a single line.
@@ -134,6 +155,14 @@ func (s *status) abort(err error) {
 	p.fail(p.label)
 }
 
+// note prints a plain line under the running phase, for a step that has no
+// live line, such as each tag signed before gpg may ask for a passphrase.
+func (s *status) note(msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fmt.Fprintln(s.out, "    "+msg)
+}
+
 // checks lists verification results under the phase line that ran them.
 // A detail spanning several lines keeps its continuation lines aligned.
 func (s *status) checks(checks []Check) {
@@ -160,11 +189,11 @@ func (s *status) spin(p *phase, counts func() string) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	render := func(frame int) {
-		line := s.paint(styleYellow, spinnerFrames[frame%len(spinnerFrames)]) + " " + p.label
+		text := ""
 		if counts != nil {
-			line += ": " + counts()
+			text = counts()
 		}
-		line += " " + s.paint(styleDim, "("+formatElapsed(s.now().Sub(p.start))+")")
+		line := s.runningLine(spinnerFrames[frame%len(spinnerFrames)], p.label, text, s.now().Sub(p.start))
 		fmt.Fprintf(s.out, "\r\x1b[K%s", line)
 	}
 	go func() {
@@ -185,6 +214,29 @@ func (s *status) spin(p *phase, counts func() string) func() {
 		close(stop)
 		<-done
 	}
+}
+
+// runningLine renders the line of a running phase: the spinner frame, the
+// label, the counts when there are any, and the time so far. The label and
+// counts are cut short so the line fits on one terminal row.
+func (s *status) runningLine(frame, label, counts string, elapsed time.Duration) string {
+	body := label
+	if counts != "" {
+		body += ": " + counts
+	}
+	suffix := "(" + formatElapsed(elapsed) + ")"
+	if width := s.width(); width > 0 {
+		// The frame, two spaces and the suffix are fixed. The last column
+		// stays free, since some terminals wrap on writing to it.
+		avail := width - 1 - utf8.RuneCountInString(frame) - 2 - len(suffix)
+		if runes := []rune(body); len(runes) > avail {
+			body = ""
+			if avail > 1 {
+				body = string(runes[:avail-1]) + "…"
+			}
+		}
+	}
+	return s.paint(styleYellow, frame) + " " + body + " " + s.paint(styleDim, suffix)
 }
 
 func (s *status) paint(style, text string) string {
