@@ -127,6 +127,13 @@ type Config struct {
 	// because the target has them, to record origin notes their commits
 	// lack. The tags are never changed.
 	RetranslateTags bool
+	// CopyCommitHeaders and TranslateCommitHeaders name commit headers git
+	// does not convert that a translated sync copies or translates instead
+	// of refusing the commit (see translate.Headers). They must match what
+	// convert-sha256 was given, or the commits do not convert back to their
+	// SHA1 originals.
+	CopyCommitHeaders      []string
+	TranslateCommitHeaders []string
 
 	// AllowEmptySource opts into treating a VERIFIED-empty source as an
 	// outcome rather than an error, in replicate mode only. Off by default:

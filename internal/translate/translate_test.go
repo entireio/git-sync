@@ -3,6 +3,7 @@ package translate
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -137,15 +138,136 @@ func TestTranslate_RejectsUnknownCommitHeader(t *testing.T) {
 	t.Parallel()
 
 	src := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
-	commit := writeRaw(t, src, plumbing.CommitObject, "tree "+writeTree(t, src).String()+"\n"+
+	tree := writeTree(t, src)
+	bad := writeRaw(t, src, plumbing.CommitObject, "tree "+tree.String()+"\n"+
 		"author A <a@example.com> 1700000000 +0000\n"+
 		"committer A <a@example.com> 1700000000 +0000\n"+
 		"x-custom "+strings.Repeat("ab", 32)+"\n"+
 		"\nmsg\n")
+	tip := bad
+	for i := range 3 {
+		tip = writeCommit(t, src, tree, tip, strconv.Itoa(i))
+	}
 
-	_, err := New(src, memory.NewStorage(), formatcfg.SHA256, formatcfg.SHA1, nil).Translate(commit)
-	if err == nil || !strings.Contains(err.Error(), "x-custom") {
-		t.Fatalf("got %v, want an error naming the unknown header", err)
+	_, err := New(src, memory.NewStorage(), formatcfg.SHA256, formatcfg.SHA1, nil).Translate(tip)
+	want := "commit " + bad.String() + `: unknown commit header "x-custom" might embed an object ID: ` +
+		"pass --copy-commit-header x-custom if its value never holds one, or --translate-commit-header x-custom if it is one object ID"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %s", err, want)
+	}
+	var oe *ObjectError
+	if !errors.As(err, &oe) || oe.Hash != bad {
+		t.Fatalf("got %v, want an ObjectError for %s", err, bad)
+	}
+}
+
+func TestTranslate_CommitHeadersRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	src := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA1))
+	tree := writeTree(t, src)
+	base := writeCommit(t, src, tree, plumbing.ZeroHash, "base")
+	tip := writeRaw(t, src, plumbing.CommitObject, "tree "+tree.String()+"\n"+
+		"parent "+base.String()+"\n"+
+		"author A <a@example.com> 1700000000 +0000\n"+
+		"committer A <a@example.com> 1700000000 +0000\n"+
+		"change-id ltkuklnnylqlqvsoytoztxmpxsmnlkuo\n"+
+		"x-base "+base.String()+"\n"+
+		"x-meta first\n second\n"+
+		"\nmsg\n")
+	headers := Headers{Copy: []string{"x-meta"}, Translate: []string{"x-base"}}
+
+	dst := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	there := New(src, dst, formatcfg.SHA1, formatcfg.SHA256, nil)
+	there.Headers = headers
+	tip256, err := there.Translate(tip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base256, _ := there.Lookup(base)
+	obj, err := dst.EncodedObject(plumbing.CommitObject, tip256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := readAll(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "change-id ltkuklnnylqlqvsoytoztxmpxsmnlkuo\nx-base " + base256.String() + "\nx-meta first\n second\n"; !strings.Contains(string(raw), want) {
+		t.Errorf("converted commit headers:\n%s\nwant them to contain:\n%s", raw, want)
+	}
+
+	back := New(dst, memory.NewStorage(), formatcfg.SHA256, formatcfg.SHA1, nil)
+	back.Headers = headers
+	if got, err := back.Translate(tip256); err != nil || got != tip {
+		t.Fatalf("round trip: got %s (%v), want %s", got, err, tip)
+	}
+
+	_, err = New(dst, memory.NewStorage(), formatcfg.SHA256, formatcfg.SHA1, nil).Translate(tip256)
+	var unknown *UnknownHeaderError
+	if !errors.As(err, &unknown) || unknown.Key != "x-base" {
+		t.Fatalf("round trip without headers: got %v, want an UnknownHeaderError for x-base", err)
+	}
+}
+
+func TestConvertCommit_BadTranslatedHeader(t *testing.T) {
+	t.Parallel()
+
+	oid := strings.Repeat("ab", 20)
+	tests := []struct {
+		name   string
+		header string
+		want   string
+	}{
+		{name: "no value", header: "x-base\n", want: "bad x-base in commit"},
+		{name: "short", header: "x-base " + oid[:39] + "\n", want: "bad x-base in commit"},
+		{name: "not hex", header: "x-base " + strings.Repeat("zz", 20) + "\n", want: "bad x-base in commit"},
+		{name: "continuation", header: "x-base " + oid + "\n more\n", want: "one object ID on one line"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			raw := "tree " + oid + "\n" + tt.header + "\nmsg\n"
+			_, err := ConvertCommit([]byte(raw), formatcfg.SHA1, formatcfg.SHA256, Headers{Translate: []string{"x-base"}},
+				func(h plumbing.Hash, _ bool) (plumbing.Hash, error) { return h, nil })
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v, want an error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestHeaders_Validate(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		headers Headers
+		wantErr string
+	}{
+		{name: "zero value"},
+		{name: "copy and translate", headers: Headers{Copy: []string{"x-meta", "x-meta"}, Translate: []string{"x-base"}}},
+		{name: "empty name", headers: Headers{Copy: []string{""}}, wantErr: "is not a header name"},
+		{name: "space", headers: Headers{Translate: []string{"x base"}}, wantErr: "is not a header name"},
+		{name: "git header", headers: Headers{Copy: []string{"parent"}}, wantErr: "one git converts"},
+		{name: "gpgsig prefix", headers: Headers{Translate: []string{"gpgsig-sha512"}}, wantErr: "one git converts"},
+		{name: "both", headers: Headers{Copy: []string{"x-base"}, Translate: []string{"x-base"}}, wantErr: "both copied and translated"},
+		{name: "translate a default", headers: Headers{Translate: []string{"change-id"}}, wantErr: "both copied and translated"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := tt.headers.Validate()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Validate: got %v, want an error containing %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 

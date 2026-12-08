@@ -6,11 +6,8 @@
 //
 // Objects are converted by package translate, as git converts them for
 // extensions.compatObjectFormat, so signatures are kept and each converted
-// object converts back to its SHA1 original. Any submodule gitlink fails
-// the run so the caller chooses which refs to exclude. The linked-to repository's URL
-// still points at an upstream SHA1 store, which has no way to resolve a
-// SHA256-rewritten gitlink, so rewriting would produce a tree that
-// fsck-passes but breaks `git submodule update`.
+// object converts back to its SHA1 original. Submodules are not supported
+// yet, so any submodule gitlink fails the run before the target is written.
 //
 // The SHA1 → SHA256 mapping is preserved, so the original hashes stay
 // recoverable: by default as a refs/notes/sha1-origin notes ref in the
@@ -52,6 +49,7 @@ import (
 	"entire.io/entire/git-sync/internal/planner"
 	"entire.io/entire/git-sync/internal/redact"
 	"entire.io/entire/git-sync/internal/translate"
+	"entire.io/entire/git-sync/internal/validation"
 )
 
 // Request describes a single SHA1 → SHA256 conversion.
@@ -67,7 +65,19 @@ type Request struct {
 	SourceURL                    string
 	SourceAuth                   gitsync.EndpointAuth
 	SourceFollowInfoRefsRedirect bool
-	TargetDir                    string
+
+	// TargetDir is where the SHA256 bare repository is written. It may be
+	// empty when TargetURL is set, and the conversion then goes to a
+	// temporary directory removed after a successful push.
+	TargetDir string
+
+	// TargetURL, when set, is an existing SHA256 repository the converted
+	// refs and objects are pushed to once the conversion, and --check when
+	// requested, succeed. Only refs the target lacks are created. A ref the
+	// target holds at another object fails the run before anything is
+	// pushed.
+	TargetURL  string
+	TargetAuth gitsync.EndpointAuth
 
 	AllRefs            bool
 	ExcludeRefPrefixes []string
@@ -112,6 +122,12 @@ type Request struct {
 	// stop verifying.
 	RewriteMessages bool
 
+	// CommitHeaders names commit headers git does not convert that the
+	// conversion copies or translates instead of refusing the commit. An
+	// object a translated header names must be reachable from a converted
+	// ref.
+	CommitHeaders translate.Headers
+
 	// SkipOriginNotes disables the refs/notes/sha1-origin output that
 	// records each translated commit's original SHA1. Off by default
 	// (notes are written).
@@ -132,7 +148,9 @@ type Counts struct {
 // Result is the conversion summary, suitable for JSON output.
 type Result struct {
 	SourceURL            string   `json:"sourceUrl"`
-	TargetDir            string   `json:"targetDir"`
+	TargetDir            string   `json:"targetDir,omitempty"`
+	TargetURL            string   `json:"targetUrl,omitempty"`
+	RefsPushed           int      `json:"refsPushed,omitempty"`
 	Protocol             string   `json:"protocol"`
 	RefsConverted        int      `json:"refsConverted"`
 	Counts               Counts   `json:"counts"`
@@ -188,12 +206,25 @@ func previewJoin(items []string, suffix string) string {
 
 // Lines satisfies the human-readable output contract used by other git-sync subcommands.
 func (r Result) Lines() []string {
-	lines := []string{
-		"sha256 bare repo: " + r.TargetDir,
-		fmt.Sprintf("source: %s (%s)", r.SourceURL, r.Protocol),
-		fmt.Sprintf("converted: %d blobs, %d trees, %d commits, %d tags",
-			r.Counts.Blobs, r.Counts.Trees, r.Counts.Commits, r.Counts.Tags),
-		fmt.Sprintf("refs written: %d", r.RefsConverted),
+	var lines []string
+	if r.TargetDir != "" {
+		lines = append(lines, "sha256 bare repo: "+r.TargetDir)
+	}
+	source := "source: " + r.SourceURL
+	if r.Protocol != "" {
+		source += " (" + r.Protocol + ")"
+	}
+	lines = append(lines, source)
+	// A run that failed before the conversion finished has nothing to count.
+	if r.Counts != (Counts{}) || r.RefsConverted > 0 {
+		lines = append(lines,
+			fmt.Sprintf("converted: %d blobs, %d trees, %d commits, %d tags",
+				r.Counts.Blobs, r.Counts.Trees, r.Counts.Commits, r.Counts.Tags),
+			fmt.Sprintf("refs written: %d", r.RefsConverted),
+		)
+	}
+	if r.TargetURL != "" {
+		lines = append(lines, fmt.Sprintf("refs pushed to %s: %d", r.TargetURL, r.RefsPushed))
 	}
 	if r.MessageRewrites > 0 {
 		lines = append(lines, fmt.Sprintf("rewrote %d SHA1 hash reference(s) in commit/tag messages", r.MessageRewrites))
@@ -229,8 +260,16 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	if req.SourceURL == "" {
 		return Result{}, errors.New("convert-sha256 requires --source-url")
 	}
-	if req.TargetDir == "" {
-		return Result{}, errors.New("convert-sha256 requires a target directory")
+	if req.TargetDir == "" && req.TargetURL == "" {
+		return Result{}, errors.New("convert-sha256 requires a target directory or a target URL")
+	}
+	if err := req.CommitHeaders.Validate(); err != nil {
+		return Result{}, err //nolint:wrapcheck // the message names the header.
+	}
+	if req.TargetURL != "" {
+		if err := validation.ValidateEndpoints(req.SourceURL, req.TargetURL); err != nil {
+			return Result{}, fmt.Errorf("validate endpoints: %w", err)
+		}
 	}
 	// Enforce the documented invariant: every branch and every tag is
 	// always converted. Otherwise the partial set could strand
@@ -249,10 +288,51 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		out = os.Stderr
 	}
 
-	targetCreated, err := ensureEmptyTarget(req.TargetDir)
+	// Probe the push target before any conversion work, so a wrong URL,
+	// missing credentials or a SHA1 target fail in seconds rather than
+	// after a long conversion. pushConverted reads the target again.
+	if req.TargetURL != "" {
+		conn, _, err := openTarget(ctx, req)
+		if err != nil {
+			return Result{}, err
+		}
+		_ = conn.Close()
+	}
+
+	targetDir := req.TargetDir
+	if targetDir == "" {
+		dir, err := os.MkdirTemp("", "git-sync-sha256-target-")
+		if err != nil {
+			return Result{}, fmt.Errorf("create temp dir: %w", err)
+		}
+		targetDir = dir
+	}
+	// removeTempTarget removes a temporary target directory when the run
+	// fails before the conversion completes. A completed conversion stays on
+	// disk if a later step fails, as one in a TargetDir would, and is
+	// removed once it has been pushed.
+	tempTarget := req.TargetDir == "" && !req.KeepSourceObjects
+	removeTempTarget := tempTarget
+	defer func() {
+		if removeTempTarget {
+			_ = os.RemoveAll(targetDir)
+		}
+	}()
+
+	targetCreated, err := ensureEmptyTarget(targetDir)
 	if err != nil {
 		return Result{}, err
 	}
+	// cleanupTarget restores the target directory to its state before the
+	// run when the conversion fails. A directory this run created is
+	// removed. One the user created, empty, keeps only what it held.
+	// --keep-source-objects keeps partial state for inspection.
+	cleanupTarget := true
+	defer func() {
+		if cleanupTarget && !req.KeepSourceObjects {
+			cleanupConvertedTarget(targetDir, targetCreated)
+		}
+	}()
 
 	tempDir, err := os.MkdirTemp("", "git-sync-sha256-src-")
 	if err != nil {
@@ -262,23 +342,6 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	defer func() {
 		if cleanupTemp {
 			_ = os.RemoveAll(tempDir)
-		}
-	}()
-
-	// cleanupTarget fires when set, undoing the SHA256 bare repo we
-	// initialize below. Without it, any error after PlainInit leaves
-	// config/objects/refs/HEAD behind, and the next retry hits
-	// ensureEmptyTarget's "not empty" refusal with no indication of how
-	// to recover. We restore the exact pre-run state: if this run created
-	// the target directory, remove it entirely; if the user pre-created it
-	// (empty — a mountpoint, or a dir whose ownership/ACLs they set up),
-	// remove only the entries we added and leave the directory in place.
-	// Suppressed by --keep-source-objects so users can inspect partial
-	// state.
-	cleanupTarget := false
-	defer func() {
-		if cleanupTarget && !req.KeepSourceObjects {
-			cleanupConvertedTarget(req.TargetDir, targetCreated)
 		}
 	}()
 
@@ -294,7 +357,16 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// exists to debug failures, so cleanupTemp must flip and TempDir
 	// must be in the result *before* any later error return; otherwise
 	// the temp store gets wiped on exactly the runs that need it.
-	res := Result{SourceURL: redactedSourceURL, TargetDir: req.TargetDir}
+	// A failed conversion removes the target unless --keep-source-objects
+	// is set, so the target is otherwise reported once the conversion
+	// completes.
+	res := Result{SourceURL: redactedSourceURL}
+	if req.KeepSourceObjects {
+		res.TargetDir = targetDir
+	}
+	if req.TargetURL != "" {
+		res.TargetURL = redact.URL(req.TargetURL)
+	}
 	if req.KeepSourceObjects {
 		cleanupTemp = false
 		res.TempDir = tempDir
@@ -357,10 +429,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		return res, fmt.Errorf("fetch source pack: %w", err)
 	}
 
-	// Discover reachable set before initing the target. Submodule
-	// errors surface here, so a failed run leaves the target dir
-	// untouched (it was only ensured-empty so far) rather than half
-	// converted.
+	// Discover the reachable set before initializing the target, so a
+	// submodule fails the run before anything is converted.
 	rootSHA1s := make([]plumbing.Hash, 0, len(desired))
 	for _, d := range desired {
 		rootSHA1s = append(rootSHA1s, d.SourceHash)
@@ -381,23 +451,19 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		stopDisc()
 	}
 	if err != nil {
-		return res, fmt.Errorf("discover reachable: %w", err)
+		return res, fmt.Errorf("discover reachable objects: %w", err)
 	}
 
 	// Discovery succeeded — safe to materialize the SHA256 target.
-	dstRepo, err := git.PlainInit(req.TargetDir, true, git.WithObjectFormat(formatcfg.SHA256))
+	dstRepo, err := git.PlainInit(targetDir, true, git.WithObjectFormat(formatcfg.SHA256))
 	if err != nil {
-		return res, fmt.Errorf("init SHA256 target at %s: %w", req.TargetDir, err)
+		return res, fmt.Errorf("init SHA256 target at %s: %w", targetDir, err)
 	}
-	// Anything that fails past here would leave the target dir
-	// non-empty (config + HEAD + maybe objects/refs), blocking a
-	// retry on ensureEmptyTarget; arm the deferred cleanup now.
-	cleanupTarget = true
-
 	tr, err := newTranslator(ctx, srcRepo.Storer, dstRepo.Storer, req.RewriteMessages, reachable)
 	if err != nil {
 		return res, err
 	}
+	tr.headers = req.CommitHeaders
 	fmt.Fprintln(out, "translating objects to sha256 ...")
 	var stopTr func()
 	if progressActive {
@@ -428,7 +494,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// defaults HEAD to refs/heads/master, which often doesn't exist
 	// (e.g. repos using "main"), and would then fail the --check HEAD
 	// step. See pickHEAD for the selection order.
-	if headRef := pickHEAD(refService.HeadTarget, desired); headRef != "" {
+	headRef := pickHEAD(refService.HeadTarget, desired)
+	if headRef != "" {
 		if err := dstRepo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, headRef)); err != nil {
 			return res, fmt.Errorf("set HEAD: %w", err)
 		}
@@ -444,6 +511,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// the repo the user just built. Disarm the target cleanup here so those
 	// steps leave the converted repo on disk for inspection or re-run.
 	cleanupTarget = false
+	removeTempTarget = false
+	res.TargetDir = targetDir
 
 	res.Protocol = refService.Protocol
 	res.RefsConverted = refsWritten
@@ -477,7 +546,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if req.SignMode == SignModeTips {
-		signed, err := signBranchTips(ctx, out, req.TargetDir, req.SignKey, redactedSourceURL, desired)
+		signed, err := signBranchTips(ctx, out, targetDir, req.SignKey, redactedSourceURL, desired)
 		// signBranchTips returns the tags it had already created
 		// when it failed mid-iteration. Surface that partial list
 		// even on error so the caller can clean up — without it,
@@ -508,7 +577,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 				break
 			}
 		}
-		res.Checks = runChecks(ctx, req.TargetDir, dstRepo, refsWritten, sideOutputs, hasBranches)
+		res.Checks = runChecks(ctx, targetDir, dstRepo, refsWritten, sideOutputs, hasBranches)
 		for _, c := range res.Checks {
 			mark := "✓"
 			switch {
@@ -531,8 +600,22 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
+	if req.TargetURL != "" {
+		fmt.Fprintf(out, "pushing to %s ...\n", res.TargetURL)
+		pushed, err := pushConverted(ctx, req, dstRepo.Storer, headRef)
+		res.RefsPushed = pushed
+		if err != nil {
+			return res, fmt.Errorf("push to target: %w", err)
+		}
+		if tempTarget {
+			_ = os.RemoveAll(targetDir)
+			res.TargetDir = ""
+		}
+	}
+
 	// Run completed successfully; the target dir is kept (cleanup was
-	// disarmed once the conversion completed above).
+	// disarmed once the conversion completed above) unless it was a
+	// temporary one for a push.
 	return res, nil
 }
 
@@ -932,46 +1015,57 @@ func openSource(ctx context.Context, req Request, planCfg planner.PlanConfig) (g
 	return conn, svc, refs, nil
 }
 
-// newSourceConn returns the connection to the source. The URL is parsed the
-// way git and sync parse it, so an SCP-style address such as
-// git@host:repo.git is SSH and a bare path is a local repository. HTTP and
-// HTTPS use the native transport. SSH and local sources are not supported,
-// and as in sync neither is handed to a helper. Any other scheme, such as
-// entire://, goes through the git remote helper git-remote-<scheme>, as it
-// does for sync. The helper is handed the URL as given and owns
-// authentication, so the source auth flags and
-// --source-follow-info-refs-redirect do not apply to it.
+// newSourceConn returns the connection to the source. See newConn.
 func newSourceConn(req Request) (gitproto.Conn, error) {
-	ep, err := transport.ParseURL(req.SourceURL)
+	return newConn(req.SourceURL, req.SourceAuth, req.SourceFollowInfoRefsRedirect, "source")
+}
+
+// newTargetConn returns the connection to the repository the converted refs
+// are pushed to. See newConn.
+func newTargetConn(req Request) (gitproto.Conn, error) {
+	return newConn(req.TargetURL, req.TargetAuth, false, "target")
+}
+
+// newConn returns the connection to rawURL, labelled side ("source" or
+// "target"). The URL is parsed the way git and sync parse it, so an
+// SCP-style address such as git@host:repo.git is SSH and a bare path is a
+// local repository. HTTP and HTTPS use the native transport. SSH and local
+// repositories are not supported, and as in sync neither is handed to a
+// helper. Any other scheme, such as entire://, goes through the git remote
+// helper git-remote-<scheme>, as it does for sync. The helper is handed the
+// URL as given and owns authentication, so the auth flags and
+// --source-follow-info-refs-redirect do not apply to it.
+func newConn(rawURL string, endpointAuth gitsync.EndpointAuth, followRedirect bool, side string) (gitproto.Conn, error) {
+	ep, err := transport.ParseURL(rawURL)
 	if err != nil {
 		// The parse error can quote the raw URL, which would leak embedded
 		// credentials (https://user:token@host) into status output, logs,
 		// and CI. Surface only a reason that cannot carry the URL.
-		return nil, fmt.Errorf("parse source URL: %w", redact.ParseError(err))
+		return nil, fmt.Errorf("parse %s URL: %w", side, redact.ParseError(err))
 	}
 	switch ep.Scheme {
 	case "http", "https":
 		// native HTTP transport, built below
 	case "ssh", "git+ssh":
-		return nil, errors.New("SSH sources are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://")
+		return nil, fmt.Errorf("SSH %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
 	case "file", "":
-		return nil, errors.New("local sources are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://")
+		return nil, fmt.Errorf("local %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
 	default:
 		helperPath, ok := gitproto.LookupRemoteHelper(ep.Scheme)
 		if !ok {
-			return nil, fmt.Errorf("no git-remote-%s found on PATH for a %s:// source; sources must be HTTP(S) or have a git remote helper", ep.Scheme, ep.Scheme)
+			return nil, fmt.Errorf("no git-remote-%s found on PATH for a %s:// %s; it must be HTTP(S) or have a git remote helper", ep.Scheme, ep.Scheme, side)
 		}
-		return gitproto.NewHelperConn(helperPath, ep, req.SourceURL, "source"), nil
+		return gitproto.NewHelperConn(helperPath, ep, rawURL, side), nil
 	}
 	authMethod := auth.Resolve(auth.Endpoint{
-		Username:      req.SourceAuth.Username,
-		Token:         req.SourceAuth.Token,
-		BearerToken:   req.SourceAuth.BearerToken,
-		SkipTLSVerify: req.SourceAuth.SkipTLSVerify,
+		Username:      endpointAuth.Username,
+		Token:         endpointAuth.Token,
+		BearerToken:   endpointAuth.BearerToken,
+		SkipTLSVerify: endpointAuth.SkipTLSVerify,
 	}, ep)
-	httpClient := &http.Client{Transport: gitproto.NewHTTPTransport(req.SourceAuth.SkipTLSVerify)}
-	conn := gitproto.NewHTTPConnWithClient(ep, "source", authMethod, httpClient)
-	conn.FollowInfoRefsRedirect = req.SourceFollowInfoRefsRedirect
+	httpClient := &http.Client{Transport: gitproto.NewHTTPTransport(endpointAuth.SkipTLSVerify)}
+	conn := gitproto.NewHTTPConnWithClient(ep, side, authMethod, httpClient)
+	conn.FollowInfoRefsRedirect = followRedirect
 	return conn, nil
 }
 
@@ -1032,6 +1126,7 @@ type translator struct {
 	tags            atomic.Int64
 	messageRewrites int
 	rewriteMessages bool
+	headers         translate.Headers
 	lastNotesCommit plumbing.Hash
 }
 
@@ -1065,15 +1160,27 @@ func newTranslator(ctx context.Context, src storer.Storer, dst storer.EncodedObj
 	}, nil
 }
 
+// SubmoduleError reports a submodule gitlink in the history being
+// converted. convert-sha256 does not support submodules yet.
+type SubmoduleError struct {
+	Tree   plumbing.Hash
+	Name   string
+	Commit plumbing.Hash
+}
+
+func (e *SubmoduleError) Error() string {
+	return fmt.Sprintf("submodule %q (commit %s, in tree %s): convert-sha256 does not support submodules yet",
+		e.Name, e.Commit, e.Tree)
+}
+
 // discoverReachable walks every object reachable from roots (via tree
 // entries, commit tree+parent links, and tag targets) and returns a
 // (SHA1 → object type) map covering the full in-scope set.
 //
-// Submodule gitlinks: any submodule entry (mode 160000) fails the run
-// here, before the target bare repo is initialized — failing fast
-// keeps half-converted state off disk. Rewriting the gitlink to SHA256
-// would produce a tree the upstream .gitmodules repo can never
-// resolve, since it advertises only SHA1.
+// A submodule gitlink (mode 160000) fails the run, since submodules are not
+// supported yet. A gitlink names a commit in the repository .gitmodules
+// points at. That repository still serves SHA1 objects, so a gitlink
+// rewritten to SHA256 would name a commit no clone can fetch.
 //
 // Message-reference edges are not part of this pass; those are added
 // during translation, where the partial mapping is updated as we go.
@@ -1126,22 +1233,7 @@ func discoverReachable(ctx context.Context, src storer.Storer, roots []plumbing.
 			}
 			for _, e := range tree.Entries {
 				if e.Mode == filemode.Submodule {
-					// A submodule gitlink stores a hash that refers to a
-					// commit in a *different* repository — the one named
-					// by the matching .gitmodules URL. Even when that
-					// commit happens to be in our source store, the URL
-					// still points at an upstream SHA1 repo, so rewriting
-					// the gitlink to SHA256 produces a tree that fsck-
-					// passes but breaks `git submodule update` forever:
-					// the upstream advertises only SHA1 hashes. The only
-					// safe answer is to refuse and let the caller scope
-					// the offending ref out (or convert the submodule
-					// upstream first and re-point .gitmodules).
-					return nil, fmt.Errorf(
-						"tree %s contains a submodule gitlink %q at %s; convert-sha256 cannot rewrite submodule pointers "+
-							"because the linked-to repository would still advertise SHA1 hashes — "+
-							"exclude refs that reference it or convert the submodule repository first",
-						sha1, e.Name, e.Hash)
+					return nil, &SubmoduleError{Tree: sha1, Name: e.Name, Commit: e.Hash}
 				}
 				stack = append(stack, e.Hash)
 			}
@@ -1243,7 +1335,7 @@ func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObjec
 // never reach it: discoverReachable refuses them before anything is written.
 func (t *translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
 	if gitlink {
-		return plumbing.ZeroHash, fmt.Errorf("submodule gitlink %s; convert-sha256 refuses to rewrite submodule pointers", oid)
+		return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
 	}
 	return t.translate(oid)
 }
@@ -1258,7 +1350,7 @@ func (t *translator) translateTree(sha1 plumbing.Hash, src plumbing.EncodedObjec
 	}
 	content, err := translate.ConvertTree(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("tree %s: %w", sha1, err)
+		return plumbing.ZeroHash, translate.NewObjectError(plumbing.TreeObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
 	}
 	newHash, err := t.storeRaw(plumbing.TreeObject, content)
 	if err != nil {
@@ -1274,9 +1366,9 @@ func (t *translator) translateCommit(sha1 plumbing.Hash, src plumbing.EncodedObj
 	if err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("commit %s: %w", sha1, err)
 	}
-	content, err := translate.ConvertCommit(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID)
+	content, err := translate.ConvertCommit(raw, formatcfg.SHA1, formatcfg.SHA256, t.headers, t.mapOID)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("commit %s: %w", sha1, err)
+		return plumbing.ZeroHash, translate.NewObjectError(plumbing.CommitObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
 	}
 	if content, err = t.rewriteMessage(content, "commit", sha1); err != nil {
 		return plumbing.ZeroHash, err
@@ -1298,7 +1390,7 @@ func (t *translator) translateTag(sha1 plumbing.Hash, src plumbing.EncodedObject
 	}
 	content, err := translate.ConvertTag(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("tag %s: %w", sha1, err)
+		return plumbing.ZeroHash, translate.NewObjectError(plumbing.TagObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
 	}
 	if content, err = t.rewriteMessage(content, "tag", sha1); err != nil {
 		return plumbing.ZeroHash, err

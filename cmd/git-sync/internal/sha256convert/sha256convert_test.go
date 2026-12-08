@@ -536,6 +536,7 @@ func TestTranslator_AmbiguousMessageRefWarning(t *testing.T) {
 // rejected during discovery (fail-fast), before any object is written
 // to the target.
 func TestTranslator_UnresolvableSubmodule(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src.git")
 
@@ -553,11 +554,13 @@ func TestTranslator_UnresolvableSubmodule(t *testing.T) {
 	})
 
 	_, err = discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{treeHash}, nil)
-	if err == nil {
-		t.Fatal("expected discoverReachable to fail on unresolvable submodule, got nil")
+	var subErr *SubmoduleError
+	if !errors.As(err, &subErr) {
+		t.Fatalf("got %v, want a SubmoduleError", err)
 	}
-	if !strings.Contains(err.Error(), "submodule") {
-		t.Errorf("error should mention submodule; got: %v", err)
+	want := SubmoduleError{Tree: treeHash, Name: "sub", Commit: external}
+	if *subErr != want {
+		t.Errorf("got %+v, want %+v", *subErr, want)
 	}
 }
 
@@ -567,6 +570,7 @@ func TestTranslator_UnresolvableSubmodule(t *testing.T) {
 // SHA256, but .gitmodules still points at an upstream SHA1 repo, so
 // `git submodule update` would fail in clones of the converted repo.
 func TestTranslator_VendoredSubmoduleStillRefused(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src.git")
 
@@ -592,11 +596,9 @@ func TestTranslator_VendoredSubmoduleStillRefused(t *testing.T) {
 	})
 
 	_, err = discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{outerTree}, nil)
-	if err == nil {
-		t.Fatal("expected discoverReachable to refuse vendored submodule, got nil")
-	}
-	if !strings.Contains(err.Error(), "submodule") {
-		t.Errorf("error should mention submodule; got: %v", err)
+	var subErr *SubmoduleError
+	if !errors.As(err, &subErr) || subErr.Commit != innerSHA1 {
+		t.Fatalf("got %v, want a SubmoduleError for %s", err, innerSHA1)
 	}
 }
 
