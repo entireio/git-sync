@@ -22,7 +22,7 @@
   "turn_id": "a5fad88ccc8a",
   "checkpoint_transcript_start": 951,
   "transcript_lines_at_start": 951,
-  "compact_transcript_start": 128,
+  "compact_transcript_start": 138,
   "token_usage": {
     "input_tokens": 62,
     "cache_creation_tokens": 413092,
