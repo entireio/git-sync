@@ -1,0 +1,36 @@
+<pasted_content id="cf4a">
+Fix before merge
+
+A signed rerun can leave an old signing tag next to a new branch tip, and still report success (cmd/git-sync/internal/sha256convert/push.go:133)
+
+When signing is on (--sign-mode tips), planPush now skips any refs/tags/converted/* tag that the target already has, without checking which commit the tag points at. The run still lists that tag in Result.SignedTags and in the "Signed N branch tips" line.
+
+- How it happens: an earlier signed run pushed refs/tags/converted/main for commit X, but its refs/heads/main update was rejected or later deleted. The source main then moves to Y. The rerun creates main at Y and skips the tag.
+- Result: the run exits 0 and --json signedTags says the tag was freshly signed. The target ends up with main at Y and a signing tag for X.
+- Fix: keep the existing tag only if it points at the same commit as the new one, and fail the run otherwise. Report the kept tags separately from the pushed ones.
+
+Minor issues
+
+1. Raw escape codes on basic terminals (status.go:54). The live spinner turns on for any terminal, while colour already checks for TERM=dumb. Before this PR, the updating display only ran with --progress; now it is the default. In a basic terminal such as Emacs M-x shell, you get literal ^[[K text and a new spinner line every 100ms. Turn the spinner off for TERM=dumb, and possibly when NO_COLOR is set.
+2. Spinner floods narrow terminals (status.go:168). Each redraw clears only the last screen row, but a spinner line that contains a long URL wraps across several. For example, a 120-character URL in an 80-column terminal leaves about 80 duplicate "Pushing to …" fragments during an 8-second push. Cut the line to the terminal width, or keep URLs out of the spinner text.
+3. Stray colon in the verify line (sha256convert.go:704). With --check --progress, the line reads Verifying the converted repository:  (3.2s) for the whole run, because the counts text is empty until tip verification starts. Add the ": " only when the counts text is non-empty.
+4. Passphrase prompts give no context (sha256convert.go:688). The PR removed the "signing refs/tags/converted/<branch> ..." line printed before each git tag -s. With a passphrase-protected key and 50 branches, you get 50 bare passphrase prompts and can't tell which branch each one is for. Print a plain line for each tag before signing it.
+</pasted_content id="cf4a">
+
+---
+
+in the background, run a codex review
+
+---
+
+<task-notification>
+<task-id>bp7s2m0ca</task-id>
+<tool-use-id>toolu_01WVSGU4ss17K5ncyvGbKNRA</tool-use-id>
+<output-file>/tmp/claude-1000/-home-coder-git-entireio-git-sync/a8ec7983-eec3-4147-bf6c-927f979a78f9/tasks/bp7s2m0ca.output</output-file>
+<status>completed</status>
+<summary>Background command "Run a Codex review of the branch against main" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+go ahead

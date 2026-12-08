@@ -1,0 +1,44 @@
+{
+  "cli_version": "0.13.6",
+  "checkpoint_id": "01M9BV3VENP9CV51WGX2CMSBS2",
+  "strategy": "manual-commit",
+  "branch": "feat/convert-sha256-ux",
+  "checkpoints_count": 3,
+  "files_touched": [
+    "cmd/git-sync/internal/sha256convert/push.go",
+    "cmd/git-sync/internal/sha256convert/sha256convert.go",
+    "cmd/git-sync/internal/sha256convert/status.go",
+    "cmd/git-sync/internal/sha256convert/status_test.go",
+    "go.mod"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 44,
+    "cache_creation_tokens": 20189,
+    "cache_read_tokens": 5078103,
+    "output_tokens": 12609,
+    "api_call_count": 21
+  },
+  "redaction": {
+    "replacements": 34,
+    "layers": {
+      "betterleaks": 4,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 4,
+      "entropy": 30,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
