@@ -1,0 +1,16 @@
+<pasted_content id="cf4a">
+1. The attestation-tag exception keeps tags it shouldn't (low). With signed set, planPush keeps any refs/tags/converted/* the target holds at a different object. Two problems follow:
+   - It doesn't check that the old tag points at the same commit. If someone else created that tag, or it points somewhere else, it stays and the run still succeeds.
+   - The summary still says "Signed N branch tips" and lists SignedTags, but none of those new tags reached the target.
+
+   A cheap fix: the receive-pack advertisement already includes the peeled ^{} value of each tag. Keep the existing tag only when its peeled value equals the branch tip being pushed, and treat it as a conflict otherwise.
+2. --verify-tips roughly doubles peak memory, and it isn't a fully independent check (low).
+   - roundTrip.sha1 keeps one entry per object while tr.mapping, which is just as large, is still in memory. At the ~10M-object scale the code comments mention, that's a lot of extra memory. Releasing the mapping and the reachable set before verifying would avoid it, or the flag help could mention the cost.
+   - It converts back with the same translate.ConvertObject code that did the conversion. So it catches storage, mapping and ref mistakes, but not a bug that's symmetric in the converter itself. The end-to-end tests that compare against real git cover that. The docs could say this so the flag isn't read as an independent check.
+3. The HEAD check output depends on exact text (nit). The new HEAD line in the --check output is only used when c.Detail is exactly res.Head.SHA256. If runChecks ever changes that wording, the nicer formatting silently disappears. Setting it inside runChecks, or giving Check its own field, would remove the dependency.
+4. Error hint for a target like out:2024 (nit). Like git, the CLI now reads out:2024 as an SSH address, so the error says SSH targets aren't supported. A hint to write ./out:2024 would help.
+</pasted_content id="cf4a">
+
+---
+
+commit
