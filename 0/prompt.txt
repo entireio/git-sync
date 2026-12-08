@@ -1,0 +1,5 @@
+pr title/desc
+
+---
+
+let's add a flag to remove the first half part which is just the progress. we can keep the summary for the time being.
