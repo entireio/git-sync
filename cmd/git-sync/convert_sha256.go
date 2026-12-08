@@ -98,6 +98,8 @@ submodule repository first and re-point .gitmodules.`,
 		"with --all-refs, also convert server-internal pull/merge-request refs (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*); off by default because they hold unmerged foreign code")
 	addProtocolFlag(cmd, &protocolVal)
 	cmd.Flags().BoolVarP(&req.Verbose, "verbose", "v", false, "verbose logging")
+	cmd.Flags().BoolVarP(&req.Quiet, "quiet", "q", false,
+		"do not print a status line per step on stderr; the summary is still printed")
 	cmd.Flags().BoolVar(&req.Progress, "progress", false,
 		"show live object counts beside the running phase on stderr (TTY only)")
 	cmd.Flags().BoolVar(&req.Check, "check", false,

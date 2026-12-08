@@ -259,3 +259,25 @@ func TestRefCountsString(t *testing.T) {
 		}
 	}
 }
+
+func TestRun_QuietSilencesStatus(t *testing.T) {
+	t.Parallel()
+	for _, quiet := range []bool{false, true} {
+		var buf bytes.Buffer
+		_, err := Run(t.Context(), Request{
+			SourceURL: "http://example.invalid/repo.git",
+			TargetURL: "http://127.0.0.1:1/target.git",
+			Quiet:     quiet,
+			Out:       &buf,
+		})
+		if err == nil {
+			t.Fatalf("quiet=%v: Run reached an unreachable target", quiet)
+		}
+		if quiet && buf.Len() != 0 {
+			t.Errorf("quiet run printed status lines:\n%s", buf.String())
+		}
+		if !quiet && !strings.Contains(buf.String(), "✗ Checking http://127.0.0.1:1/target.git") {
+			t.Errorf("status output = %q, want the failed step", buf.String())
+		}
+	}
+}

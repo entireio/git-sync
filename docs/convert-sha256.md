@@ -164,6 +164,7 @@ run after the conversion, leaving a valid repository without the tags.
 --sign-key <id>            key for git tag -s -u
 --keep-source-objects      keep the temporary SHA1 store and conversion
 --progress                 live object counts beside the running phase (TTY only)
+-q, --quiet                no per-step status lines, only the summary
 --json, --verbose
 ```
 
@@ -238,7 +239,8 @@ Each step prints one line on stderr when it ends, marked `✓` or `✗`, with
 the time it took. On a terminal the running step is shown in place with a
 spinner, and `--progress` adds live object counts to it. The lines are
 coloured unless `NO_COLOR` is set. Piped or redirected output gets the
-outcome lines only, without control sequences.
+outcome lines only, without control sequences. `--quiet` drops these lines
+and keeps the summary below. Errors are still reported.
 
 ```
 ✓ Found 154 refs to convert on https://github.com/go-git/go-git.git, skipping 1,872 pull/merge-request refs (0.4s)

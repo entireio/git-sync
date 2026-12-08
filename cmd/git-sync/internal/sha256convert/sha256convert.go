@@ -142,6 +142,10 @@ type Request struct {
 
 	// Out receives human-readable status lines. Nil means os.Stderr.
 	Out io.Writer
+
+	// Quiet drops the status lines. The Result, and so the summary the
+	// caller prints from it, is unaffected.
+	Quiet bool
 }
 
 // Counts tallies converted objects by kind. Tags counts annotated tag
@@ -361,7 +365,10 @@ func (r Result) Lines() []string {
 // Run performs the conversion described by req.
 func Run(ctx context.Context, req Request) (Result, error) {
 	out := req.Out
-	if out == nil {
+	switch {
+	case req.Quiet:
+		out = io.Discard
+	case out == nil:
 		out = os.Stderr
 	}
 	st := newStatus(out, req.Progress)
