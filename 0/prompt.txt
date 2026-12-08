@@ -1,0 +1,37 @@
+now review the feedback from both:
+https://github.com/entireio/git-sync/pull/157
+https://github.com/entireio/git-sync/pull/156
+
+and the below:
+
+
+<pasted_content id="cf4a">
+**CI never runs the new end-to-end tests** (medium). The push, commit-header and submodule tests only run when `GITSYNC_E2E_SHA256_HTTP_BACKEND` is set. CI runs `mise run test:ci`, which is plain `go test -race ./...` and doesn't set it. The new `test:convert-sha256` mise task isn't called from any workflow either. So in CI the only coverage of the push path is the `planPush` unit test. Either run that task in `ci.yml`, or drop the gate, since the tests only need `git` and `git-http-backend`.
+
+
+
+**Resuming a push doesn't work with `--sign-mode tips`** (low). `planPush` relies on the conversion giving the same result every time, so a rerun skips refs the target already has at the same object. The `converted/<branch>` attestation tags break that, because `git tag -s` puts a new timestamp in each signature. If those tags reached the target, any rerun fails with "target already has refs/tags/converted/… at other objects". This applies to a partial push and also to the clean rerun the test does. A plain conversion is fine. Either note the limit next to "a rerun after a failed push resumes it", or treat existing attestation tags as already pushed.
+
+
+
+**Nothing enforces that a translated header names an object inside the converted history** (low). Git doesn't follow custom headers, so an object reached only through `x-base` gets converted and pushed, but no ref keeps it alive, and garbage collection on the target can delete it. `Request.CommitHeaders` says the object must be reachable from a converted ref, but nothing checks it, and the flag help doesn't say so. On the sync side, the end-to-end test covers a header naming a commit that was already synced, which the origin notes resolve. A header naming a tree, a blob, or a commit outside the synced branches would fail with a bare `lookup … object not found`, or get translated with no ref keeping it on the target. In convert-sha256 you could check the target against `t.reachable` when mapping a translated header.
+
+
+
+**`RefsPushed` can under-count on failure** (nit). When `PushCommands` fails, `pushConverted` returns `1`. But the Pusher splits more than 5,000 ref updates into several requests, so some of the later ones may already have landed.
+
+
+
+**An SCP-style positional target becomes a directory** (nit). The CLI only treats a target as a URL if it contains `://`. So `convert-sha256 <src> git@host:org/repo.git` silently creates a local directory with that name. Now that a URL is a valid target, classifying it with `transport.ParseURL`, or rejecting the form outright, would catch that mistake.
+</pasted_content id="cf4a">
+
+
+then fix them on this current branch.
+
+---
+
+go ahead
+
+---
+
+retry
