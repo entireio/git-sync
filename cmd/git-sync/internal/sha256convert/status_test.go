@@ -173,6 +173,7 @@ func TestResultLines(t *testing.T) {
 		RefsConverted:   154,
 		Refs:            RefCounts{Branches: 53, Tags: 100, AnnotatedTags: 2, Other: 1},
 		RefsPushed:      155,
+		pushRan:         true,
 		Counts:          Counts{Blobs: 13785, Trees: 14160, Commits: 4706},
 		Head:            &Head{Ref: "refs/heads/main", SHA1: sha1, SHA256: sha256},
 		OriginNotesRef:  "refs/notes/sha1-origin",
@@ -201,6 +202,22 @@ func TestResultLines_FailedEarly(t *testing.T) {
 	got := Result{SourceURL: "https://example.com/r.git"}.Lines()
 	if want := []string{"source  https://example.com/r.git"}; !slices.Equal(got, want) {
 		t.Errorf("Lines() = %q, want %q", got, want)
+	}
+}
+
+func TestResultLines_NoPushRowBeforePush(t *testing.T) {
+	t.Parallel()
+	res := Result{
+		SourceURL:     "https://example.com/r.git",
+		TargetURL:     "https://example.com/new.git",
+		RefsConverted: 1,
+		Refs:          RefCounts{Branches: 1},
+		Counts:        Counts{Blobs: 1, Trees: 1, Commits: 1},
+	}
+	for _, line := range res.Lines() {
+		if strings.Contains(line, "pushed") {
+			t.Errorf("Lines() reports a push that never ran: %q", line)
+		}
 	}
 }
 

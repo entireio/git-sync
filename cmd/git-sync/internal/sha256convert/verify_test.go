@@ -2,6 +2,7 @@ package sha256convert
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -11,7 +12,9 @@ import (
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
+	"github.com/go-git/go-git/v6/plumbing/storer"
 )
 
 // convertedFixture is a converted repository with two branches and an
@@ -168,7 +171,61 @@ func TestVerifyTips_HonorsCancellation(t *testing.T) {
 	cancel()
 
 	c := verifyTips(ctx, f.dst.Storer, Request{}.CommitHeaders, f.tips, nil)
-	if c.OK {
-		t.Fatalf("verifyTips ignored a cancelled context: %+v", c)
+	if c.OK || !strings.HasPrefix(c.Detail, "interrupted") {
+		t.Fatalf("verifyTips = %+v, want an interrupted failure", c)
 	}
+}
+
+// A cancel that lands while the last object of the last tip is read must
+// not pass the check, though nothing is left to notice it on the way out.
+func TestVerifyTips_CancelDuringLastObject(t *testing.T) {
+	t.Parallel()
+	f := newConvertedFixture(t)
+	content := []byte("a blob tip\n")
+	blob := writeBlob(t, f.dst.Storer, content)
+	hasher := plumbing.NewHasher(formatcfg.SHA1, plumbing.BlobObject, int64(len(content)))
+	_, _ = hasher.Write(content)
+	tips := []tip{{Ref: "refs/tags/blob", SHA1: hasher.Sum(), SHA256: blob}}
+
+	if c := verifyTips(t.Context(), f.dst.Storer, Request{}.CommitHeaders, tips, nil); !c.OK {
+		t.Fatalf("verifyTips = %+v, want the blob tip to match", c)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	store := cancelAfterReads{EncodedObjectStorer: f.dst.Storer, cancel: cancel, after: 1, reads: new(int)}
+	if c := verifyTips(ctx, store, Request{}.CommitHeaders, tips, nil); c.OK {
+		t.Fatalf("verifyTips passed a cancelled run: %+v", c)
+	}
+}
+
+func TestHashBlobSHA1_HonorsCancellation(t *testing.T) {
+	t.Parallel()
+	f := newConvertedFixture(t)
+	blob := writeBlob(t, f.dst.Storer, []byte("data\n"))
+	obj, err := f.dst.Storer.EncodedObject(plumbing.BlobObject, blob)
+	if err != nil {
+		t.Fatalf("read blob: %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := hashBlobSHA1(ctx, obj); !errors.Is(err, context.Canceled) {
+		t.Errorf("hashBlobSHA1 = %v, want context.Canceled", err)
+	}
+}
+
+// cancelAfterReads cancels once it has served after objects.
+type cancelAfterReads struct {
+	storer.EncodedObjectStorer
+
+	cancel func()
+	after  int
+	reads  *int
+}
+
+func (c cancelAfterReads) EncodedObject(t plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	obj, err := c.EncodedObjectStorer.EncodedObject(t, h)
+	*c.reads++
+	if *c.reads >= c.after {
+		c.cancel()
+	}
+	return obj, err
 }

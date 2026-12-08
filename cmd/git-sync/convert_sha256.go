@@ -7,6 +7,7 @@ import (
 
 	gitsync "entire.io/entire/git-sync"
 	"entire.io/entire/git-sync/cmd/git-sync/internal/sha256convert"
+	"github.com/go-git/go-git/v6/plumbing/transport"
 	"github.com/spf13/cobra"
 )
 
@@ -119,7 +120,7 @@ submodule repository first and re-point .gitmodules.`,
 	cmd.Flags().StringSliceVar(&req.CommitHeaders.Copy, "copy-commit-header", nil,
 		"copy this commit header, which git does not convert, byte for byte; its value must never hold an object ID (repeatable; change-id is always copied)")
 	cmd.Flags().StringSliceVar(&req.CommitHeaders.Translate, "translate-commit-header", nil,
-		"translate the single object ID this commit header holds, as for a parent (repeatable)")
+		"translate the single object ID this commit header holds, as for a parent; the object must be reachable from a converted ref (repeatable)")
 	cmd.Flags().Bool("no-rewrite-messages", false, "no effect: messages are no longer rewritten unless --rewrite-messages is passed")
 	if err := cmd.Flags().MarkDeprecated("no-rewrite-messages", "messages are no longer rewritten by default; pass --rewrite-messages to opt in"); err != nil {
 		panic(err)
@@ -133,17 +134,20 @@ submodule repository first and re-point .gitmodules.`,
 
 // resolveConvertSHA256Args fills the source URL and the target from flags
 // and/or positional args (see resolvePositionalEndpoints). A positional
-// target containing "://" is a URL to push to, anything else a directory.
+// target is a URL to push to when git would read it as a remote, as for
+// https://host/repo.git or the SCP-style git@host:repo.git, and a directory
+// otherwise.
 func resolveConvertSHA256Args(req *sha256convert.Request, args []string) error {
 	target := ""
 	if err := resolvePositionalEndpoints(&req.SourceURL, &target, args); err != nil {
 		return err
 	}
+	isURL := isRemoteTarget(target)
 	switch {
 	case target == "":
-	case strings.Contains(target, "://") && req.TargetURL == "":
+	case isURL && req.TargetURL == "":
 		req.TargetURL = target
-	case !strings.Contains(target, "://") && req.TargetDir == "":
+	case !isURL && req.TargetDir == "":
 		req.TargetDir = target
 	default:
 		// The argument is not quoted. It may be a URL carrying credentials.
@@ -153,4 +157,15 @@ func resolveConvertSHA256Args(req *sha256convert.Request, args []string) error {
 		return errors.New("convert-sha256 requires a source URL and a target directory or URL")
 	}
 	return nil
+}
+
+// isRemoteTarget reports whether git would read target as a remote rather
+// than a local path. An SCP-style address then reaches the target
+// connection, which refuses SSH, instead of naming a new directory.
+func isRemoteTarget(target string) bool {
+	if strings.Contains(target, "://") {
+		return true
+	}
+	u, err := transport.ParseURL(target)
+	return err == nil && u.Scheme != "file"
 }

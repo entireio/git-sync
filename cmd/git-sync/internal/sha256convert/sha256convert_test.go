@@ -1961,3 +1961,52 @@ func TestRun_RemoteHelper(t *testing.T) {
 		t.Errorf("converted main tip subject = %q, want %q", got, "initial")
 	}
 }
+
+func TestTranslator_TranslatedHeaderOutsideHistory(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
+	dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
+
+	blob := writeBlob(t, srcRepo.Storer, []byte("hi\n"))
+	tree := writeTree(t, srcRepo.Storer, []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: blob}})
+	sig := object.Signature{Name: "Test", Email: "t@example.com", When: time.Unix(1700000000, 0).UTC()}
+	parent := writeObject(t, srcRepo.Storer, (&object.Commit{Author: sig, Committer: sig, Message: "p\n", TreeHash: tree}).Encode)
+	stray := writeBlob(t, srcRepo.Storer, []byte("only x-base names me\n"))
+
+	for _, tt := range []struct {
+		name    string
+		base    plumbing.Hash
+		wantErr bool
+	}{
+		{name: "in history", base: parent},
+		{name: "outside history", base: stray, wantErr: true},
+	} {
+		raw := rawCommit(tree.String(), parent.String(), "x-base "+tt.base.String()+"\n", "child")
+		child := writeObject(t, srcRepo.Storer, func(o plumbing.EncodedObject) error {
+			o.SetType(plumbing.CommitObject)
+			w, err := o.Writer()
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(raw); err != nil {
+				return err
+			}
+			return w.Close()
+		})
+		reachable, err := discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{child}, nil)
+		if err != nil {
+			t.Fatalf("%s: discoverReachable: %v", tt.name, err)
+		}
+		tr := mustTranslator(t, srcRepo.Storer, dstRepo.Storer, false, reachable)
+		tr.headers = translate.Headers{Translate: []string{"x-base"}}
+
+		_, err = tr.translate(child)
+		switch {
+		case tt.wantErr && (err == nil || !strings.Contains(err.Error(), "not reachable from a converted ref")):
+			t.Errorf("%s: translate = %v, want a refusal of the unreachable x-base", tt.name, err)
+		case !tt.wantErr && err != nil:
+			t.Errorf("%s: translate: %v", tt.name, err)
+		}
+	}
+}

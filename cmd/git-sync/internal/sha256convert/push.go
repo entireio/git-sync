@@ -42,23 +42,23 @@ func openTarget(ctx context.Context, req Request) (gitproto.Conn, *packp.AdvRefs
 
 // pushConverted pushes every ref of the converted repository, and every
 // object in it, to req.TargetURL. It returns how many refs it updated and
-// how many objects it sent.
-func pushConverted(ctx context.Context, req Request, store storer.Storer, head plumbing.ReferenceName) (int, int, error) {
+// how many objects it sent. signed says the run minted attestation tags.
+func pushConverted(ctx context.Context, req Request, store storer.Storer, head plumbing.ReferenceName, signed bool) (int, int, error) {
 	conn, adv, err := openTarget(ctx, req)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer conn.Close()
 
-	remoteRefs, _, err := gitproto.AdvRefsToSlice(adv)
+	remote, err := targetRefs(adv)
 	if err != nil {
-		return 0, 0, fmt.Errorf("decode target refs: %w", err)
+		return 0, 0, err
 	}
 	local, err := localRefs(store)
 	if err != nil {
 		return 0, 0, err
 	}
-	commands, err := planPush(local, gitproto.RefHashMap(remoteRefs), head)
+	commands, err := planPush(local, remote, head, signed)
 	if err != nil || len(commands) == 0 {
 		return 0, 0, err
 	}
@@ -75,19 +75,53 @@ func pushConverted(ctx context.Context, req Request, store storer.Storer, head p
 	}
 	if len(commands) > 1 {
 		if err := pusher.PushCommands(ctx, commands[1:]); err != nil {
-			return 1, len(hashes), fmt.Errorf("push refs: %w", err)
+			return landedRefs(ctx, req, commands), len(hashes), fmt.Errorf("push refs: %w", err)
 		}
 	}
 	return len(commands), len(hashes), nil
+}
+
+// landedRefs counts the commands the target now holds. PushCommands splits
+// a large push into several requests, so some may have landed before the
+// one that failed. When the target cannot be read again, only the first
+// command, which carried the pack, is known to have landed.
+func landedRefs(ctx context.Context, req Request, commands []gitproto.PushCommand) int {
+	conn, adv, err := openTarget(ctx, req)
+	if err != nil {
+		return 1
+	}
+	defer conn.Close()
+	remote, err := targetRefs(adv)
+	if err != nil {
+		return 1
+	}
+	landed := 0
+	for _, c := range commands {
+		if remote[c.Name] == c.New {
+			landed++
+		}
+	}
+	return max(landed, 1)
+}
+
+func targetRefs(adv *packp.AdvRefs) (map[plumbing.ReferenceName]plumbing.Hash, error) {
+	refs, _, err := gitproto.AdvRefsToSlice(adv)
+	if err != nil {
+		return nil, fmt.Errorf("decode target refs: %w", err)
+	}
+	return gitproto.RefHashMap(refs), nil
 }
 
 // planPush lists the ref creations that publish every ref in local on the
 // target. A ref the target already has at the same object is left out, so a
 // rerun after a failed push resumes it. A ref the target has at another
 // object fails the push, since the conversion never replaces target history.
-// head goes first, because a host that has no default branch yet takes the
-// first branch pushed to it.
-func planPush(local, remote map[plumbing.ReferenceName]plumbing.Hash, head plumbing.ReferenceName) ([]gitproto.PushCommand, error) {
+// The exception is an attestation tag when signed is set. `git tag -s` puts
+// a new timestamp in every signature, so a rerun mints a new tag object for
+// the same tip, and the one an earlier run pushed is kept. head goes first,
+// because a host that has no default branch yet takes the first branch
+// pushed to it.
+func planPush(local, remote map[plumbing.ReferenceName]plumbing.Hash, head plumbing.ReferenceName, signed bool) ([]gitproto.PushCommand, error) {
 	names := make([]plumbing.ReferenceName, 0, len(local))
 	var conflicts []string
 	for name, hash := range local {
@@ -95,7 +129,9 @@ func planPush(local, remote map[plumbing.ReferenceName]plumbing.Hash, head plumb
 		switch {
 		case !ok:
 			names = append(names, name)
-		case existing != hash:
+		case existing == hash:
+		case signed && strings.HasPrefix(name.String(), attestationTagPrefix):
+		default:
 			conflicts = append(conflicts, fmt.Sprintf("%s (%s)", name, existing))
 		}
 	}

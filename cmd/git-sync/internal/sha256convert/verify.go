@@ -46,22 +46,21 @@ func verifyTips(ctx context.Context, store storer.EncodedObjectStorer, headers t
 	var failures []string
 	for _, tp := range sorted {
 		got, err := rt.convert(tp.SHA256)
+		// A cancelled run may have cut a tip short without an error, so
+		// it says nothing about the tips, matched or not.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return Check{Name: checkTips, OK: false, Detail: fmt.Sprintf("interrupted: %v", ctxErr)}
+		}
 		switch {
 		case err != nil:
 			failures = append(failures, fmt.Sprintf("%s: %v", tp.Ref, err))
 		case got != tp.SHA1:
 			failures = append(failures, fmt.Sprintf("%s: converts back to %s, source has %s", tp.Ref, got, tp.SHA1))
 		}
-		if ctx.Err() != nil {
-			break
-		}
 	}
 	matched := len(sorted) - len(failures)
 	if len(failures) == 0 {
 		return Check{Name: checkTips, OK: true, Detail: fmt.Sprintf("%d / %d convert back to their source SHA1", matched, len(sorted))}
-	}
-	if err := ctx.Err(); err != nil {
-		return Check{Name: checkTips, OK: false, Detail: fmt.Sprintf("interrupted: %v", err)}
 	}
 	return Check{
 		Name:   checkTips,
@@ -105,7 +104,7 @@ func (r *roundTrip) convert(h plumbing.Hash) (plumbing.Hash, error) {
 	}
 	var id plumbing.Hash
 	if obj.Type() == plumbing.BlobObject {
-		id, err = hashBlobSHA1(obj)
+		id, err = hashBlobSHA1(r.ctx, obj)
 	} else {
 		id, err = r.convertObject(obj)
 	}
@@ -142,16 +141,30 @@ func (r *roundTrip) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, erro
 }
 
 // hashBlobSHA1 streams a blob through a SHA1 hasher, since blob content
-// is the same in both formats and may be large.
-func hashBlobSHA1(obj plumbing.EncodedObject) (plumbing.Hash, error) {
+// is the same in both formats and may be large. It stops when ctx is
+// cancelled.
+func hashBlobSHA1(ctx context.Context, obj plumbing.EncodedObject) (plumbing.Hash, error) {
 	rd, err := obj.Reader()
 	if err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("blob %s: %w", obj.Hash(), err)
 	}
 	defer rd.Close()
 	hasher := plumbing.NewHasher(formatcfg.SHA1, plumbing.BlobObject, obj.Size())
-	if _, err := io.Copy(hasher, rd); err != nil {
+	if _, err := io.Copy(hasher, ctxReader{ctx: ctx, r: rd}); err != nil {
 		return plumbing.ZeroHash, fmt.Errorf("blob %s: %w", obj.Hash(), err)
 	}
 	return hasher.Sum(), nil
+}
+
+// ctxReader fails its reads once ctx is cancelled.
+type ctxReader struct {
+	ctx context.Context //nolint:containedctx // io.Reader takes no context.
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err //nolint:wrapcheck // hashBlobSHA1 names the blob.
+	}
+	return c.r.Read(p) //nolint:wrapcheck // hashBlobSHA1 names the blob.
 }

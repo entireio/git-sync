@@ -132,7 +132,7 @@ type Request struct {
 	// CommitHeaders names commit headers git does not convert that the
 	// conversion copies or translates instead of refusing the commit. An
 	// object a translated header names must be reachable from a converted
-	// ref.
+	// ref, or the run fails.
 	CommitHeaders translate.Headers
 
 	// SkipOriginNotes disables the refs/notes/sha1-origin output that
@@ -220,11 +220,14 @@ func (c RefCounts) String() string {
 
 // Result is the conversion summary, suitable for JSON output.
 type Result struct {
-	SourceURL            string    `json:"sourceUrl"`
-	TargetDir            string    `json:"targetDir,omitempty"`
-	TargetURL            string    `json:"targetUrl,omitempty"`
-	RefsPushed           int       `json:"refsPushed,omitempty"`
-	ObjectsPushed        int       `json:"objectsPushed,omitempty"`
+	SourceURL     string `json:"sourceUrl"`
+	TargetDir     string `json:"targetDir,omitempty"`
+	TargetURL     string `json:"targetUrl,omitempty"`
+	RefsPushed    int    `json:"refsPushed,omitempty"`
+	ObjectsPushed int    `json:"objectsPushed,omitempty"`
+	// pushRan says the push started, so RefsPushed is a count rather than
+	// a push that never happened.
+	pushRan              bool
 	Protocol             string    `json:"protocol"`
 	RefsConverted        int       `json:"refsConverted"`
 	Refs                 RefCounts `json:"refs"`
@@ -315,7 +318,7 @@ func (r Result) Lines() []string {
 			refs += ": " + kinds
 		}
 		add("refs", refs)
-		if r.TargetURL != "" {
+		if r.pushRan {
 			add("", formatCount(r.RefsPushed)+" pushed")
 		}
 	}
@@ -760,7 +763,8 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 
 	if req.TargetURL != "" {
 		pushing := st.begin("Pushing to "+res.TargetURL, nil)
-		pushed, objects, err := pushConverted(ctx, req, dstRepo.Storer, headRef)
+		pushed, objects, err := pushConverted(ctx, req, dstRepo.Storer, headRef, len(res.SignedTags) > 0)
+		res.pushRan = true
 		res.RefsPushed = pushed
 		res.ObjectsPushed = objects
 		if err != nil {
@@ -1497,9 +1501,18 @@ func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObjec
 
 // mapOID maps an object ID embedded in an object being translated. Gitlinks
 // never reach it: discoverReachable refuses them before anything is written.
+//
+// Every tree entry, parent and tag target is in t.reachable, since
+// discoverReachable followed them. A translated commit header is not
+// followed, by git or by discoverReachable, so an object it names may lie
+// outside the converted history. Nothing would keep such an object alive
+// on the target, and garbage collection could delete it, so it is refused.
 func (t *translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
 	if gitlink {
 		return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
+	}
+	if _, ok := t.reachable[oid]; !ok {
+		return plumbing.ZeroHash, fmt.Errorf("%s is not reachable from a converted ref, so nothing would keep it on the target", oid)
 	}
 	return t.translate(oid)
 }

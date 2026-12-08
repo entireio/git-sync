@@ -82,7 +82,9 @@ default branch yet picks it.
 
 - Only refs the target lacks are created. A ref already there at the same
   object is skipped, so rerunning after a failed push resumes it, since
-  the conversion is deterministic.
+  the conversion is deterministic. The exception is the
+  `refs/tags/converted/*` tags `--sign-mode tips` mints: each run signs
+  with a new timestamp, so a rerun keeps the tags the target already has.
 - A ref the target holds at another object fails the run before anything
   is pushed. Nothing on the target is ever replaced or deleted, so refs
   the host writes for itself, such as Entire's `refs/gittuf/*`, survive.
@@ -208,7 +210,8 @@ one might embed an object ID. git-sync does the same, except:
   included. Use it only for a header whose value never holds a hash.
 - `--translate-commit-header <h>` maps a header whose value is one object
   ID, as for `parent`. The object it names must be reachable from a
-  converted ref.
+  converted ref, or the run fails. git does not follow these headers,
+  so no ref would keep such an object on the target.
 
 A listed commit still converts back to its SHA1 original byte for byte,
 provided the way back is given the same lists. Pass the same flags to
