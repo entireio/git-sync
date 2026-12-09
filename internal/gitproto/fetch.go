@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -130,22 +129,15 @@ func (s *RefService) FetchCommitParents(
 		return map[plumbing.Hash][]plumbing.Hash{}, nil
 	}
 
-	sortedHaves := SortedUniqueHashes(haves)
-	cmdArgs := make([]string, 0, 4+len(sortedWants)+len(sortedHaves))
-	cmdArgs = append(cmdArgs,
-		"ofs-delta",
-		"no-progress",
-		"filter tree:0",
-	)
-	for _, h := range sortedWants {
-		cmdArgs = append(cmdArgs, "want "+h.String())
+	args := &packp.FetchArgs{
+		Wants:      sortedWants,
+		Haves:      SortedUniqueHashes(haves),
+		Done:       true,
+		NoProgress: true,
+		OFSDelta:   true,
+		Filter:     packp.FilterTreeDepth(0),
 	}
-	for _, h := range sortedHaves {
-		cmdArgs = append(cmdArgs, "have "+h.String())
-	}
-	cmdArgs = append(cmdArgs, "done")
-
-	body, err := EncodeCommand("fetch", s.V2Caps.RequestCapabilities(), cmdArgs)
+	body, err := encodeV2Command("fetch", s.V2Caps, args)
 	if err != nil {
 		return nil, err
 	}
@@ -155,19 +147,11 @@ func (s *RefService) FetchCommitParents(
 	}
 	defer ioutil.CheckClose(reader, &err)
 
-	parents = map[plumbing.Hash][]plumbing.Hash{}
-	consumeErr := consumeV2FetchPack(reader, false, nil, func(packReader io.Reader) error {
-		got, perr := ExtractCommitParents(packReader, s.ObjectFormat())
-		if perr != nil {
-			return perr
-		}
-		parents = got
-		return nil
-	})
-	if consumeErr != nil {
-		return nil, consumeErr
+	pack, err := readV2FetchResponse(reader, false, nil)
+	if err != nil {
+		return nil, err
 	}
-	return parents, nil
+	return ExtractCommitParents(pack, s.ObjectFormat())
 }
 
 // ObjectFormat returns the object format the source advertised, or
@@ -212,22 +196,16 @@ func fetchToStoreV2(
 		return git.NoErrAlreadyUpToDate
 	}
 
-	cmdArgs := make([]string, 0, len(wants)+len(haves)+4)
-	// NOTE: no "thin-pack" argument. The pack is decoded into store, so it
-	// must be self-contained.
-	cmdArgs = append(cmdArgs, "ofs-delta")
-	if !verbose {
-		cmdArgs = append(cmdArgs, "no-progress")
+	// No thin pack. The pack is decoded into store, so it must be
+	// self-contained.
+	args := &packp.FetchArgs{
+		Wants:      wants,
+		Haves:      haves,
+		Done:       true,
+		NoProgress: !verbose,
+		OFSDelta:   true,
 	}
-	for _, h := range wants {
-		cmdArgs = append(cmdArgs, "want "+h.String())
-	}
-	for _, h := range haves {
-		cmdArgs = append(cmdArgs, "have "+h.String())
-	}
-	cmdArgs = append(cmdArgs, "done")
-
-	body, err := EncodeCommand("fetch", caps.RequestCapabilities(), cmdArgs)
+	body, err := encodeV2Command("fetch", caps, args)
 	if err != nil {
 		return err
 	}
@@ -272,29 +250,19 @@ func fetchPackV2(
 		return nil, git.NoErrAlreadyUpToDate
 	}
 
-	cmdArgs := make([]string, 0, len(wants)+len(haves)+5)
-	cmdArgs = append(cmdArgs, "ofs-delta")
-	// A thin pack only where RefService.ThinPack allows one; otherwise the
-	// pack stays self-contained, as a "no-thin" receive-pack requires.
-	if thin {
-		cmdArgs = append(cmdArgs, "thin-pack")
+	args := &packp.FetchArgs{
+		Wants: wants,
+		Haves: haves,
+		Done:  true,
+		// A thin pack only where RefService.ThinPack allows one. Otherwise
+		// the pack stays self-contained, as a "no-thin" receive-pack requires.
+		ThinPack:   thin,
+		NoProgress: !verbose,
+		// Only request include-tag if the server supports it (issue #6).
+		IncludeTag: hasTag(desired) && caps.FetchSupports("include-tag"),
+		OFSDelta:   true,
 	}
-	if !verbose {
-		cmdArgs = append(cmdArgs, "no-progress")
-	}
-	// Only request include-tag if the server supports it (issue #6).
-	if hasTag(desired) && caps.FetchSupports("include-tag") {
-		cmdArgs = append(cmdArgs, "include-tag")
-	}
-	for _, h := range wants {
-		cmdArgs = append(cmdArgs, "want "+h.String())
-	}
-	for _, h := range haves {
-		cmdArgs = append(cmdArgs, "have "+h.String())
-	}
-	cmdArgs = append(cmdArgs, "done")
-
-	body, err := EncodeCommand("fetch", caps.RequestCapabilities(), cmdArgs)
+	body, err := encodeV2Command("fetch", caps, args)
 	if err != nil {
 		return nil, err
 	}
@@ -311,153 +279,58 @@ func fetchPackV2(
 }
 
 func storeV2FetchPack(store storer.Storer, r io.Reader, verbose bool, progressOut io.Writer) error {
-	return consumeV2FetchPack(r, verbose, progressOut, func(packReader io.Reader) error {
-		if err := packfile.UpdateObjectStorage(store, packReader); err != nil {
-			return fmt.Errorf("update object storage: %w", err)
-		}
-		return nil
-	})
-}
-
-// consumeV2FetchPack walks a protocol v2 fetch response envelope
-// (acknowledgments / shallow-info / packfile sections) and hands the
-// demuxed packfile stream to consumer. A response that ends without ever
-// delivering a packfile is reported as io.ErrUnexpectedEOF rather than as
-// silent success: by the time we reach here wants is non-empty (callers
-// short-circuit the up-to-date case earlier), so the server owes us a
-// packfile section. This mirrors the sibling openV2PackStream — previously a
-// truncated or pack-less response let a fetch "succeed" having stored nothing.
-func consumeV2FetchPack(
-	r io.Reader,
-	verbose bool,
-	progressOut io.Writer,
-	consumer func(io.Reader) error,
-) error {
-	reader := NewPacketReader(r)
-	expectPackfile := false
-	for {
-		kind, payload, err := reader.ReadPacket()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				if expectPackfile {
-					return errors.New("expected packfile to be sent after 'ready'")
-				}
-				return io.ErrUnexpectedEOF
-			}
-			return fmt.Errorf("decode protocol v2 fetch response: %w", err)
-		}
-		switch kind {
-		case PacketFlush:
-			if expectPackfile {
-				return errors.New("expected packfile to be sent after 'ready'")
-			}
-			return io.ErrUnexpectedEOF
-		case PacketDelim, PacketResponseEnd:
-			continue
-		case PacketData:
-			line := string(payload)
-			if strings.HasPrefix(line, "ERR ") {
-				return remoteError(line[4:])
-			}
-			switch line {
-			case "packfile\n":
-				demux := sideband.NewDemuxer(sideband.Sideband64k, reader.BufReader())
-				demux.Progress = progressSink(verbose, "source: ", progressOut)
-				return consumer(demux)
-			case "acknowledgments\n":
-				ready, err := skipV2Acknowledgments(reader)
-				if err != nil {
-					return err
-				}
-				expectPackfile = ready
-			case "shallow-info\n":
-				expectPackfile = true
-				if err := SkipSection(reader); err != nil {
-					return err
-				}
-			default:
-				return fmt.Errorf("unexpected protocol v2 fetch section %q", strings.TrimSpace(line))
-			}
-		}
+	pack, err := readV2FetchResponse(r, verbose, progressOut)
+	if err != nil {
+		return err
 	}
+	if err := packfile.UpdateObjectStorage(store, pack); err != nil {
+		return fmt.Errorf("update object storage: %w", err)
+	}
+	return nil
 }
 
 func openV2PackStream(body io.ReadCloser, verbose bool, progressOut io.Writer) (io.ReadCloser, error) {
-	reader := NewPacketReader(body)
-	for {
-		kind, payload, err := reader.ReadPacket()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil, io.ErrUnexpectedEOF
-			}
-			return nil, fmt.Errorf("decode protocol v2 fetch response: %w", err)
-		}
-		switch kind {
-		case PacketFlush:
-			return nil, io.ErrUnexpectedEOF
-		case PacketDelim, PacketResponseEnd:
-			continue
-		case PacketData:
-			line := string(payload)
-			if strings.HasPrefix(line, "ERR ") {
-				return nil, remoteError(line[4:])
-			}
-			switch line {
-			case "packfile\n":
-				demux := sideband.NewDemuxer(sideband.Sideband64k, reader.BufReader())
-				demux.Progress = progressSink(verbose, "source: ", progressOut)
-				return &wrappedRC{
-					Reader: demux,
-					Closer: body,
-				}, nil
-			case "acknowledgments\n":
-				if _, err := skipV2Acknowledgments(reader); err != nil {
-					return nil, err
-				}
-			case "shallow-info\n":
-				if err := SkipSection(reader); err != nil {
-					return nil, err
-				}
-			default:
-				return nil, fmt.Errorf("unexpected protocol v2 fetch section %q", strings.TrimSpace(line))
-			}
-		}
+	pack, err := readV2FetchResponse(body, verbose, progressOut)
+	if err != nil {
+		return nil, err
 	}
+	return &wrappedRC{Reader: pack, Closer: body}, nil
 }
 
-func skipV2Acknowledgments(reader *PacketReader) (bool, error) {
-	ready := false
-	for {
-		kind, payload, err := reader.ReadPacket()
-		if err != nil {
-			return false, err
+// readV2FetchResponse reads a protocol v2 fetch response up to its packfile
+// section and returns the demultiplexed pack stream. Every caller has wants,
+// so the server owes a pack. A response that ends without one is an error,
+// not a fetch that succeeds having stored nothing.
+func readV2FetchResponse(r io.Reader, verbose bool, progressOut io.Writer) (io.Reader, error) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	var out packp.FetchOutput
+	if err := out.Decode(br); err != nil {
+		return nil, fetchResponseError(err)
+	}
+	if !out.Packfile {
+		if out.Acknowledgments != nil {
+			return nil, errors.New("protocol v2 fetch response ended without packfile after acknowledgments")
 		}
-		switch kind {
-		case PacketFlush:
-			if ready {
-				return false, errors.New("expected packfile to be sent after 'ready'")
-			}
-			return false, errors.New("protocol v2 fetch response ended without packfile after acknowledgments")
-		case PacketDelim:
-			if !ready {
-				return false, errors.New("unexpected delimiter in acknowledgments section without 'ready'")
-			}
-			return true, nil
-		case PacketData:
-			line := string(payload)
-			switch {
-			case line == "NAK\n", strings.HasPrefix(line, "ACK "):
-				continue
-			case line == "ready\n":
-				ready = true
-			default:
-				return false, fmt.Errorf("unexpected acknowledgment line %q", strings.TrimSpace(line))
-			}
-		case PacketResponseEnd:
-			return false, fmt.Errorf("unexpected packet type %v in acknowledgments section", kind)
-		default:
-			return false, fmt.Errorf("unexpected packet type %v in acknowledgments section", kind)
-		}
+		return nil, io.ErrUnexpectedEOF
+	}
+	demux := sideband.NewDemuxer(sideband.Sideband64k, br)
+	demux.Progress = progressSink(verbose, "source: ", progressOut)
+	return demux, nil
+}
+
+// fetchResponseError maps an error from FetchOutput.Decode. An ERR line
+// becomes a remoteError. FetchOutput.Decode reports a response cut short
+// inside a section as a bare io.EOF, which would read as a clean end, so it
+// becomes io.ErrUnexpectedEOF.
+func fetchResponseError(err error) error {
+	var errLine *pktline.ErrorLine
+	switch {
+	case errors.As(err, &errLine):
+		return remoteError(errLine.Text)
+	case errors.Is(err, io.EOF):
+		return io.ErrUnexpectedEOF
+	default:
+		return fmt.Errorf("decode protocol v2 fetch response: %w", err)
 	}
 }
 
@@ -542,7 +415,10 @@ func fetchToStoreV1(
 	if decErr := srvResp.Decode(buffered); decErr != nil {
 		return fmt.Errorf("decode server response: %w", decErr)
 	}
-	if drainErr := drainTrailingAcks(buffered); drainErr != nil {
+	// Decode stops after the first ACK or NAK. Read the rest, or the
+	// sideband demuxer would take them for frames. The request said "done",
+	// so the pack follows and DecodeUntilPack does not wait for more input.
+	if drainErr := srvResp.DecodeUntilPack(buffered); drainErr != nil {
 		return fmt.Errorf("drain server response: %w", drainErr)
 	}
 	sbReader := buildSidebandReader(caps, buffered, progressSink(verbose, "source: ", conn.ProgressWriter()))
@@ -576,7 +452,8 @@ func fetchPackV1(
 		_ = reader.Close()
 		return nil, fmt.Errorf("decode server response: %w", decErr)
 	}
-	if drainErr := drainTrailingAcks(buffered); drainErr != nil {
+	// See fetchToStoreV1.
+	if drainErr := srvResp.DecodeUntilPack(buffered); drainErr != nil {
 		_ = reader.Close()
 		return nil, fmt.Errorf("drain server response: %w", drainErr)
 	}
@@ -584,58 +461,6 @@ func fetchPackV1(
 		Reader: buildSidebandReader(caps, buffered, progressSink(verbose, "source: ", conn.ProgressWriter())),
 		Closer: reader,
 	}, nil
-}
-
-// drainTrailingAcks consumes the "ACK" and "NAK" pktlines left in the stream
-// after ServerResponse.Decode, which stops after the first one. The remainder
-// would otherwise be misread by the sideband demuxer as a frame on channel
-// 'A' or 'N' ("unknown channel ACK"). git-sync sends every have and "done"
-// in one request without multi_ack, and upload-pack answers that with more
-// than one line in two cases:
-//
-//   - When no have is common, it sends a NAK for the haves and another for
-//     "done".
-//   - It ACKs every have while only one object is known to be common. A
-//     commit whose child came earlier in the haves is already known, so it
-//     is ACKed too. See get_common_commits() in upload-pack.c.
-//
-// A sideband frame's payload starts with its channel byte and a bare pack
-// starts with "PACK", so neither is mistaken for one of these lines. A stream
-// that runs out before a whole line can be peeked carries no line to drain,
-// so we silently stop. The downstream consumer observes the same underlying
-// read error on its first read.
-func drainTrailingAcks(r *bufio.Reader) error {
-	for {
-		n := ackOrNakLen(r)
-		if n == 0 {
-			return nil
-		}
-		if _, err := r.Discard(n); err != nil {
-			return fmt.Errorf("discard trailing ACK or NAK: %w", err)
-		}
-	}
-}
-
-// ackOrNakLen returns the length of the "ACK" or "NAK" pktline at the head of
-// r, or 0 when r does not start with a whole one.
-func ackOrNakLen(r *bufio.Reader) int {
-	header, err := r.Peek(pktline.LenSize)
-	if err != nil {
-		return 0
-	}
-	n, err := pktline.ParseLength(header)
-	if err != nil || n < pktline.LenSize+len("NAK") {
-		return 0
-	}
-	line, err := r.Peek(n)
-	if err != nil {
-		return 0
-	}
-	payload := line[pktline.LenSize:]
-	if !bytes.HasPrefix(payload, []byte("ACK ")) && !bytes.HasPrefix(payload, []byte("NAK")) {
-		return 0
-	}
-	return n
 }
 
 // buildSidebandReader wraps a reader with sideband demuxing if the negotiated

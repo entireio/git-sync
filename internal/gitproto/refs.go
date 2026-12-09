@@ -251,20 +251,19 @@ func listSourceRefsV2(ctx context.Context, conn Conn, caps *V2Capabilities, pref
 	// for HEAD. Without this, callers that pass only "refs/heads/" or
 	// "refs/tags/" prefixes filter HEAD out of the response and lose the
 	// default-branch hint that bootstrap planning uses as a trunk cutoff.
-	args := []string{"peel", "symrefs", "ref-prefix HEAD"}
+	args := &packp.LsRefsArgs{
+		Peel:        true,
+		Symrefs:     true,
+		RefPrefixes: append([]string{"HEAD"}, prefixes...),
+	}
 	// Ask the server to report an unborn HEAD explicitly, so a repository
 	// with no commits says so instead of answering with no ref lines at all.
 	// Gated on the advertisement: protocol v2 forbids sending an argument the
 	// server did not advertise, and a stricter server may fail the command.
 	// Costs nothing — no extra round trip, and a source WITH commits answers
 	// exactly as before.
-	if caps.LSRefsSupports("unborn") {
-		args = append(args, "unborn")
-	}
-	for _, prefix := range prefixes {
-		args = append(args, "ref-prefix "+prefix)
-	}
-	body, err := EncodeCommand("ls-refs", caps.RequestCapabilities(), args)
+	args.Unborn = caps.LSRefsSupports("unborn")
+	body, err := encodeV2Command("ls-refs", caps, args)
 	if err != nil {
 		return nil, "", false, 0, err
 	}

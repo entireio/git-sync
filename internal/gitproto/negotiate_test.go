@@ -65,7 +65,7 @@ func TestParseCommonAcksV2(t *testing.T) {
 		{name: "error", resp: pkt("ERR boom\n"), wantErr: "boom"},
 	}
 	for _, tt := range tests {
-		got, err := parseCommonAcksV2(NewPacketReader(strings.NewReader(tt.resp)))
+		got, err := parseCommonAcksV2(strings.NewReader(tt.resp))
 		checkAcks(t, tt.name, got, err, tt.want, tt.wantErr)
 	}
 }
@@ -79,11 +79,12 @@ func TestRemoteErrorKeptToOneSafeLine(t *testing.T) {
 			return err
 		},
 		"acks v2": func(r string) error {
-			_, err := parseCommonAcksV2(NewPacketReader(strings.NewReader(r)))
+			_, err := parseCommonAcksV2(strings.NewReader(r))
 			return err
 		},
 		"fetch pack": func(r string) error {
-			return consumeV2FetchPack(strings.NewReader(r), false, io.Discard, func(io.Reader) error { return nil })
+			_, err := readV2FetchResponse(strings.NewReader(r), false, io.Discard)
+			return err
 		},
 		"pack stream": func(r string) error {
 			_, err := openV2PackStream(io.NopCloser(strings.NewReader(r)), false, io.Discard)

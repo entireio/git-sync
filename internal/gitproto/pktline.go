@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
+	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 )
 
 // PacketType represents the type of a pkt-line packet.
@@ -152,44 +153,19 @@ func hexVal(b byte) (byte, bool) {
 	}
 }
 
-// EncodeCommand builds a pkt-line encoded v2 command request.
-func EncodeCommand(command string, capArgs, cmdArgs []string) ([]byte, error) {
+// encodeV2Command builds a protocol v2 command request that carries the
+// capabilities git-sync sends with every command.
+func encodeV2Command(command string, caps *V2Capabilities, args packp.CommandArgs) ([]byte, error) {
+	req := packp.CommandRequest{
+		Command:      command,
+		Capabilities: caps.RequestCapabilities(),
+		Args:         args,
+	}
 	var buf bytes.Buffer
-	if _, err := pktline.Writef(&buf, "command=%s\n", command); err != nil {
-		return nil, fmt.Errorf("write command: %w", err)
-	}
-	for _, arg := range capArgs {
-		if _, err := pktline.Writef(&buf, "%s\n", arg); err != nil {
-			return nil, fmt.Errorf("write capability arg: %w", err)
-		}
-	}
-	if len(cmdArgs) > 0 {
-		if err := pktline.WriteDelim(&buf); err != nil {
-			return nil, fmt.Errorf("write delimiter: %w", err)
-		}
-		for _, arg := range cmdArgs {
-			if _, err := pktline.Writef(&buf, "%s\n", arg); err != nil {
-				return nil, fmt.Errorf("write command arg: %w", err)
-			}
-		}
-	}
-	if err := pktline.WriteFlush(&buf); err != nil {
-		return nil, fmt.Errorf("write flush: %w", err)
+	if err := req.Encode(&buf); err != nil {
+		return nil, fmt.Errorf("encode %s request: %w", command, err)
 	}
 	return buf.Bytes(), nil
-}
-
-// SkipSection reads and discards packets until a delimiter or flush is reached.
-func SkipSection(pr *PacketReader) error {
-	for {
-		kind, _, err := pr.ReadPacket()
-		if err != nil {
-			return err
-		}
-		if kind == PacketDelim || kind == PacketFlush {
-			return nil
-		}
-	}
 }
 
 // FormatPktLine encodes a single pkt-line from a string payload.
