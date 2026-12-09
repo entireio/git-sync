@@ -1,0 +1,11 @@
+<pasted_content id="cf4a">
+### Medium finding
+
+**Location:** `cmd/git-sync/internal/sha256convert/push.go:158`
+
+Following dismissed finding `01M9892PVVT34B1S3FXANK4WMR`, commit `14b4802` adds validation of existing attestations here, but unconditionally requests upload-pack v1. On a `--sign-mode tips` rerun against `entire://` or another helper target with a previously pushed attestation, `HelperConn.RequestInfoRefs` rejects this request (`internal/gitproto/helper.go:105–108`), so the new keep/resume path aborts before pushing missing refs. Support protocol v2 and its `ls-refs` peeled values rather than forcing v1.
+</pasted_content id="cf4a">
+
+---
+
+go ahead
