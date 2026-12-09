@@ -732,7 +732,9 @@ func TestFetchPackV1ReturnedReaderClosesBodyOnInterruption(t *testing.T) {
 		t.Fatalf("parse endpoint: %v", err)
 	}
 	body := &interruptedBody{
-		data: []byte("0008NAK\nPACK"),
+		// DecodeUntilPack peeks 7 bytes past the NAK, so the pack header must
+		// reach that far for the interruption to land in the pack.
+		data: []byte("0008NAK\nPACK\x00\x00\x00\x02"),
 		err:  io.ErrUnexpectedEOF,
 	}
 	conn := NewHTTPConn(ep, "source", nil, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -1001,6 +1003,15 @@ func TestStoreV2FetchPackRejectsTruncatedResponse(t *testing.T) {
 	}
 }
 
+func TestStoreV2FetchPackRejectsResponseCutInsideAcknowledgments(t *testing.T) {
+	t.Parallel()
+	wire := FormatPktLine("acknowledgments\n") + FormatPktLine("ACK "+strings.Repeat("a", 40)+"\n")
+	err := storeV2FetchPack(memory.NewStorage(), strings.NewReader(wire), false, nil)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("error = %v, want io.ErrUnexpectedEOF", err)
+	}
+}
+
 func TestOpenV2PackStreamRejectsAcknowledgmentsWithoutReady(t *testing.T) {
 	var wire bytes.Buffer
 	if _, err := pktline.WriteString(&wire, "acknowledgments\n"); err != nil {
@@ -1038,10 +1049,8 @@ func TestStoreV2FetchPackRejectsReadyWithoutPackfile(t *testing.T) {
 	}
 
 	err := storeV2FetchPack(memory.NewStorage(), &wire, false, nil)
-	if err == nil {
-		t.Fatal("expected missing packfile error")
-	}
-	if !strings.Contains(err.Error(), "expected packfile to be sent after 'ready'") {
+	var malformed *packp.MalformedResponseError
+	if !errors.As(err, &malformed) || !strings.Contains(err.Error(), "expected packfile section") {
 		t.Fatalf("error = %v, want expected packfile error", err)
 	}
 }

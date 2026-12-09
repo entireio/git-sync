@@ -39,7 +39,7 @@ func PeeledTags(ctx context.Context, conn Conn, prefix string) (map[plumbing.Ref
 	if err := ValidateObjectFormat(caps.ObjectFormat()); err != nil {
 		return nil, err
 	}
-	body, err := EncodeCommand("ls-refs", caps.RequestCapabilities(), []string{"peel", "ref-prefix " + prefix})
+	body, err := encodeV2Command("ls-refs", caps, &packp.LsRefsArgs{Peel: true, RefPrefixes: []string{prefix}})
 	if err != nil {
 		return nil, err
 	}
