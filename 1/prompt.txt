@@ -1,0 +1,16 @@
+In multi-push operations, ensure that deletes either precede update/creates on colliding refs, or send them first.
+
+Create a test to reproduce https://linear.app/entirehq/issue/ENT-4415/entiredb-a-push-that-deletes-x-and-creates-x-is-refused-so-mirrors.
+
+---
+
+> git-sync-side fix a stopgap and says entiredb should still exclude refs it is deleting from the conflict check, like git does
+entiredb already does this. The issue is when git-sync split a push into multiple pushes.
+
+---
+
+go ahead
+
+---
+
+go ahead
