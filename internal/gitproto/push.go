@@ -222,24 +222,84 @@ func chunkRefUpdates(commands []PushCommand, limit int) [][]PushCommand {
 	return batches
 }
 
-// deletesFirst returns commands with every delete moved ahead of the creates
-// and updates, keeping the relative order within each group. A target checks a
-// create against the refs it holds minus those deleted in the same request. So
-// when a push is split across requests, a create of X sent before the request
-// that deletes X/y is refused. Sending deletes first avoids that.
-func deletesFirst(commands []PushCommand) []PushCommand {
-	out := make([]PushCommand, 0, len(commands))
+// splitDeletes separates deletes from creates and updates, keeping the relative
+// order within each group.
+func splitDeletes(commands []PushCommand) (deletes, updates []PushCommand) {
 	for _, c := range commands {
 		if c.Delete {
-			out = append(out, c)
+			deletes = append(deletes, c)
+		} else {
+			updates = append(updates, c)
 		}
 	}
-	for _, c := range commands {
-		if !c.Delete {
-			out = append(out, c)
-		}
+	return deletes, updates
+}
+
+// chunkPhase splits one phase of a split push, its deletes or its creates and
+// updates, into batches no larger than limit. Unlike chunkRefUpdates it returns
+// no batch for an empty phase, so that phase sends no request.
+func chunkPhase(commands []PushCommand, limit int) [][]PushCommand {
+	if len(commands) == 0 {
+		return nil
 	}
-	return out
+	return chunkRefUpdates(commands, limit)
+}
+
+// IsRefRejection reports whether err is made up only of refs the target
+// refused, with no transport or other failure joined in. Such a push can go on
+// with its remaining refs.
+func IsRefRejection(err error) bool {
+	switch e := err.(type) { //nolint:errorlint // walks every layer of the wrap tree itself, which errors.As cannot.
+	case nil:
+		return false
+	case *RefRejectedError:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if !IsRefRejection(inner) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return IsRefRejection(e.Unwrap())
+	default:
+		return false
+	}
+}
+
+// pushDeletes sends the delete batches of a split push, ahead of its creates and
+// updates. A target checks a create against the refs it holds minus those
+// deleted in the same request. So a create of X sent before the request that
+// deletes X/y is refused.
+//
+// A delete the target refuses, such as its current branch or a protected one,
+// must not stall the rest of the mirror. So pushDeletes carries on with the
+// remaining batches, since a later delete may be the one that clears the way
+// for a create, and returns those refusals joined in rejected. The caller then
+// still sends the creates and updates. Any other error, such as a transport
+// failure, stops at once and comes back in err, and the caller sends nothing
+// more.
+func pushDeletes(
+	ctx context.Context,
+	conn Conn,
+	adv *packp.AdvRefs,
+	batches [][]PushCommand,
+	total int,
+	verbose bool,
+	statuses *pushStatusSink,
+) (rejected, err error) {
+	var refusals []error
+	for i, batch := range batches {
+		if err := pushCommandsBatch(ctx, conn, adv, batch, false, statuses); err != nil {
+			if !IsRefRejection(err) {
+				return errors.Join(refusals...), err
+			}
+			refusals = append(refusals, err)
+		}
+		logRefUpdateBatch(conn, verbose, i+1, total, len(batch))
+	}
+	return errors.Join(refusals...), nil
 }
 
 // splitFirstBatch peels off the first batch (up to limit) so a push can carry
@@ -637,7 +697,9 @@ func sendReceivePack(
 // with the first batch of object-bearing commands, and the remaining refs move
 // as ref-only updates because the objects are already committed. Deletes go in
 // their own requests before any of that, so a create is never refused for a
-// ref that a later request would have removed (see deletesFirst).
+// ref that a later request would have removed (see pushDeletes). If the
+// updates then fail on their own, for example on a timeout or a pack size
+// limit, the deleted refs are already gone. The next sync converges.
 func pushObjects(
 	ctx context.Context,
 	conn Conn,
@@ -654,32 +716,23 @@ func pushObjects(
 		return pushObjectsBatch(ctx, conn, adv, commands, store, hashes, verbose, statuses, false)
 	}
 
-	updates := make([]PushCommand, 0, len(commands))
-	var deletes []PushCommand
-	for _, c := range commands {
-		if c.Delete {
-			deletes = append(deletes, c)
-		} else {
-			updates = append(updates, c)
-		}
-	}
-
-	if len(deletes) > 0 {
-		if err := pushCommands(ctx, conn, adv, deletes, maxRefUpdates, verbose, statuses); err != nil {
-			return err
-		}
+	deletes, updates := splitDeletes(commands)
+	deleteBatches := chunkPhase(deletes, limit)
+	rejected, err := pushDeletes(ctx, conn, adv, deleteBatches, len(deleteBatches), verbose, statuses)
+	if err != nil {
+		return errors.Join(rejected, err)
 	}
 	if len(updates) == 0 {
-		return nil
+		return rejected
 	}
 	first, rest := splitFirstBatch(updates, limit)
 	if err := pushObjectsBatch(ctx, conn, adv, first, store, hashes, verbose, statuses, false); err != nil {
-		return err
+		return errors.Join(rejected, err)
 	}
 	if len(rest) > 0 {
-		return pushCommands(ctx, conn, adv, rest, maxRefUpdates, verbose, statuses)
+		return errors.Join(rejected, pushCommands(ctx, conn, adv, rest, maxRefUpdates, verbose, statuses))
 	}
-	return nil
+	return rejected
 }
 
 // pushObjectsBatch encodes the selected objects into a pack and sends one
@@ -943,6 +996,9 @@ func pushPack(
 // commands; an explicit empty pack satisfies them and stays valid for servers
 // that tolerate the pack-less form. Delete-only pushes carry no pack, as git
 // requires.
+//
+// Commands within the per-request limit go in one request. A larger push sends
+// every delete before the creates and updates (see pushDeletes).
 func pushCommands(
 	ctx context.Context,
 	conn Conn,
@@ -952,15 +1008,41 @@ func pushCommands(
 	verbose bool,
 	statuses *pushStatusSink,
 ) error {
-	batches := chunkRefUpdates(deletesFirst(commands), effectiveMaxRefUpdates(maxRefUpdates))
+	limit := effectiveMaxRefUpdates(maxRefUpdates)
+	if len(commands) <= limit {
+		return pushCommandBatches(ctx, conn, adv, [][]PushCommand{commands}, 0, 1, verbose, statuses)
+	}
+	deletes, updates := splitDeletes(commands)
+	deleteBatches := chunkPhase(deletes, limit)
+	updateBatches := chunkPhase(updates, limit)
+	total := len(deleteBatches) + len(updateBatches)
+	rejected, err := pushDeletes(ctx, conn, adv, deleteBatches, total, verbose, statuses)
+	if err != nil {
+		return errors.Join(rejected, err)
+	}
+	return errors.Join(rejected, pushCommandBatches(ctx, conn, adv, updateBatches, len(deleteBatches), total, verbose, statuses))
+}
+
+// pushCommandBatches sends each batch as its own ref-only request, stopping at
+// the first error. done is the number of batches of the same push already sent
+// and total the number in the whole push, both used for progress.
+func pushCommandBatches(
+	ctx context.Context,
+	conn Conn,
+	adv *packp.AdvRefs,
+	batches [][]PushCommand,
+	done, total int,
+	verbose bool,
+	statuses *pushStatusSink,
+) error {
 	for i, batch := range batches {
-		// Ref-only batches carry no useful target progress; suppress the empty
-		// sideband (verbose=false) and report completion ourselves so a large
-		// push doesn't spew a bare "target:" line per batch.
+		// Ref-only batches carry no useful target progress. So suppress the
+		// empty sideband (verbose=false) and report completion here, which
+		// keeps a large push from printing a bare "target:" line per batch.
 		if err := pushCommandsBatch(ctx, conn, adv, batch, false, statuses); err != nil {
 			return err
 		}
-		logRefUpdateBatch(conn, verbose, i+1, len(batches), len(batch))
+		logRefUpdateBatch(conn, verbose, done+i+1, total, len(batch))
 	}
 	return nil
 }

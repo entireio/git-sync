@@ -41,6 +41,11 @@ type Result struct {
 // commands, then create/update refs are pushed via pack relay. Deleting first
 // lets the source replace a branch X/y with X (or the reverse) on targets that
 // refuse a create colliding with a ref that still exists.
+//
+// A delete the target refuses does not stop the creates and updates, and both
+// errors are returned. Any other delete failure stops the sync before the pack
+// is sent. If the pack push fails after the deletes landed, the deleted refs
+// are already gone from the target until the next sync converges.
 func Execute(ctx context.Context, p Params) (Result, error) {
 	if p.TargetPusher == nil {
 		return Result{}, errors.New("replicate strategy requires TargetPusher")
@@ -60,26 +65,37 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 		}
 	}
 
+	var deleteErr error
 	if len(deletePlans) > 0 {
 		if err := p.TargetPusher.PushCommands(ctx, convert.PlansToPushCommands(deletePlans, false)); err != nil {
-			return Result{}, fmt.Errorf("delete target refs: %w", err)
+			deleteErr = fmt.Errorf("delete target refs: %w", err)
+			if !gitproto.IsRefRejection(err) {
+				return Result{}, deleteErr
+			}
 		}
 	}
 
-	if len(updatePlans) > 0 {
-		desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, p.TargetRefs)
-		if err != nil {
-			return Result{}, fmt.Errorf("fetch source pack: %w", err)
-		}
-		packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
-		packReader = gitproto.CloseOnce(packReader)
-		if err := p.TargetPusher.PushPack(ctx, convert.PlansToPushCommands(updatePlans, false), packReader); err != nil {
-			_ = packReader.Close()
-			return Result{}, fmt.Errorf("push target refs: %w", err)
-		}
-		_ = packReader.Close()
+	if err := errors.Join(deleteErr, pushUpdates(ctx, p, updatePlans)); err != nil {
+		return Result{}, err
 	}
-
 	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, nil
+}
+
+// pushUpdates relays the source pack for the create and update plans.
+func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan) error {
+	if len(updatePlans) == 0 {
+		return nil
+	}
+	desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, p.TargetRefs)
+	if err != nil {
+		return fmt.Errorf("fetch source pack: %w", err)
+	}
+	packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
+	packReader = gitproto.CloseOnce(packReader)
+	defer packReader.Close()
+	if err := p.TargetPusher.PushPack(ctx, convert.PlansToPushCommands(updatePlans, false), packReader); err != nil {
+		return fmt.Errorf("push target refs: %w", err)
+	}
+	return nil
 }

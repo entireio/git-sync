@@ -3,6 +3,8 @@ package replicate
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"testing"
@@ -158,5 +160,69 @@ func TestExecuteReplicateDeletesBeforeUpdates(t *testing.T) {
 	}
 	if !slices.Equal(calls, []string{"delete", "pack"}) {
 		t.Fatalf("push order = %v, want deletes before the pack so a create cannot collide with a ref the same sync removes", calls)
+	}
+}
+
+func TestExecuteReplicatePushesUpdatesPastRefusedDeletes(t *testing.T) {
+	t.Parallel()
+
+	trunkRef := plumbing.NewBranchReferenceName("trunk")
+	mainRef := plumbing.NewBranchReferenceName("main")
+	oldHash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
+	refused := &gitproto.RefRejectedError{Ref: mainRef.String(), Reason: "deletion of the current branch prohibited"}
+	transport := errors.New("target receive-pack: connection reset")
+
+	tests := []struct {
+		name       string
+		deleteErr  error
+		wantPack   bool
+		wantReject bool
+	}{
+		{name: "refused delete", deleteErr: fmt.Errorf("report-status: %w", refused), wantPack: true, wantReject: true},
+		{name: "transport failure", deleteErr: transport, wantPack: false, wantReject: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var packed bool
+			_, err := Execute(t.Context(), Params{
+				SourceService: fakeSourceService{
+					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+						return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
+					},
+				},
+				TargetPusher: fakeTargetPusher{
+					pushPack: func(_ context.Context, _ []gitproto.PushCommand, pack io.ReadCloser) error {
+						defer pack.Close()
+						packed = true
+						return nil
+					},
+					pushCommands: func(context.Context, []gitproto.PushCommand) error {
+						return tt.deleteErr
+					},
+				},
+				DesiredRefs: map[plumbing.ReferenceName]planner.DesiredRef{
+					trunkRef: {SourceRef: trunkRef, TargetRef: trunkRef, SourceHash: newHash, Kind: planner.RefKindBranch},
+				},
+				TargetRefs: map[plumbing.ReferenceName]plumbing.Hash{mainRef: oldHash},
+				PushPlans: []planner.BranchPlan{
+					{TargetRef: mainRef, TargetHash: oldHash, Kind: planner.RefKindBranch, Action: planner.ActionDelete},
+					{SourceRef: trunkRef, TargetRef: trunkRef, SourceHash: newHash, Kind: planner.RefKindBranch, Action: planner.ActionCreate},
+				},
+			})
+
+			if err == nil {
+				t.Fatal("Execute() error = nil, want the delete failure")
+			}
+			if packed != tt.wantPack {
+				t.Fatalf("pack pushed = %v, want %v", packed, tt.wantPack)
+			}
+			var rejected *gitproto.RefRejectedError
+			if got := errors.As(err, &rejected); got != tt.wantReject {
+				t.Fatalf("errors.As(RefRejectedError) = %v, want %v (err = %v)", got, tt.wantReject, err)
+			}
+		})
 	}
 }
