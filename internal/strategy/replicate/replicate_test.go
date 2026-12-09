@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"slices"
 	"testing"
 
 	"github.com/go-git/go-git/v6/plumbing"
@@ -114,5 +115,48 @@ func TestExecuteReplicateRelaysUpdatesAndDeletesSeparately(t *testing.T) {
 	}
 	if len(deleted) != 1 || !deleted[0].Delete || deleted[0].Name != oldRef {
 		t.Fatalf("unexpected delete commands: %+v", deleted)
+	}
+}
+
+func TestExecuteReplicateDeletesBeforeUpdates(t *testing.T) {
+	t.Parallel()
+
+	parentRef := plumbing.NewBranchReferenceName("x")
+	childRef := plumbing.NewBranchReferenceName("x/y")
+	oldHash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
+
+	var calls []string
+	_, err := Execute(t.Context(), Params{
+		SourceService: fakeSourceService{
+			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
+			},
+		},
+		TargetPusher: fakeTargetPusher{
+			pushPack: func(_ context.Context, _ []gitproto.PushCommand, pack io.ReadCloser) error {
+				defer pack.Close()
+				calls = append(calls, "pack")
+				return nil
+			},
+			pushCommands: func(context.Context, []gitproto.PushCommand) error {
+				calls = append(calls, "delete")
+				return nil
+			},
+		},
+		DesiredRefs: map[plumbing.ReferenceName]planner.DesiredRef{
+			parentRef: {SourceRef: parentRef, TargetRef: parentRef, SourceHash: newHash, Kind: planner.RefKindBranch},
+		},
+		TargetRefs: map[plumbing.ReferenceName]plumbing.Hash{childRef: oldHash},
+		PushPlans: []planner.BranchPlan{
+			{SourceRef: parentRef, TargetRef: parentRef, SourceHash: newHash, Kind: planner.RefKindBranch, Action: planner.ActionCreate},
+			{TargetRef: childRef, TargetHash: oldHash, Kind: planner.RefKindBranch, Action: planner.ActionDelete},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if !slices.Equal(calls, []string{"delete", "pack"}) {
+		t.Fatalf("push order = %v, want deletes before the pack so a create cannot collide with a ref the same sync removes", calls)
 	}
 }

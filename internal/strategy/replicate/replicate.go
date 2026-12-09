@@ -37,8 +37,10 @@ type Result struct {
 	RelayReason string
 }
 
-// Execute runs relay-only replication. Create/update refs are pushed via pack
-// relay and deletes are sent afterwards as ref-only commands.
+// Execute runs relay-only replication. Deletes are sent first as ref-only
+// commands, then create/update refs are pushed via pack relay. Deleting first
+// lets the source replace a branch X/y with X (or the reverse) on targets that
+// refuse a create colliding with a ref that still exists.
 func Execute(ctx context.Context, p Params) (Result, error) {
 	if p.TargetPusher == nil {
 		return Result{}, errors.New("replicate strategy requires TargetPusher")
@@ -58,6 +60,12 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 		}
 	}
 
+	if len(deletePlans) > 0 {
+		if err := p.TargetPusher.PushCommands(ctx, convert.PlansToPushCommands(deletePlans, false)); err != nil {
+			return Result{}, fmt.Errorf("delete target refs: %w", err)
+		}
+	}
+
 	if len(updatePlans) > 0 {
 		desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
 		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, p.TargetRefs)
@@ -71,12 +79,6 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 			return Result{}, fmt.Errorf("push target refs: %w", err)
 		}
 		_ = packReader.Close()
-	}
-
-	if len(deletePlans) > 0 {
-		if err := p.TargetPusher.PushCommands(ctx, convert.PlansToPushCommands(deletePlans, false)); err != nil {
-			return Result{}, fmt.Errorf("delete target refs: %w", err)
-		}
 	}
 
 	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, nil
