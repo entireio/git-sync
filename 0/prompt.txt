@@ -1,0 +1,243 @@
+<pasted_content id="d397">
+go: downloading go.yaml.in/yaml/v3 v3.0.5
+ok      entire.io/entire/git-sync    1.130s
+ok      entire.io/entire/git-sync/cmd/git-sync    1.196s
+ok      entire.io/entire/git-sync/cmd/git-sync/internal/sha256convert    1.438s
+?       entire.io/entire/git-sync/cmd/git-sync/internal/versioninfo    [no test files]
+ok      entire.io/entire/git-sync/cmd/git-sync-bench    1.040s
+ok      entire.io/entire/git-sync/internal/auth    1.026s
+ok      entire.io/entire/git-sync/internal/convert    1.018s
+==================
+WARNING: DATA RACE
+Write at 0x00c00153b6a0 by goroutine 931:
+  bytes.(*Buffer).Write()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:194 +0x3a
+  fmt.Fprintf()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/fmt/print.go:217 +0xaa
+  entire.io/entire/git-sync/internal/gitproto.logRefUpdateBatch()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:329 +0x192
+  entire.io/entire/git-sync/internal/gitproto.pushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:742 +0xa99
+  entire.io/entire/git-sync/internal/gitproto.(*Pusher).PushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:345 +0x304
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func2()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:298 +0xf3
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:320 +0x6fc
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+
+Previous write at 0x00c00153b6a0 by goroutine 1101:
+  bytes.(*Buffer).Write()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:194 +0x3a
+  entire.io/entire/git-sync/internal/sanitize.(*filteringWriter).Write()
+      /home/runner/work/git-sync/git-sync/internal/sanitize/sanitize.go:126 +0x2a4
+  io.WriteString()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/io/io.go:318 +0xc3
+  entire.io/entire/git-sync/internal/gitproto.(*prefixedLineWriter).Write()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:1160 +0x132
+  fmt.Fprintf()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/fmt/print.go:217 +0xaa
+  entire.io/entire/git-sync/internal/gitproto.startPackWriteProgress.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:923 +0x1d8
+  runtime.deferreturn()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/runtime/panic.go:668 +0x53
+
+Goroutine 931 (running) created at:
+  testing.(*T).Run()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0xb12
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:303 +0x404
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+
+Goroutine 1101 (finished) created at:
+  entire.io/entire/git-sync/internal/gitproto.pushObjectsBatch()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:791 +0x996
+  entire.io/entire/git-sync/internal/gitproto.pushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:738 +0x9c4
+  entire.io/entire/git-sync/internal/gitproto.(*Pusher).PushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:345 +0x304
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func2()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:298 +0xf3
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:320 +0x6fc
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+==================
+==================
+WARNING: DATA RACE
+Read at 0x00c00153b680 by goroutine 931:
+  bytes.(*Buffer).tryGrowByReslice()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:134 +0x48
+  bytes.(*Buffer).Write()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:195 +0xb9
+  fmt.Fprintf()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/fmt/print.go:217 +0xaa
+  entire.io/entire/git-sync/internal/gitproto.logRefUpdateBatch()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:329 +0x192
+  entire.io/entire/git-sync/internal/gitproto.pushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:742 +0xa99
+  entire.io/entire/git-sync/internal/gitproto.(*Pusher).PushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:345 +0x304
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func2()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:298 +0xf3
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:320 +0x6fc
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+
+Previous write at 0x00c00153b680 by goroutine 1101:
+  bytes.(*Buffer).tryGrowByReslice()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:135 +0xa5
+  bytes.(*Buffer).Write()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:195 +0xb9
+  entire.io/entire/git-sync/internal/sanitize.(*filteringWriter).Write()
+      /home/runner/work/git-sync/git-sync/internal/sanitize/sanitize.go:126 +0x2a4
+  io.WriteString()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/io/io.go:318 +0xc3
+  entire.io/entire/git-sync/internal/gitproto.(*prefixedLineWriter).Write()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:1160 +0x132
+  fmt.Fprintf()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/fmt/print.go:217 +0xaa
+  entire.io/entire/git-sync/internal/gitproto.startPackWriteProgress.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:923 +0x1d8
+  runtime.deferreturn()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/runtime/panic.go:668 +0x53
+
+Goroutine 931 (running) created at:
+  testing.(*T).Run()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0xb12
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:303 +0x404
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+
+Goroutine 1101 (finished) created at:
+  entire.io/entire/git-sync/internal/gitproto.pushObjectsBatch()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:791 +0x996
+  entire.io/entire/git-sync/internal/gitproto.pushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:738 +0x9c4
+  entire.io/entire/git-sync/internal/gitproto.(*Pusher).PushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:345 +0x304
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func2()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:298 +0xf3
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:320 +0x6fc
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+==================
+==================
+WARNING: DATA RACE
+Read at 0x00c0019b01c8 by goroutine 931:
+  runtime.slicecopy()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/runtime/slice.go:392 +0x0
+  bytes.growSlice()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:268 +0x16b
+  bytes.(*Buffer).grow()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:169 +0x2b0
+  bytes.(*Buffer).Write()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:197 +0xc4
+  fmt.Fprintf()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/fmt/print.go:217 +0xaa
+  entire.io/entire/git-sync/internal/gitproto.logRefUpdateBatch()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:329 +0x192
+  entire.io/entire/git-sync/internal/gitproto.pushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:742 +0xa99
+  entire.io/entire/git-sync/internal/gitproto.(*Pusher).PushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:345 +0x304
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func2()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:298 +0xf3
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:320 +0x6fc
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+
+Previous write at 0x00c0019b01ce by goroutine 1101:
+  runtime.slicecopy()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/runtime/slice.go:392 +0x0
+  bytes.(*Buffer).Write()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/bytes/buffer.go:199 +0x118
+  entire.io/entire/git-sync/internal/sanitize.(*filteringWriter).Write()
+      /home/runner/work/git-sync/git-sync/internal/sanitize/sanitize.go:126 +0x2a4
+  io.WriteString()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/io/io.go:318 +0xc3
+  entire.io/entire/git-sync/internal/gitproto.(*prefixedLineWriter).Write()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:1160 +0x132
+  fmt.Fprintf()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/fmt/print.go:217 +0xaa
+  entire.io/entire/git-sync/internal/gitproto.startPackWriteProgress.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:923 +0x1d8
+  runtime.deferreturn()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/runtime/panic.go:668 +0x53
+
+Goroutine 931 (running) created at:
+  testing.(*T).Run()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0xb12
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:303 +0x404
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+
+Goroutine 1101 (finished) created at:
+  entire.io/entire/git-sync/internal/gitproto.pushObjectsBatch()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:791 +0x996
+  entire.io/entire/git-sync/internal/gitproto.pushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:738 +0x9c4
+  entire.io/entire/git-sync/internal/gitproto.(*Pusher).PushObjects()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push.go:345 +0x304
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func2()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:298 +0xf3
+  entire.io/entire/git-sync/internal/gitproto.TestPushLogsOnlyBatchesThatLanded.func3()
+      /home/runner/work/git-sync/git-sync/internal/gitproto/push_dirfile_test.go:320 +0x6fc
+  testing.tRunner()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2195 +0x21c
+  testing.(*T).Run.gowrap1()
+      /home/runner/.local/share/mise/installs/go/1.27.4/src/testing/testing.go:2260 +0x38
+==================
+--- FAIL: TestPushLogsOnlyBatchesThatLanded (0.00s)
+    --- FAIL: TestPushLogsOnlyBatchesThatLanded/PushCommands (0.01s)
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestPushLogsOnlyBatchesThatLanded/PushObjects (0.02s)
+        testing.go:1867: race detected during execution of test
+--- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat (0.00s)
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/no_banner (0.00s)
+        --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/no_banner/accepts_sha1 (0.00s)
+            testing.go:1867: race detected during execution of test
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/plain (0.00s)
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/no_banner,_first_line_over_4_KiB (0.00s)
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/version_1_then_long_first_line (0.00s)
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/version_1_first (0.00s)
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/first_line_near_the_pkt-line_limit (0.00s)
+        testing.go:1867: race detected during execution of test
+    --- FAIL: TestV1AdvertisementRejectsUnsupportedObjectFormat/first_line_over_4_KiB (0.00s)
+        testing.go:1867: race detected during execution of test
+FAIL
+FAIL    entire.io/entire/git-sync/internal/gitproto    36.452s
+ok      entire.io/entire/git-sync/internal/planner    1.051s
+</pasted_content id="d397">
+
+---
+
+go ahead
