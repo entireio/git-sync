@@ -283,3 +283,52 @@ func TestPushStopsWhenDeletesFail(t *testing.T) {
 		})
 	}
 }
+
+func TestPushLogsOnlyBatchesThatLanded(t *testing.T) {
+	t.Parallel()
+
+	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
+	oldHash := plumbing.NewHash("1111111111111111111111111111111111111111")
+
+	push := map[string]func(*Pusher, []PushCommand) error{
+		"PushCommands": func(p *Pusher, cmds []PushCommand) error {
+			return p.PushCommands(t.Context(), cmds)
+		},
+		"PushObjects": func(p *Pusher, cmds []PushCommand) error {
+			return p.PushObjects(t.Context(), cmds, memory.NewStorage(), nil)
+		},
+	}
+
+	for method, pushFn := range push {
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+
+			target := newDirFileTarget("refs/heads/main", "refs/heads/x/y")
+			target.protected["refs/heads/main"] = true
+			srv := target.server(t)
+			defer srv.Close()
+
+			adv := &packp.AdvRefs{}
+			adv.Capabilities.Set(capability.ReportStatus)
+			adv.Capabilities.Set(capability.DeleteRefs)
+			var out bytes.Buffer
+			conn := connForServer(t, srv)
+			conn.ProgressOut = &out
+			pusher := NewPusher(conn, adv, true)
+			pusher.MaxRefUpdates = 1
+
+			err := pushFn(pusher, []PushCommand{
+				{Name: "refs/heads/main", Old: oldHash, Delete: true},
+				{Name: "refs/heads/trunk", New: newHash},
+				{Name: "refs/heads/x", New: newHash},
+				{Name: "refs/heads/x/y", Old: oldHash, Delete: true},
+			})
+
+			require.True(t, IsRefRejection(err), "err = %v", err)
+			require.NotContains(t, out.String(), "pushed ref-update batch 1/4")
+			require.Contains(t, out.String(), "pushed ref-update batch 2/4 (1 refs)")
+			require.Contains(t, out.String(), "pushed ref-update batch 3/4 (1 refs)")
+			require.Contains(t, out.String(), "pushed ref-update batch 4/4 (1 refs)")
+		})
+	}
+}

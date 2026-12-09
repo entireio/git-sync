@@ -296,6 +296,7 @@ func pushDeletes(
 				return errors.Join(refusals...), err
 			}
 			refusals = append(refusals, err)
+			continue
 		}
 		logRefUpdateBatch(conn, verbose, i+1, total, len(batch))
 	}
@@ -447,6 +448,9 @@ func annotateLeaseFailure(err error) error {
 // failure. Test for it with errors.Is(err, ErrTargetRefMoved); the concrete
 // error in the chain is a *RefRejectedError. Re-exported publicly as
 // gitsync.ErrTargetRefMoved.
+//
+// A split push that goes on past refused deletes joins every refusal into one
+// error, so a match can sit next to permanent refusals in the same error.
 var ErrTargetRefMoved = errors.New("target ref moved concurrently")
 
 // RefRejectedError is a single per-ref "ng" status returned by the target's
@@ -718,21 +722,25 @@ func pushObjects(
 
 	deletes, updates := splitDeletes(commands)
 	deleteBatches := chunkPhase(deletes, limit)
-	rejected, err := pushDeletes(ctx, conn, adv, deleteBatches, len(deleteBatches), verbose, statuses)
+	first, rest := splitFirstBatch(updates, limit)
+	restBatches := chunkPhase(rest, limit)
+	total := len(deleteBatches) + len(restBatches)
+	if len(first) > 0 {
+		total++
+	}
+	rejected, err := pushDeletes(ctx, conn, adv, deleteBatches, total, verbose, statuses)
 	if err != nil {
 		return errors.Join(rejected, err)
 	}
-	if len(updates) == 0 {
+	if len(first) == 0 {
 		return rejected
 	}
-	first, rest := splitFirstBatch(updates, limit)
 	if err := pushObjectsBatch(ctx, conn, adv, first, store, hashes, verbose, statuses, false); err != nil {
 		return errors.Join(rejected, err)
 	}
-	if len(rest) > 0 {
-		return errors.Join(rejected, pushCommands(ctx, conn, adv, rest, maxRefUpdates, verbose, statuses))
-	}
-	return rejected
+	done := len(deleteBatches) + 1
+	logRefUpdateBatch(conn, verbose, done, total, len(first))
+	return errors.Join(rejected, pushCommandBatches(ctx, conn, adv, restBatches, done, total, verbose, statuses))
 }
 
 // pushObjectsBatch encodes the selected objects into a pack and sends one

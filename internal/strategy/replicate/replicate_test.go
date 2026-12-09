@@ -178,16 +178,17 @@ func TestExecuteReplicatePushesUpdatesPastRefusedDeletes(t *testing.T) {
 		deleteErr  error
 		wantPack   bool
 		wantReject bool
+		wantRelay  bool
 	}{
-		{name: "refused delete", deleteErr: fmt.Errorf("report-status: %w", refused), wantPack: true, wantReject: true},
-		{name: "transport failure", deleteErr: transport, wantPack: false, wantReject: false},
+		{name: "refused delete", deleteErr: fmt.Errorf("report-status: %w", refused), wantPack: true, wantReject: true, wantRelay: true},
+		{name: "transport failure", deleteErr: transport, wantPack: false, wantReject: false, wantRelay: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
 			var packed bool
-			_, err := Execute(t.Context(), Params{
+			result, err := Execute(t.Context(), Params{
 				SourceService: fakeSourceService{
 					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
 						return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
@@ -222,6 +223,9 @@ func TestExecuteReplicatePushesUpdatesPastRefusedDeletes(t *testing.T) {
 			var rejected *gitproto.RefRejectedError
 			if got := errors.As(err, &rejected); got != tt.wantReject {
 				t.Fatalf("errors.As(RefRejectedError) = %v, want %v (err = %v)", got, tt.wantReject, err)
+			}
+			if result.Relay != tt.wantRelay {
+				t.Fatalf("result = %+v, want Relay %v", result, tt.wantRelay)
 			}
 		})
 	}

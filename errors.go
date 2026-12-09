@@ -18,6 +18,12 @@ import (
 // but is not a *RefRejectedError. So prefer errors.Is when you only need the
 // cause, and treat a successful errors.As(*RefRejectedError) as best-effort.
 //
+// A push that goes on past refused refs joins every refusal into one error. So
+// errors.Is(err, ErrTargetRefMoved) is true when any one of them is a
+// concurrent move, while others in the same error may be permanent, such as a
+// refused delete of a protected branch. A match means the run is worth
+// retrying, not that every refusal in it was benign.
+//
 // This is the supported way to distinguish a racing concurrent push from a
 // genuine push failure; prefer it over inspecting the error message text, which
 // is free-form and server-specific.

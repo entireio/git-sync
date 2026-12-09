@@ -43,7 +43,8 @@ type Result struct {
 // refuse a create colliding with a ref that still exists.
 //
 // A delete the target refuses does not stop the creates and updates, and both
-// errors are returned. Any other delete failure stops the sync before the pack
+// errors are returned. When the pack lands despite such a refusal, the relay
+// Result is returned alongside the error. Any other delete failure stops the sync before the pack
 // is sent. If the pack push fails after the deletes landed, the deleted refs
 // are already gone from the target until the next sync converges.
 func Execute(ctx context.Context, p Params) (Result, error) {
@@ -75,10 +76,10 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 		}
 	}
 
-	if err := errors.Join(deleteErr, pushUpdates(ctx, p, updatePlans)); err != nil {
-		return Result{}, err
+	if err := pushUpdates(ctx, p, updatePlans); err != nil {
+		return Result{}, errors.Join(deleteErr, err)
 	}
-	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, nil
+	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, deleteErr
 }
 
 // pushUpdates relays the source pack for the create and update plans.
