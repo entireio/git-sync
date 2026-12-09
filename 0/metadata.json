@@ -18,7 +18,7 @@
   "turn_id": "ce751f202fbc",
   "checkpoint_transcript_start": 1320,
   "transcript_lines_at_start": 1320,
-  "compact_transcript_start": 187,
+  "compact_transcript_start": 202,
   "token_usage": {
     "input_tokens": 28,
     "cache_creation_tokens": 21432,
