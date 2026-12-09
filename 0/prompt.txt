@@ -1,0 +1,107 @@
+The sync operation seems to not be observing vein and max have limits, generally applied in upstream Git and to some extent go-git. Add a test to confirm. Then map what parts of negotiation in git-sync can be removed and leaned on go-git instead. Use as based the latest from go-git@main.
+
+---
+
+I agree on tackling the top 5 first.
+
+What options do we have around the ordering and the impact?
+
+---
+
+Start with the codec migration in the background
+
+Then assess A vs B. Consider a repo with 50k refs, having a split of 1/20 tags, 2/5 checkpoints, and the rest branches.
+
+If A already has the issue with never getting ready. Isn't that a problem today because we send all wants? Also, do we have tests in place?
+
+---
+
+<task-notification>
+<task-id>ae6addb9be7333f84</task-id>
+<tool-use-id>toolu_01W1LiLbNQ3rW9JMCxnp9gTH</tool-use-id>
+<output-file>/tmp/claude-1000/-home-coder-git-entireio-git-sync/6510b6b5-739b-4de9-a299-6078c018eadd/tasks/ae6addb9be7333f84.output</output-file>
+<status>completed</status>
+<summary>Agent "Migrate gitproto codecs to go-git" finished</summary>
+<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>
+<result>I finished all the work in `~/git/tmp/scratchpad/negotiation-limits/git-sync-codecs` and left it uncommitted. Items 1 to 4 are migrated and item 5 is kept as it was. `go test ./...` passes and lint reports 0 issues. Negotiation is unchanged: every have still goes in one request with `done`.
+
+## go-git bump
+- `github.com/go-git/go-git/v6` is now `v6.0.0-beta.2.0.20261208153737-ee52652af92b`. `go mod tidy` also moved `golang.org/x/crypto` from v0.59.0 to v0.60.0.
+- Nothing broke from the bump. The full suite passed on the bump alone before I started the refactor.
+
+## The five items
+1. **Request encoding: migrated.** The four fetch builders (`fetchToStoreV2`, `fetchPackV2`, `FetchCommitParents`, `hasCommitsV2`) now use `packp.FetchArgs`, with `packp.FilterTreeDepth(0)` for the tree:0 filter. `EncodeCommand` is deleted and replaced by a small `encodeV2Command` that builds a `packp.CommandRequest`. `CommandRequest` fits because `RequestCapabilities()` now returns a `capability.List`. I also moved the two ls-refs callers (`refs.go`, `peeled.go`) to `packp.LsRefsArgs`, so `EncodeCommand` had no callers left.
+2. **v2 response parsing: migrated.** `consumeV2FetchPack` and `skipV2Acknowledgments` are gone, and `SkipSection` with them. A single `readV2FetchResponse` uses `FetchOutput.Decode` and then the sideband demuxer. `openV2PackStream` and `storeV2FetchPack` are now thin wrappers around it. A new `fetchResponseError` maps errors:
+   - an `ERR` line (`*pktline.ErrorLine`) goes to `remoteError`, which gives the same sanitised one-line `remote: ...`;
+   - a bare `io.EOF` becomes `io.ErrUnexpectedEOF`. This is needed because `Decode` returns plain `io.EOF` when a response is cut off inside a section, which would otherwise look like a clean end.
+   - A response with no packfile still fails: `io.ErrUnexpectedEOF` when there was nothing, or the old "ended without packfile after acknowledgments" error.
+3. **`parseCommonAcksV2`: migrated** to `FetchOutput.Acknowledgments`. It checks for `ready` (or a packfile) before looking at the decode error, so "server is ready to send a pack it was not asked for" is still raised. `Decode` reads past `ready` looking for the pack and fails when it doesn't find one, which is why the order matters.
+4. **`drainTrailingAcks` / `ackOrNakLen`: migrated** to `ServerResponse.DecodeUntilPack`. It runs only after `Decode`, and both v1 paths always send `done`.
+5. **`parseCommonAcksV1`: kept.** `ServerResponse.Decode` would weaken it in two ways:
+   - It returns nil at EOF before the closing NAK, so a truncated or empty response would count as complete. The existing "truncated" test would fail.
+   - It parses hashes with the lax `plumbing.NewHash`, so a malformed hash silently becomes the zero hash.
+
+   The "only `common` counts, not `ready`" rule would have carried over through `ACK.Status`.
+
+## Diff stat
+13 files changed, 194 insertions(+), 484 deletions(-).
+
+## Wire-format changes
+- **v2 fetch:** I captured request bodies before and after the change. The capability section is byte-identical, and the set of argument lines is identical (same `done` / `wait-for-done`, `thin-pack`, `include-tag`, `filter tree:0`, `no-progress`, `ofs-delta`). Only the order of arguments changed, to go-git's fixed order: wants, haves, `done`, `thin-pack`, `no-progress`, `include-tag`, `ofs-delta`, `filter`, `wait-for-done`. Protocol v2 reads all arguments before acting on them, so order has no effect. Haves are now always sorted, which they already were at every call site.
+- **ls-refs:** `unborn` now comes before the `ref-prefix` lines.
+- **Stricter ls-refs input:** an empty or whitespace `ref-prefix` is now refused locally instead of being sent. No current caller can produce one.
+
+## Error and behaviour changes
+- **Ready but no packfile:** this used to say "expected packfile to be sent after 'ready'". It now says "decode protocol v2 fetch response: malformed v2 fetch response: expected packfile section". This is cosmetic; it is still an error. I updated `TestStoreV2FetchPackRejectsReadyWithoutPackfile` to check for `*packp.MalformedResponseError`.
+- **Other malformed v2 responses** now carry go-git's wording ("unexpected section", "unexpected acknowledgments line"), prefixed with "decode protocol v2 fetch response:". That replaces "unexpected protocol v2 fetch section", "unexpected acknowledgment line", "unexpected delimiter in acknowledgments section without 'ready'" and, in `parseCommonAcksV2`, "malformed acknowledgment" and "unexpected fetch response line".
+- **Stray top-level packets:** a top-level delimiter or response-end packet before any section was skipped before. Now it is an error, or `io.ErrUnexpectedEOF`. Real servers don't send these.
+- **v1 stream cut off right after the last ACK/NAK:** if fewer than 7 bytes follow, `fetchPackV1` now fails straight away with "drain server response: unexpected EOF". Before, the error only appeared when the returned reader was read. It is a failure either way. I lengthened the fixture in `TestFetchPackV1ReturnedReaderClosesBodyOnInterruption` so the cut still lands inside the pack.
+
+## Test changes
+- **Rewritten:** `TestEncodeCommand` is now `TestEncodeV2Command`, which pins the exact fetch bytes. The `RequestCapabilities` tests now check the `capability.List`.
+- **Retargeted:** the `negotiate_test` parsers now call the new functions.
+- **Added:** `TestStoreV2FetchPackRejectsResponseCutInsideAcknowledgments`.
+- **Deleted:** `TestEncodeCommandNoArgs`, `TestSkipSection` and `BenchmarkEncodeCommand`, which only covered removed code.
+
+## Results
+- `go test ./...`: all packages ok, including `TestFetchPackV2ManyHavesSendsDoneAndReadsPack`.
+- `mise exec -- golangci-lint run ./...`: 0 issues. gofmt is clean.
+- I also ran the real-git end-to-end suites, which pass: `GITSYNC_E2E_SHA256_HTTP_BACKEND=1` on `sha256convert` and `GITSYNC_E2E_GIT_HTTP_BACKEND=1` on `syncer`.
+
+## Worth raising with go-git
+- **`FetchOutput.Decode` returns a bare `io.EOF`** when a response is cut off inside a section (acknowledgments, shallow-info and so on). It should be `io.ErrUnexpectedEOF` or a `MalformedResponseError`.
+- **`ServerResponse.Decode` accepts EOF before the closing NAK**, so a truncated response looks complete. `decodeACKLine` also uses the lax `NewHash`, so a malformed hash becomes the zero hash, and its "TODO sha256" comment is out of date.
+- **`MalformedResponseError` only has free-text `Reason`.** There is no sentinel for "expected packfile section", so callers can't tell that case apart without matching strings.
+- **`FetchArgs.Encode` writes `done` before the other arguments.** That is valid, but git's own fetch-pack writes `done` last, so lining up with git would be safer against stricter servers.</result>
+<usage><subagent_tokens>189024</subagent_tokens><tool_uses>54</tool_uses><duration_ms>491365</duration_ms></usage>
+</task-notification>
+
+---
+
+go ahead and commit those changes into a new branch in the current repo. Let's get this merged, then make the other changes in go-git first before continuing on the negotiation improvements.
+
+---
+
+go ahead
+
+---
+
+Review using codex
+
+---
+
+<task-notification>
+<task-id>bqzda2m4y</task-id>
+<tool-use-id>toolu_01YDimEjWn8r8b9N5Gbm6Q8c</tool-use-id>
+<output-file>/tmp/claude-1000/-home-coder-git-entireio-git-sync/6510b6b5-739b-4de9-a299-6078c018eadd/tasks/bqzda2m4y.output</output-file>
+<status>completed</status>
+<summary>Background command "cd ~/git/entireio/git-sync &amp;&amp; timeout 1500 codex exec -s read-only "Review git commit b45de24 in this repo (run: git show b45de24). Review it for correctness regressions. It replaces hand-rolled git protocol v2/v1 codecs in internal/gitproto with go-git v6 packp types (FetchArgs, LsRefsArgs, CommandRequest, FetchOutput, ServerResponse.DecodeUntilPack) and bumps go-git. It is intended to be behaviour-preserving. Check: wire-format bytes; error semantics (truncated responses, E
+
+... [414 characters truncated] ...
+
+52652af92b. Report only concrete bugs, each with file:line, a failure scenario and severity. Say explicitly if you find none." &gt; ~/git/tmp/scratchpad/negotiation-limits/codex-review.txt 2&gt;&amp;1; echo exit=$?; tail -c 8000 ~/git/tmp/scratchpad/negotiation-limits/codex-review.txt" completed (exit code 0)</summary>
+</task-notification>
+
+---
+
+Apply the go-git changes in ~/git/go-git/go-git2
