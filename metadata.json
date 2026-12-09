@@ -1,0 +1,60 @@
+{
+  "cli_version": "0.13.7-nightly.202612050615.a1966955a.0.20261207235829-a1a0aeee4a4c",
+  "checkpoint_id": "01M9DEFCZ0R9WBTQZ7P96V9WF9",
+  "strategy": "manual-commit",
+  "branch": "refactor/gitproto-go-git-codecs",
+  "checkpoints_count": 5,
+  "files_touched": [
+    "go.mod",
+    "go.sum",
+    "internal/gitproto/benchmark_test.go",
+    "internal/gitproto/capability.go",
+    "internal/gitproto/capability_test.go",
+    "internal/gitproto/fetch.go",
+    "internal/gitproto/fetch_test.go",
+    "internal/gitproto/negotiate.go",
+    "internal/gitproto/negotiate_test.go",
+    "internal/gitproto/peeled.go",
+    "internal/gitproto/pktline.go",
+    "internal/gitproto/pktline_test.go",
+    "internal/gitproto/refs.go"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 92,
+    "cache_creation_tokens": 162002,
+    "cache_read_tokens": 6376110,
+    "output_tokens": 51031,
+    "api_call_count": 46,
+    "subagent_tokens": {
+      "input_tokens": 104,
+      "cache_creation_tokens": 185685,
+      "cache_read_tokens": 7121862,
+      "output_tokens": 38545,
+      "api_call_count": 52
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
