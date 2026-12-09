@@ -415,11 +415,8 @@ func difference(a, b []string) []string {
 }
 
 // TestRun_PushThroughRemoteHelper pushes the conversion to an entire://
-// target. git-remote-http proxies only upload-pack over stateless-connect,
-// so a script stands in for git-remote-entire: it accepts stateless-connect
-// for git-receive-pack, sends the ref advertisement, and hands the request,
-// if any, to a local git receive-pack. It swaps gitproto.RemoteHelperLookPath, so it
-// does not run in parallel.
+// target through installFakeEntireHelper. It swaps
+// gitproto.RemoteHelperLookPath, so it does not run in parallel.
 func TestRun_PushThroughRemoteHelper(t *testing.T) {
 	if os.Getenv(gitHTTPBackendEnv) == "" {
 		t.Skipf("set %s=1 to run the convert-sha256 push end-to-end test", gitHTTPBackendEnv)
@@ -447,26 +444,7 @@ func TestRun_PushThroughRemoteHelper(t *testing.T) {
 	srv := newReadOnlyOriginServer(t, gitBin, root, "origin.git", "unused")
 	defer srv.Close()
 
-	helper := filepath.Join(root, "git-remote-entire")
-	script := fmt.Sprintf(`#!/bin/sh
-read -r _
-printf 'stateless-connect\n\n'
-read -r _ service
-test "$service" = git-receive-pack || { printf 'fallback\n'; exit 1; }
-printf '\n'
-%[1]q receive-pack --stateless-rpc --advertise-refs %[2]q
-cat > %[3]q
-test -s %[3]q || exit 0
-exec %[1]q receive-pack --stateless-rpc %[2]q < %[3]q
-`, gitBin, target, filepath.Join(root, "push-request"))
-	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
-		t.Fatalf("write helper: %v", err)
-	}
-	prev := gitproto.RemoteHelperLookPath
-	gitproto.RemoteHelperLookPath = func(scheme string) (string, bool) {
-		return helper, scheme == "entire"
-	}
-	t.Cleanup(func() { gitproto.RemoteHelperLookPath = prev })
+	installFakeEntireHelper(t, gitBin, root, target)
 
 	res, err := Run(context.Background(), Request{
 		SourceURL: srv.URL + "/origin.git",
@@ -492,9 +470,11 @@ exec %[1]q receive-pack --stateless-rpc %[2]q < %[3]q
 	assertFsckStrict(t, target)
 }
 
-// TestRun_PushSignedRerun reruns a signed push. Each run signs the branch tip
-// anew, so the target keeps the attestation tag the first run pushed, but
-// only while that tag still tags the same commit.
+// TestRun_PushSignedRerun reruns a signed push, over HTTP and through a
+// remote helper. Each run signs the branch tip anew, so the target keeps the
+// attestation tag the first run pushed, but only while that tag still tags
+// the same commit. It sets environment variables and swaps
+// gitproto.RemoteHelperLookPath, so it does not run in parallel.
 func TestRun_PushSignedRerun(t *testing.T) {
 	if os.Getenv(gitHTTPBackendEnv) == "" {
 		t.Skipf("set %s=1 to run the convert-sha256 push end-to-end test", gitHTTPBackendEnv)
@@ -511,7 +491,6 @@ func TestRun_PushSignedRerun(t *testing.T) {
 	root := t.TempDir()
 	configureSSHSigning(t, sshKeygenBin, root)
 	origin := filepath.Join(root, "origin.git")
-	target := filepath.Join(root, "target.git")
 	seed := filepath.Join(root, "seed")
 	gitAt(t, root, "", "init", "--bare", "--object-format=sha1", origin)
 	gitAt(t, root, "", "init", "-b", "main", seed)
@@ -520,17 +499,32 @@ func TestRun_PushSignedRerun(t *testing.T) {
 	gitAt(t, seed, "1700000000 +0000", "add", "README")
 	gitAt(t, seed, "1700000000 +0000", "commit", "-m", "initial")
 	gitAt(t, seed, "", "push", "-q", origin, "main")
-	gitAt(t, root, "", "init", "--bare", "--object-format=sha256", target)
-	gitAt(t, target, "", "config", "http.receivepack", "true")
 
 	srv := newReadOnlyOriginServer(t, gitBin, root, "none.git", "unused")
 	defer srv.Close()
-	req := Request{
-		SourceURL: srv.URL + "/origin.git",
-		TargetURL: srv.URL + "/target.git",
-		SignMode:  SignModeTips,
-		Out:       io.Discard,
+
+	for _, transport := range []string{"http", "helper"} {
+		t.Run(transport, func(t *testing.T) {
+			target := filepath.Join(root, transport+".git")
+			gitAt(t, root, "", "init", "--bare", "--object-format=sha256", target)
+			gitAt(t, target, "", "config", "http.receivepack", "true")
+			targetURL := srv.URL + "/" + transport + ".git"
+			if transport == "helper" {
+				installFakeEntireHelper(t, gitBin, root, target)
+				targetURL = "entire://example.test/org/target"
+			}
+			assertSignedRerun(t, Request{
+				SourceURL: srv.URL + "/origin.git",
+				TargetURL: targetURL,
+				SignMode:  SignModeTips,
+				Out:       io.Discard,
+			}, target)
+		})
 	}
+}
+
+func assertSignedRerun(t *testing.T, req Request, target string) {
+	t.Helper()
 	const tag = "refs/tags/converted/main"
 
 	// The tagger date sets the signed tag apart between runs, as the clock
@@ -571,4 +565,41 @@ func TestRun_PushSignedRerun(t *testing.T) {
 			t.Errorf("after git %s: rerun = %v, want a refusal of %s", forge[0], err, tag)
 		}
 	}
+}
+
+// installFakeEntireHelper makes entire:// URLs reach the bare repository
+// target. git-remote-http proxies only upload-pack over stateless-connect,
+// so a script stands in for git-remote-entire: it accepts stateless-connect
+// for git-receive-pack, and for git-upload-pack over protocol v2 as the real
+// helper does, sends the advertisement, and hands the request, if any, to a
+// local git. A v2 response ends with a response-end packet, as the real
+// helper sends. It swaps gitproto.RemoteHelperLookPath until the test ends.
+func installFakeEntireHelper(t *testing.T, gitBin, root, target string) {
+	t.Helper()
+	helper := filepath.Join(root, "git-remote-entire")
+	script := fmt.Sprintf(`#!/bin/sh
+read -r _
+printf 'stateless-connect\n\n'
+read -r _ service
+case "$service" in
+git-receive-pack) ;;
+git-upload-pack) GIT_PROTOCOL=version=2; export GIT_PROTOCOL ;;
+*) printf 'fallback\n'; exit 1 ;;
+esac
+printf '\n'
+%[1]q "${service#git-}" --stateless-rpc --advertise-refs %[2]q
+cat > %[3]q
+test -s %[3]q || exit 0
+test "$service" = git-receive-pack && exec %[1]q receive-pack --stateless-rpc %[2]q < %[3]q
+%[1]q upload-pack --stateless-rpc %[2]q < %[3]q || exit
+printf 0002
+`, gitBin, target, filepath.Join(root, "helper-request"))
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+	prev := gitproto.RemoteHelperLookPath
+	gitproto.RemoteHelperLookPath = func(scheme string) (string, bool) {
+		return helper, scheme == "entire"
+	}
+	t.Cleanup(func() { gitproto.RemoteHelperLookPath = prev })
 }

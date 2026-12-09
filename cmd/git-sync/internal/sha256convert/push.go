@@ -146,24 +146,17 @@ func attestationsToKeep(ctx context.Context, req Request, store storer.EncodedOb
 	return kept, nil
 }
 
-// targetPeeledTags returns the object each annotated tag on the target
-// points at. receive-pack advertises no peeled values, so this reads the
-// upload-pack advertisement, which does.
+// targetPeeledTags returns the commit each attestation tag on the target
+// points at.
 func targetPeeledTags(ctx context.Context, req Request) (map[plumbing.ReferenceName]plumbing.Hash, error) {
 	conn, err := newTargetConn(req)
 	if err != nil {
 		return nil, err
 	}
 	defer conn.Close()
-	adv, err := gitproto.AdvertisedRefsV1(ctx, conn, transport.UploadPackService)
+	peeled, err := gitproto.PeeledTags(ctx, conn, attestationTagPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("list target tags: %w", err)
-	}
-	peeled := make(map[plumbing.ReferenceName]plumbing.Hash)
-	for _, ref := range adv.References {
-		if name, ok := strings.CutSuffix(ref.Name().String(), "^{}"); ok {
-			peeled[plumbing.ReferenceName(name)] = ref.Hash()
-		}
 	}
 	return peeled, nil
 }
