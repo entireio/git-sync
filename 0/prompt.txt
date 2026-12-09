@@ -1,0 +1,9 @@
+review the findings in https://entire.com/gh/entireio/-/trails/3128/changes/git-sync/22
+
+---
+
+yep, go ahead. For #1 we are doing the second option
+
+---
+
+go ahead
