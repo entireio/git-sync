@@ -791,14 +791,18 @@ func pushObjectsBatch(
 	go func() {
 		cw := &countingWriter{w: pw}
 		stopWrite := startPackWriteProgress(cw, progressDest)
-		defer stopWrite()
 		enc := packfile.NewEncoder(cw, store, useRefDeltas,
 			packfile.WithObjectSelector(precomputedSelector{objects: objects}))
+		var closeErr error
 		if _, err := enc.Encode(hashes, 10); err != nil {
-			done <- pw.CloseWithError(fmt.Errorf("encode packfile: %w", err))
-			return
+			closeErr = pw.CloseWithError(fmt.Errorf("encode packfile: %w", err))
+		} else {
+			closeErr = pw.Close()
 		}
-		done <- pw.Close()
+		// Finish the progress line before signalling done. The caller may
+		// write to the same progress writer as soon as it receives.
+		stopWrite()
+		done <- closeErr
 	}()
 
 	err = sendReceivePack(ctx, conn, req, pr, verbose, statuses)
