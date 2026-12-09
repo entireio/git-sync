@@ -98,6 +98,13 @@ type Request struct {
 	Progress     bool
 	Check        bool
 
+	// VerifyTips converts every converted ref tip back to SHA1 and checks
+	// that it matches the source tip, after the Check steps. A tip matches
+	// only when its whole history converts back byte for byte. It turns on
+	// Check and cannot be combined with RewriteMessages, whose rewritten
+	// objects no longer convert back.
+	VerifyTips bool
+
 	// SignMode selects the post-conversion attestation strategy. ""
 	// and SignModeNone sign nothing; SignModeTips runs
 	// `git tag -s converted/<branch> <tip>` for every converted branch,
@@ -125,7 +132,7 @@ type Request struct {
 	// CommitHeaders names commit headers git does not convert that the
 	// conversion copies or translates instead of refusing the commit. An
 	// object a translated header names must be reachable from a converted
-	// ref.
+	// ref, or the run fails.
 	CommitHeaders translate.Headers
 
 	// SkipOriginNotes disables the refs/notes/sha1-origin output that
@@ -135,9 +142,15 @@ type Request struct {
 
 	// Out receives human-readable status lines. Nil means os.Stderr.
 	Out io.Writer
+
+	// Quiet drops the status lines. The Result, and so the summary the
+	// caller prints from it, is unaffected.
+	Quiet bool
 }
 
-// Counts tallies converted objects by kind.
+// Counts tallies converted objects by kind. Tags counts annotated tag
+// objects only. A lightweight tag is a ref naming a commit and has no
+// object of its own, see RefCounts.
 type Counts struct {
 	Blobs   int `json:"blobs"`
 	Trees   int `json:"trees"`
@@ -145,23 +158,101 @@ type Counts struct {
 	Tags    int `json:"tags"`
 }
 
+// String lists the object counts by kind.
+func (c Counts) String() string {
+	return fmt.Sprintf("%s, %s, %s, %s",
+		plural(c.Blobs, "blob", "blobs"), plural(c.Trees, "tree", "trees"),
+		plural(c.Commits, "commit", "commits"), plural(c.Tags, "annotated tag", "annotated tags"))
+}
+
+// RefCounts tallies converted refs by kind. AnnotatedTags is how many of
+// the Tags refs name a tag object rather than a commit. Other counts refs
+// outside refs/heads/ and refs/tags/, such as refs/notes/*.
+type RefCounts struct {
+	Branches      int `json:"branches"`
+	Tags          int `json:"tags"`
+	AnnotatedTags int `json:"annotatedTags"`
+	Other         int `json:"other"`
+}
+
+// countRefs sorts the converted refs by kind, reading each tip's object
+// type from reachable.
+func countRefs(desired map[plumbing.ReferenceName]planner.DesiredRef, reachable map[plumbing.Hash]plumbing.ObjectType) RefCounts {
+	var c RefCounts
+	for _, d := range desired {
+		switch {
+		case d.TargetRef.IsBranch():
+			c.Branches++
+		case d.TargetRef.IsTag():
+			c.Tags++
+			if reachable[d.SourceHash] == plumbing.TagObject {
+				c.AnnotatedTags++
+			}
+		default:
+			c.Other++
+		}
+	}
+	return c
+}
+
+// String lists the non-zero kinds, splitting tags into lightweight and
+// annotated.
+func (c RefCounts) String() string {
+	var parts []string
+	if c.Branches > 0 {
+		parts = append(parts, plural(c.Branches, "branch", "branches"))
+	}
+	if c.Tags > 0 {
+		var kinds []string
+		if light := c.Tags - c.AnnotatedTags; light > 0 {
+			kinds = append(kinds, formatCount(light)+" lightweight")
+		}
+		if c.AnnotatedTags > 0 {
+			kinds = append(kinds, formatCount(c.AnnotatedTags)+" annotated")
+		}
+		parts = append(parts, plural(c.Tags, "tag", "tags")+" ("+strings.Join(kinds, ", ")+")")
+	}
+	if c.Other > 0 {
+		parts = append(parts, plural(c.Other, "other ref", "other refs"))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // Result is the conversion summary, suitable for JSON output.
 type Result struct {
-	SourceURL            string   `json:"sourceUrl"`
-	TargetDir            string   `json:"targetDir,omitempty"`
-	TargetURL            string   `json:"targetUrl,omitempty"`
-	RefsPushed           int      `json:"refsPushed,omitempty"`
-	Protocol             string   `json:"protocol"`
-	RefsConverted        int      `json:"refsConverted"`
-	Counts               Counts   `json:"counts"`
-	MessageRewrites      int      `json:"messageRewrites"`
-	AmbiguousMessageRefs []string `json:"ambiguousMessageRefs,omitempty"`
-	SkippedPullRefs      int      `json:"skippedPullRefs,omitempty"`
-	OriginNotesRef       string   `json:"originNotesRef,omitempty"`
-	MappingFile          string   `json:"mappingFile,omitempty"`
-	SignedTags           []string `json:"signedTags,omitempty"`
-	Checks               []Check  `json:"checks,omitempty"`
-	TempDir              string   `json:"tempDir,omitempty"`
+	SourceURL     string `json:"sourceUrl"`
+	TargetDir     string `json:"targetDir,omitempty"`
+	TargetURL     string `json:"targetUrl,omitempty"`
+	RefsPushed    int    `json:"refsPushed,omitempty"`
+	ObjectsPushed int    `json:"objectsPushed,omitempty"`
+	// pushRan says the push started, so RefsPushed is a count rather than
+	// a push that never happened.
+	pushRan              bool
+	Protocol             string    `json:"protocol"`
+	RefsConverted        int       `json:"refsConverted"`
+	Refs                 RefCounts `json:"refs"`
+	Head                 *Head     `json:"head,omitempty"`
+	Counts               Counts    `json:"counts"`
+	MessageRewrites      int       `json:"messageRewrites"`
+	AmbiguousMessageRefs []string  `json:"ambiguousMessageRefs,omitempty"`
+	SkippedPullRefs      int       `json:"skippedPullRefs,omitempty"`
+	OriginNotesRef       string    `json:"originNotesRef,omitempty"`
+	MappingFile          string    `json:"mappingFile,omitempty"`
+	SignedTags           []string  `json:"signedTags,omitempty"`
+	// KeptTags lists the attestation tags the target already held for the
+	// same commits, from an earlier run. They stay, so the tags of the same
+	// name in SignedTags never reach the target.
+	KeptTags []string `json:"keptTags,omitempty"`
+	Checks   []Check  `json:"checks,omitempty"`
+	TempDir  string   `json:"tempDir,omitempty"`
+}
+
+// Head is the branch the converted repository's HEAD points at, with the
+// commit it names before and after the conversion.
+type Head struct {
+	Ref    string `json:"ref"`
+	SHA1   string `json:"sha1"`
+	SHA256 string `json:"sha256"`
 }
 
 // Check is one named verification step from --check, with the result
@@ -204,59 +295,110 @@ func previewJoin(items []string, suffix string) string {
 		strings.Join(items[:previewMax], ", "), len(items)-previewMax, suffix)
 }
 
-// Lines satisfies the human-readable output contract used by other git-sync subcommands.
+// Lines satisfies the human-readable output contract used by other
+// git-sync subcommands. It is a block of labelled rows, printed after the
+// per-phase status lines, that records what the run produced. A run that
+// failed part way shows only the rows it reached.
 func (r Result) Lines() []string {
-	var lines []string
-	if r.TargetDir != "" {
-		lines = append(lines, "sha256 bare repo: "+r.TargetDir)
-	}
-	source := "source: " + r.SourceURL
+	var rows [][2]string
+	add := func(label, value string) { rows = append(rows, [2]string{label, value}) }
+
+	source := r.SourceURL
 	if r.Protocol != "" {
-		source += " (" + r.Protocol + ")"
+		source += " (protocol " + r.Protocol + ")"
 	}
-	lines = append(lines, source)
+	add("source", source)
+	if r.TargetURL != "" {
+		add("target", r.TargetURL)
+	}
+	if r.TargetDir != "" {
+		add("repo", r.TargetDir+" (sha256, bare)")
+	}
 	// A run that failed before the conversion finished has nothing to count.
 	if r.Counts != (Counts{}) || r.RefsConverted > 0 {
-		lines = append(lines,
-			fmt.Sprintf("converted: %d blobs, %d trees, %d commits, %d tags",
-				r.Counts.Blobs, r.Counts.Trees, r.Counts.Commits, r.Counts.Tags),
-			fmt.Sprintf("refs written: %d", r.RefsConverted),
-		)
+		add("objects", r.Counts.String())
+		refs := formatCount(r.RefsConverted) + " converted"
+		if kinds := r.Refs.String(); kinds != "" {
+			refs += ": " + kinds
+		}
+		add("refs", refs)
+		if r.pushRan {
+			add("", formatCount(r.RefsPushed)+" pushed")
+		}
 	}
-	if r.TargetURL != "" {
-		lines = append(lines, fmt.Sprintf("refs pushed to %s: %d", r.TargetURL, r.RefsPushed))
-	}
-	if r.MessageRewrites > 0 {
-		lines = append(lines, fmt.Sprintf("rewrote %d SHA1 hash reference(s) in commit/tag messages", r.MessageRewrites))
-	}
-	if n := len(r.AmbiguousMessageRefs); n > 0 {
-		lines = append(lines, fmt.Sprintf("warning: %d ambiguous SHA1 hex prefix(es) in messages left unrewritten (look up via the mapping file): %s",
-			n, previewJoin(r.AmbiguousMessageRefs, "")))
-	}
-	if r.SkippedPullRefs > 0 {
-		lines = append(lines, fmt.Sprintf("excluded %d foreign pull/merge-request ref(s) (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*) from --all-refs; pass --include-pull-refs to convert them", r.SkippedPullRefs))
+	if r.Head != nil {
+		add("HEAD", r.Head.Ref)
+		add("", "sha1    "+r.Head.SHA1)
+		add("", "sha256  "+r.Head.SHA256)
 	}
 	if r.OriginNotesRef != "" {
-		lines = append(lines, fmt.Sprintf("origin notes ref: %s (use `git notes --ref=%s show <sha256>` to recover old SHA1)",
+		add("notes", fmt.Sprintf("%s maps each commit to its SHA1: git notes --ref=%s show <sha256>",
 			r.OriginNotesRef, strings.TrimPrefix(r.OriginNotesRef, "refs/notes/")))
 	}
 	if r.MappingFile != "" {
-		lines = append(lines, "mapping written to: "+r.MappingFile)
+		add("mapping", r.MappingFile)
 	}
 	if n := len(r.SignedTags); n > 0 {
-		lines = append(lines, fmt.Sprintf("signed %d branch attestation tag(s): %s",
-			n, previewJoin(r.SignedTags, "; full list in --json")))
+		add("signed", fmt.Sprintf("%s: %s", plural(n, "attestation tag", "attestation tags"),
+			previewJoin(r.SignedTags, "; full list in --json")))
+		if k := len(r.KeptTags); k > 0 {
+			add("", fmt.Sprintf("%s already on the target from an earlier run, kept instead: %s",
+				plural(k, "tag was", "tags were"), previewJoin(r.KeptTags, "; full list in --json")))
+		}
+	}
+	if r.MessageRewrites > 0 {
+		add("messages", fmt.Sprintf("rewrote %s in commit and tag messages",
+			plural(r.MessageRewrites, "SHA1 reference", "SHA1 references")))
+	}
+	if n := len(r.AmbiguousMessageRefs); n > 0 {
+		add("warning", fmt.Sprintf("%s in messages left unrewritten, look them up in the mapping file: %s",
+			plural(n, "ambiguous SHA1 prefix", "ambiguous SHA1 prefixes"), previewJoin(r.AmbiguousMessageRefs, "")))
+	}
+	if r.SkippedPullRefs > 0 {
+		add("skipped", plural(r.SkippedPullRefs, "pull/merge-request ref", "pull/merge-request refs")+
+			" (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*). Pass --include-pull-refs to convert them.")
 	}
 	if r.TempDir != "" {
-		lines = append(lines, "kept source objects: "+r.TempDir)
+		add("kept", "source objects in "+r.TempDir)
+	}
+
+	width := 0
+	for _, row := range rows {
+		width = max(width, len(row[0]))
+	}
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		lines = append(lines, fmt.Sprintf("%-*s  %s", width, row[0], row[1]))
 	}
 	return lines
 }
 
 // Run performs the conversion described by req.
-//
-//nolint:maintidx // Run is a linear orchestrator over distinct phases (fetch → discover → init → translate → refs → notes → mapping → sign → check); each phase is short and isolated. Splitting into helpers would obscure the pipeline rather than clarify it.
 func Run(ctx context.Context, req Request) (Result, error) {
+	out := req.Out
+	switch {
+	case req.Quiet:
+		out = io.Discard
+	case out == nil:
+		out = os.Stderr
+	}
+	st := newStatus(out, req.Progress)
+	// Verbose runs write protocol and sideband detail to stderr while a
+	// phase runs, which an in-place line would garble.
+	if req.Verbose {
+		st.live = false
+	}
+	res, err := run(ctx, req, st)
+	st.abort(err)
+	// Set the summary the caller prints next apart from the status lines.
+	if st.live {
+		fmt.Fprintln(out)
+	}
+	return res, err
+}
+
+//nolint:maintidx // run is a linear orchestrator over distinct phases (fetch, discover, init, translate, refs, notes, mapping, sign, check, push). Each phase is short and isolated, and splitting them into helpers would obscure the pipeline.
+func run(ctx context.Context, req Request, st *status) (Result, error) {
 	if req.SourceURL == "" {
 		return Result{}, errors.New("convert-sha256 requires --source-url")
 	}
@@ -283,20 +425,21 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	default:
 		return Result{}, fmt.Errorf("convert-sha256: unknown --sign-mode %q (valid: %s, %s)", req.SignMode, SignModeNone, SignModeTips)
 	}
-	out := req.Out
-	if out == nil {
-		out = os.Stderr
+	if req.VerifyTips && req.RewriteMessages {
+		return Result{}, errors.New("convert-sha256: --verify-tips cannot be combined with --rewrite-messages, whose rewritten commits and tags no longer convert back to their SHA1 originals")
 	}
 
 	// Probe the push target before any conversion work, so a wrong URL,
 	// missing credentials or a SHA1 target fail in seconds rather than
 	// after a long conversion. pushConverted reads the target again.
 	if req.TargetURL != "" {
+		p := st.begin("Checking "+redact.URL(req.TargetURL), nil)
 		conn, _, err := openTarget(ctx, req)
 		if err != nil {
 			return Result{}, err
 		}
 		_ = conn.Close()
+		p.done(redact.URL(req.TargetURL) + " is a reachable SHA256 repository")
 	}
 
 	targetDir := req.TargetDir
@@ -387,6 +530,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		AllRefs:            req.AllRefs,
 		ExcludeRefPrefixes: effectiveExcludePrefixes(req.ExcludeRefPrefixes, req.AllRefs, req.IncludePullRefs),
 	}
+	listing := st.begin("Listing refs on "+redactedSourceURL, nil)
 	conn, refService, sourceRefList, err := openSource(ctx, req, planCfg)
 	if err != nil {
 		return res, err
@@ -406,12 +550,15 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// Surface how many pull/merge-request refs the default exclusion
 	// dropped, so an --all-refs run doesn't silently omit them. Only
 	// meaningful when we actually excluded them.
+	res.Protocol = refService.Protocol
+	listed := fmt.Sprintf("Found %s to convert on %s", plural(len(desired), "ref", "refs"), redactedSourceURL)
 	if req.AllRefs && !req.IncludePullRefs {
 		if skipped := countForeignPullRefs(sourceRefs); skipped > 0 {
 			res.SkippedPullRefs = skipped
-			fmt.Fprintf(out, "excluding %d foreign pull/merge-request ref(s) from --all-refs (pass --include-pull-refs to convert them) ...\n", skipped)
+			listed += ", skipping " + plural(skipped, "pull/merge-request ref", "pull/merge-request refs")
 		}
 	}
+	listing.done(listed)
 
 	// Refuse before any further I/O if the source carries refs that
 	// would collide with our side outputs. writeRefs runs before
@@ -422,12 +569,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Fetch into temp SHA1 store ------------------------------------------
-	fmt.Fprintf(out, "fetching %d ref(s) from %s ...\n", len(desired), redactedSourceURL)
+	fetching := st.begin("Fetching "+plural(len(desired), "ref", "refs"), nil)
 	gpDesired := convert.DesiredRefs(desired)
 	if err := refService.FetchToStore(ctx, srcRepo.Storer, conn, gpDesired, nil); err != nil &&
 		!errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return res, fmt.Errorf("fetch source pack: %w", err)
 	}
+	fetching.done(fmt.Sprintf("Fetched %s over protocol %s", plural(len(desired), "ref", "refs"), refService.Protocol))
 
 	// Discover the reachable set before initializing the target, so a
 	// submodule fails the run before anything is converted.
@@ -435,24 +583,15 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	for _, d := range desired {
 		rootSHA1s = append(rootSHA1s, d.SourceHash)
 	}
-	fmt.Fprintln(out, "discovering reachable objects ...")
-	progressActive := req.Progress && isTTY(out)
-	var discCounter *atomic.Int64
-	var stopDisc func()
-	if progressActive {
-		c := new(atomic.Int64)
-		discCounter = c
-		stopDisc = startProgressTick(out, func() string {
-			return fmt.Sprintf("  discovered %d objects", c.Load())
-		})
-	}
+	discCounter := new(atomic.Int64)
+	discovering := st.begin("Walking history", func() string {
+		return formatCount(int(discCounter.Load())) + " objects"
+	})
 	reachable, err := discoverReachable(ctx, srcRepo.Storer, rootSHA1s, discCounter)
-	if stopDisc != nil {
-		stopDisc()
-	}
 	if err != nil {
 		return res, fmt.Errorf("discover reachable objects: %w", err)
 	}
+	discovering.done(fmt.Sprintf("Found %s reachable from them", plural(len(reachable), "object", "objects")))
 
 	// Discovery succeeded — safe to materialize the SHA256 target.
 	dstRepo, err := git.PlainInit(targetDir, true, git.WithObjectFormat(formatcfg.SHA256))
@@ -464,27 +603,21 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		return res, err
 	}
 	tr.headers = req.CommitHeaders
-	fmt.Fprintln(out, "translating objects to sha256 ...")
-	var stopTr func()
-	if progressActive {
-		stopTr = startProgressTick(out, func() string {
-			return fmt.Sprintf("  translated %d blobs, %d trees, %d commits, %d tags",
-				tr.blobs.Load(), tr.trees.Load(), tr.commitsCount.Load(), tr.tags.Load())
-		})
-	}
+	translating := st.begin("Converting objects to SHA256", func() string {
+		done := tr.blobs.Load() + tr.trees.Load() + tr.commitsCount.Load() + tr.tags.Load()
+		return fmt.Sprintf("%s / %s", formatCount(int(done)), formatCount(len(reachable)))
+	})
 	for _, d := range desired {
 		if _, err := tr.translate(d.SourceHash); err != nil {
-			if stopTr != nil {
-				stopTr()
-			}
 			return res, fmt.Errorf("translate %s: %w", d.SourceRef, err)
 		}
 	}
-	if stopTr != nil {
-		stopTr()
-	}
+	counts := tr.snapshotCounts()
+	translating.done(fmt.Sprintf("Converted %s to SHA256: %s",
+		plural(counts.Blobs+counts.Trees+counts.Commits+counts.Tags, "object", "objects"), counts))
 
 	// Write refs ---------------------------------------------------------
+	writing := st.begin("Writing refs", nil)
 	refsWritten, err := writeRefs(dstRepo.Storer, desired, tr.mapping)
 	if err != nil {
 		return res, fmt.Errorf("write target refs: %w", err)
@@ -499,7 +632,18 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		if err := dstRepo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, headRef)); err != nil {
 			return res, fmt.Errorf("set HEAD: %w", err)
 		}
+		for _, d := range desired {
+			if d.TargetRef == headRef {
+				res.Head = &Head{Ref: headRef.String(), SHA1: d.SourceHash.String(), SHA256: tr.mapping[d.SourceHash].String()}
+			}
+		}
 	}
+	res.Refs = countRefs(desired, reachable)
+	wrote := fmt.Sprintf("Wrote %s: %s", plural(refsWritten, "ref", "refs"), res.Refs)
+	if headRef != "" {
+		wrote += ". HEAD → " + headRef.String()
+	}
+	writing.done(wrote)
 
 	// The converted repo is now complete: every reachable object is
 	// written, all refs point at translated tips, and HEAD resolves.
@@ -514,9 +658,8 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	removeTempTarget = false
 	res.TargetDir = targetDir
 
-	res.Protocol = refService.Protocol
 	res.RefsConverted = refsWritten
-	res.Counts = tr.snapshotCounts()
+	res.Counts = counts
 	res.MessageRewrites = tr.messageRewrites
 	if len(tr.ambiguousMessageRefs) > 0 {
 		amb := make([]string, 0, len(tr.ambiguousMessageRefs))
@@ -528,6 +671,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if !req.SkipOriginNotes && len(tr.commits) > 0 {
+		noting := st.begin("Recording original SHA1s", nil)
 		notesRef, err := tr.writeOriginNotes(originNotesRef)
 		if err != nil {
 			return res, fmt.Errorf("write origin notes: %w", err)
@@ -536,17 +680,23 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			return res, fmt.Errorf("set %s: %w", notesRef, err)
 		}
 		res.OriginNotesRef = notesRef
+		noting.done(fmt.Sprintf("Recorded the original SHA1 of %s in %s", plural(len(tr.commits), "commit", "commits"), notesRef))
 	}
 
 	if req.MappingFile != "" {
+		mapping := st.begin("Writing the SHA1 → SHA256 mapping", nil)
 		if err := tr.writeMappingFile(req.MappingFile); err != nil {
 			return res, fmt.Errorf("write mapping file: %w", err)
 		}
 		res.MappingFile = req.MappingFile
+		mapping.done("Wrote the SHA1 → SHA256 mapping to " + req.MappingFile)
 	}
 
 	if req.SignMode == SignModeTips {
-		signed, err := signBranchTips(ctx, out, targetDir, req.SignKey, redactedSourceURL, desired)
+		signing := st.beginQuiet("Signing branch tips")
+		signed, err := signBranchTips(ctx, targetDir, req.SignKey, redactedSourceURL, desired, func(tag string) {
+			st.note("signing " + tag)
+		})
 		// signBranchTips returns the tags it had already created
 		// when it failed mid-iteration. Surface that partial list
 		// even on error so the caller can clean up — without it,
@@ -556,10 +706,30 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return res, fmt.Errorf("sign: %w", err)
 		}
+		signing.done(fmt.Sprintf("Signed %s under refs/tags/converted/", plural(len(signed), "branch tip", "branch tips")))
 	}
 
-	if req.Check {
-		fmt.Fprintln(out, "verifying output ...")
+	if req.Check || req.VerifyTips {
+		var tips []tip
+		total := len(tr.mapping)
+		if req.VerifyTips {
+			tips = make([]tip, 0, len(desired))
+			for _, d := range desired {
+				tips = append(tips, tip{Ref: d.TargetRef, SHA1: d.SourceHash, SHA256: tr.mapping[d.SourceHash]})
+			}
+			// verifyTips builds its own map of every object, as large as
+			// the mapping. Nothing after this point reads the mapping or
+			// the reachable set, so release both to keep peak memory near
+			// that of the conversion.
+			tr.mapping, tr.reachable, reachable = nil, nil, nil
+		}
+		verifyCounter := new(atomic.Int64)
+		verifying := st.begin("Verifying the converted repository", func() string {
+			if n := verifyCounter.Load(); n > 0 {
+				return fmt.Sprintf("%s / %s objects converted back", formatCount(int(n)), formatCount(total))
+			}
+			return ""
+		})
 		// Collect the side outputs this run actually wrote so the
 		// refs check knows which target refs to ignore. Anything not
 		// in here is assumed to be a translated source ref.
@@ -577,17 +747,22 @@ func Run(ctx context.Context, req Request) (Result, error) {
 				break
 			}
 		}
-		res.Checks = runChecks(ctx, targetDir, dstRepo, refsWritten, sideOutputs, hasBranches)
-		for _, c := range res.Checks {
-			mark := "✓"
-			switch {
-			case !c.OK:
-				mark = "✗"
-			case c.Skipped:
-				mark = "○"
-			}
-			fmt.Fprintf(out, "  %s %s: %s\n", mark, c.Name, c.Detail)
+		res.Checks = runChecks(ctx, targetDir, dstRepo, refsWritten, sideOutputs, hasBranches, res.Head)
+		if req.VerifyTips {
+			res.Checks = append(res.Checks, verifyTips(ctx, dstRepo.Storer, req.CommitHeaders, tips, verifyCounter))
 		}
+		failed := 0
+		for _, c := range res.Checks {
+			if !c.OK {
+				failed++
+			}
+		}
+		if failed == 0 {
+			verifying.done("Verified the converted repository")
+		} else {
+			verifying.fail(fmt.Sprintf("Verification failed: %d of %d checks did not pass", failed, len(res.Checks)))
+		}
+		st.checks(res.Checks)
 		for _, c := range res.Checks {
 			if !c.OK {
 				// The conversion finished; a failed check is a
@@ -601,12 +776,24 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if req.TargetURL != "" {
-		fmt.Fprintf(out, "pushing to %s ...\n", res.TargetURL)
-		pushed, err := pushConverted(ctx, req, dstRepo.Storer, headRef)
-		res.RefsPushed = pushed
+		pushing := st.begin("Pushing to "+res.TargetURL, nil)
+		pushed, err := pushConverted(ctx, req, dstRepo.Storer, headRef, len(res.SignedTags) > 0)
+		res.pushRan = true
+		res.RefsPushed = pushed.Refs
+		res.ObjectsPushed = pushed.Objects
+		res.KeptTags = pushed.Kept
 		if err != nil {
 			return res, fmt.Errorf("push to target: %w", err)
 		}
+		msg := res.TargetURL + " already has every converted ref, nothing to push"
+		if pushed.Refs > 0 {
+			msg = fmt.Sprintf("Pushed %s and %s to %s",
+				plural(pushed.Refs, "ref", "refs"), plural(pushed.Objects, "object", "objects"), res.TargetURL)
+		}
+		if n := len(pushed.Kept); n > 0 {
+			msg += fmt.Sprintf(", kept %s from an earlier run", plural(n, "attestation tag", "attestation tags"))
+		}
+		pushing.done(msg)
 		if tempTarget {
 			_ = os.RemoveAll(targetDir)
 			res.TargetDir = ""
@@ -628,7 +815,10 @@ func Run(ctx context.Context, req Request) (Result, error) {
 // stdin/stderr are inherited so gpg/ssh-agent prompts work
 // interactively. A failure short-circuits the run; tags signed before
 // the failure stay in the target repo.
-func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef) ([]string, error) {
+//
+// announce is called with each tag's ref name before it is signed, so a
+// passphrase prompt can be told apart from the next.
+func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef, announce func(tag string)) ([]string, error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return nil, fmt.Errorf("git binary required to sign: %w", err)
@@ -648,7 +838,6 @@ func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sour
 	for _, refName := range branchNames {
 		shortName := plumbing.ReferenceName(refName).Short()
 		tagName := strings.TrimPrefix(attestationTagPrefix, "refs/tags/") + shortName
-		fmt.Fprintf(out, "signing %s ...\n", "refs/tags/"+tagName)
 
 		msg := fmt.Sprintf(
 			"SHA1 → SHA256 conversion attestation for %s.\n\n"+
@@ -660,6 +849,7 @@ func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sour
 		}
 		args = append(args, tagName, refName)
 
+		announce("refs/tags/" + tagName)
 		cmd := exec.CommandContext(ctx, gitBin, args...)
 		// Deliberate departure from the req.Out plumbing the rest of
 		// Run uses: gpg/ssh-agent and pinentry need a real TTY for
@@ -693,7 +883,10 @@ func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sour
 // false, this is a tags-only conversion and HEAD is left at the
 // PlainInit default (refs/heads/master, which won't exist); the HEAD
 // check is then a no-op rather than a guaranteed failure.
-func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refsExpected int, sideOutputs map[plumbing.ReferenceName]struct{}, hasBranches bool) []Check {
+//
+// head, when not nil, is the branch the conversion pointed HEAD at. The
+// HEAD check shows its SHA1 and SHA256 commits when HEAD resolves to it.
+func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refsExpected int, sideOutputs map[plumbing.ReferenceName]struct{}, hasBranches bool, head *Head) []Check {
 	checks := []Check{}
 
 	// 1. Config: extensions.objectformat = sha256. Parse the file
@@ -724,17 +917,22 @@ func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refs
 	case !hasBranches:
 		checks = append(checks, Check{Name: checkHEAD, OK: true, Skipped: true, Detail: "tags-only conversion; no branch to point at"})
 	default:
-		head, err := repo.Reference(plumbing.HEAD, true)
+		resolved, err := repo.Reference(plumbing.HEAD, true)
 		switch {
 		case err != nil:
 			checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: err.Error()})
-		case head.Hash().IsZero():
+		case resolved.Hash().IsZero():
 			checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: "resolves to zero hash"})
 		default:
-			if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, head.Hash()); err != nil {
-				checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: fmt.Sprintf("%s: %v", head.Hash(), err)})
+			hash := resolved.Hash().String()
+			if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, resolved.Hash()); err != nil {
+				checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: fmt.Sprintf("%s: %v", hash, err)})
 			} else {
-				checks = append(checks, Check{Name: checkHEAD, OK: true, Detail: head.Hash().String()})
+				detail := hash
+				if head != nil && head.SHA256 == hash {
+					detail = fmt.Sprintf("%s\nsha1    %s\nsha256  %s", head.Ref, head.SHA1, head.SHA256)
+				}
+				checks = append(checks, Check{Name: checkHEAD, OK: true, Detail: detail})
 			}
 		}
 	}
@@ -1047,7 +1245,13 @@ func newConn(rawURL string, endpointAuth gitsync.EndpointAuth, followRedirect bo
 	case "http", "https":
 		// native HTTP transport, built below
 	case "ssh", "git+ssh":
-		return nil, fmt.Errorf("SSH %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
+		err := fmt.Errorf("SSH %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
+		if side == "target" && !strings.Contains(rawURL, "://") && !strings.Contains(rawURL, "@") {
+			// git reads host:path as SSH, so a directory named out:2024
+			// lands here. Without a user part it is safe to repeat.
+			err = fmt.Errorf("%w. To write to a local directory with a colon in its name, start it with ./, as in ./%s", err, rawURL)
+		}
+		return nil, err
 	case "file", "":
 		return nil, fmt.Errorf("local %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
 	default:
@@ -1333,9 +1537,18 @@ func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObjec
 
 // mapOID maps an object ID embedded in an object being translated. Gitlinks
 // never reach it: discoverReachable refuses them before anything is written.
+//
+// Every tree entry, parent and tag target is in t.reachable, since
+// discoverReachable followed them. A translated commit header is not
+// followed, by git or by discoverReachable, so an object it names may lie
+// outside the converted history. Nothing would keep such an object alive
+// on the target, and garbage collection could delete it, so it is refused.
 func (t *translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
 	if gitlink {
 		return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
+	}
+	if _, ok := t.reachable[oid]; !ok {
+		return plumbing.ZeroHash, fmt.Errorf("%s is not reachable from a converted ref, so nothing would keep it on the target", oid)
 	}
 	return t.translate(oid)
 }
@@ -1756,43 +1969,6 @@ func (t *translator) writeOriginNotes(refName string) (string, error) {
 	}
 	t.lastNotesCommit = commitHash
 	return refName, nil
-}
-
-// startProgressTick spawns a goroutine that, every 500 ms, rewrites a
-// single line in place on out with the string returned by render. The
-// returned stop function halts the goroutine and emits a trailing
-// newline so subsequent prints start on a fresh row.
-//
-// Only intended for TTY output: the rendered line uses '\r\x1b[K' to
-// overwrite itself, which looks fine on a terminal and ugly anywhere
-// else. Callers gate on isTTY before calling.
-func startProgressTick(out io.Writer, render func() string) func() {
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		t := time.NewTicker(500 * time.Millisecond)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				fmt.Fprintf(out, "\r\x1b[K%s", render())
-			}
-		}
-	}()
-	stopOnce := false
-	return func() {
-		if stopOnce {
-			return
-		}
-		stopOnce = true
-		close(stop)
-		<-done
-		// Last frame + newline so subsequent output is on a clean row.
-		fmt.Fprintf(out, "\r\x1b[K%s\n", render())
-	}
 }
 
 // isTTY reports whether w is a writable terminal. The --progress

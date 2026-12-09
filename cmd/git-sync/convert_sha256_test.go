@@ -55,6 +55,18 @@ func TestResolveConvertSHA256Args(t *testing.T) {
 			wantTgt: target,
 		},
 		{
+			name:    "positional SCP-style target is a URL",
+			args:    []string{url, "git@example.invalid:org/new.git"},
+			wantURL: url,
+			wantTgt: "git@example.invalid:org/new.git",
+		},
+		{
+			name:    "relative dir with a colon after a slash",
+			args:    []string{url, "./out:1"},
+			wantURL: url,
+			wantDir: "./out:1",
+		},
+		{
 			name:    "dir flag plus positional target URL",
 			req:     sha256convert.Request{TargetDir: dir},
 			args:    []string{url, target},
