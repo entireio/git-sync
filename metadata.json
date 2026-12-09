@@ -1,0 +1,51 @@
+{
+  "cli_version": "0.13.6",
+  "checkpoint_id": "01M9DNQAP459Z67M7FZ9PYS423",
+  "strategy": "manual-commit",
+  "branch": "nodo/ent-4675-batched-bootstrap-plan-batches-from-measured",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "CHANGELOG.md",
+    "internal/strategy/bootstrap/batch_sizing_test.go",
+    "internal/strategy/bootstrap/bootstrap.go",
+    "internal/strategy/bootstrap/bootstrap_test.go"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 170,
+    "cache_creation_tokens": 569251,
+    "cache_read_tokens": 20105543,
+    "output_tokens": 200888,
+    "api_call_count": 85,
+    "subagent_tokens": {
+      "input_tokens": 182,
+      "cache_creation_tokens": 505485,
+      "cache_read_tokens": 15609259,
+      "output_tokens": 176134,
+      "api_call_count": 91
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
