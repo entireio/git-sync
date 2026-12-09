@@ -297,9 +297,9 @@ The batched bootstrap path needs to make a sizing decision before committing to 
 "PACK"  uint32 version  uint32 object_count
 ```
 
-`checkPackSizeAndSubdivide` in `internal/strategy/bootstrap/bootstrap.go` peeks at the first 12 bytes of the unwrapped pack stream, multiplies the object count by a per-object byte estimate, and if the projected pack size exceeds `--target-max-pack-bytes`, aborts the fetch and inserts an additional checkpoint between the current `have` and the target tip — wasting 12 bytes of read instead of gigabytes of transfer.
+`checkPackSizeAndSubdivide` in `internal/strategy/bootstrap/bootstrap.go` peeks at the first 12 bytes of the unwrapped pack stream, multiplies the object count by a per-object byte estimate, and if the projected pack size exceeds the batch budget (`--target-max-pack-bytes`, or less once the target has cut a push off), aborts the fetch and cuts the span into as many pieces as the estimate needs — wasting 12 bytes of read instead of gigabytes of transfer.
 
-The same code path also detects target-side body-size rejections after the fact: if the target rejects the push because the pack is too large, the planner inserts a midpoint checkpoint and retries. Both safeguards converge in O(log n) splits.
+The same code path also detects target-side body-size rejections after the fact: if the target rejects the push because the pack is too large, the span is cut into pieces sized from the bytes the target took, and retried. Only that span is cut. After each push that lands, the rest of the branch is re-planned from that push's bytes per commit, aiming at three quarters of the budget; up to the end of a span that was too big, re-planned spans are capped at half its length, so a re-plan cannot rebuild a span that already failed.
 
 ## Auth, TLS, Credential Helper
 

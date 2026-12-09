@@ -548,73 +548,6 @@ func TestCalibrateBytesPerObject(t *testing.T) {
 	}
 }
 
-func TestSubdivideCheckpoints(t *testing.T) {
-	makeHashes := func(n int) []plumbing.Hash {
-		hashes := make([]plumbing.Hash, n)
-		for i := range hashes {
-			hashes[i] = plumbing.NewHash(fmt.Sprintf("%040d", i))
-		}
-		return hashes
-	}
-
-	chain := makeHashes(10) // indices 0..9
-
-	t.Run("splits single checkpoint at midpoint", func(t *testing.T) {
-		// current=chain[0], remaining=[chain[9]] → insert chain[4] as midpoint
-		got := subdivideCheckpoints(chain, chain[0], []plumbing.Hash{chain[9]})
-		if len(got) != 2 {
-			t.Fatalf("len = %d, want 2: %v", len(got), got)
-		}
-		if got[0] != chain[4] {
-			t.Fatalf("got[0] = %s, want midpoint chain[4] = %s", got[0], chain[4])
-		}
-		if got[1] != chain[9] {
-			t.Fatalf("got[1] = %s, want tip chain[9] = %s", got[1], chain[9])
-		}
-	})
-
-	t.Run("zero current starts from beginning", func(t *testing.T) {
-		// current=zero, remaining=[chain[9]] → insert chain[4] as midpoint
-		got := subdivideCheckpoints(chain, plumbing.ZeroHash, []plumbing.Hash{chain[9]})
-		if len(got) != 2 {
-			t.Fatalf("len = %d, want 2", len(got))
-		}
-		if got[0] != chain[4] {
-			t.Fatalf("got[0] = %s, want chain[4]", got[0])
-		}
-	})
-
-	t.Run("adjacent commits cannot split further", func(t *testing.T) {
-		// current=chain[8], remaining=[chain[9]] → gap=1, no midpoint
-		got := subdivideCheckpoints(chain, chain[8], []plumbing.Hash{chain[9]})
-		if len(got) != 1 {
-			t.Fatalf("len = %d, want 1", len(got))
-		}
-	})
-
-	t.Run("multiple remaining checkpoints each get split", func(t *testing.T) {
-		// current=zero, remaining=[chain[4], chain[9]]
-		// first: gap(-1→4)=5, mid=chain[1]
-		// second: gap(4→9)=5, mid=chain[6]
-		got := subdivideCheckpoints(chain, plumbing.ZeroHash, []plumbing.Hash{chain[4], chain[9]})
-		if len(got) != 4 {
-			t.Fatalf("len = %d, want 4: %v", len(got), got)
-		}
-		if got[0] != chain[1] {
-			t.Fatalf("got[0] = %s, want chain[1]", got[0])
-		}
-		if got[1] != chain[4] {
-			t.Fatalf("got[1] = %s, want chain[4]", got[1])
-		}
-		if got[2] != chain[6] {
-			t.Fatalf("got[2] = %s, want chain[6]", got[2])
-		}
-		if got[3] != chain[9] {
-			t.Fatalf("got[3] = %s, want chain[9]", got[3])
-		}
-	})
-}
-
 func TestShouldAbortPush(t *testing.T) {
 	t.Parallel()
 	const cap500 = 500 * 1024 * 1024
@@ -896,128 +829,6 @@ func TestObservedSubdivisionFactor(t *testing.T) {
 			if got != c.want {
 				t.Errorf("observedSubdivisionFactor(%d, %d) = %d, want %d",
 					c.sentBytes, c.limit, got, c.want)
-			}
-		})
-	}
-}
-
-func TestSubdivideToFactorReachesTarget(t *testing.T) {
-	t.Parallel()
-	makeHashes := func(n int) []plumbing.Hash {
-		hashes := make([]plumbing.Hash, n)
-		for i := range hashes {
-			hashes[i] = plumbing.NewHash(fmt.Sprintf("%040d", i))
-		}
-		return hashes
-	}
-	chain := makeHashes(64)
-
-	// Starting from one checkpoint, asking for a factor of 4 should split
-	// twice (1 → 2 → 4) so the inner loop processes 4 sub-packs in a row
-	// instead of dancing through 1 → 2 → 4 across three rejections.
-	got := subdivideToFactor(chain, plumbing.ZeroHash, []plumbing.Hash{chain[63]}, 4)
-	if len(got) < 4 {
-		t.Errorf("expected at least 4 checkpoints for factor 4, got %d: %v", len(got), got)
-	}
-}
-
-// TestSubdivideToFactorAlwaysProgresses guards the regression where a
-// repeated 413 with sent_bytes ≈ limit produces factor=2 every round —
-// the second rejection sees 2 remaining ≥ factor 2 and would skip
-// subdivision entirely if the function bailed out on len(remaining) ≥
-// targetCount, turning a recoverable retry into a hard failure.
-func TestSubdivideToFactorAlwaysProgresses(t *testing.T) {
-	t.Parallel()
-	makeHashes := func(n int) []plumbing.Hash {
-		hashes := make([]plumbing.Hash, n)
-		for i := range hashes {
-			hashes[i] = plumbing.NewHash(fmt.Sprintf("%040d", i))
-		}
-		return hashes
-	}
-	chain := makeHashes(64)
-
-	// Mirrors the live scenario: after a 1 → 2 split, the second 413
-	// arrives with factor=2 again. The function must still subdivide
-	// (2 → 4) so the inner loop has new checkpoints to retry against.
-	already := []plumbing.Hash{chain[31], chain[63]}
-	got := subdivideToFactor(chain, plumbing.ZeroHash, already, 2)
-	if len(got) <= len(already) {
-		t.Errorf("must subdivide at least once even when factor ≤ remaining; got %d, want > %d",
-			len(got), len(already))
-	}
-}
-
-// TestSubdivideToFactorReturnsInputWhenChainExhausted verifies that
-// subdivideToFactor stops when every remaining gap is already 1 commit
-// — the only legitimate case for returning the input unchanged.
-func TestSubdivideToFactorReturnsInputWhenChainExhausted(t *testing.T) {
-	t.Parallel()
-	makeHashes := func(n int) []plumbing.Hash {
-		hashes := make([]plumbing.Hash, n)
-		for i := range hashes {
-			hashes[i] = plumbing.NewHash(fmt.Sprintf("%040d", i))
-		}
-		return hashes
-	}
-	chain := makeHashes(3)
-	// Each consecutive commit is its own checkpoint — no further split possible.
-	already := []plumbing.Hash{chain[0], chain[1], chain[2]}
-	got := subdivideToFactor(chain, plumbing.ZeroHash, already, 16)
-	if len(got) != len(already) {
-		t.Errorf("with all gaps == 1 commit, subdivision must return input unchanged; got %d", len(got))
-	}
-}
-
-func TestRecombineDropCount(t *testing.T) {
-	t.Parallel()
-	const limit = 50_000_000
-	cases := []struct {
-		name      string
-		sentBytes int64
-		limit     int64
-		maxDrop   int
-		want      int
-	}{
-		{
-			// Pack used over half the limit: span already in the right
-			// ballpark, no recombination.
-			name: "above half target, no drop", sentBytes: 30_000_000, limit: limit, maxDrop: 100, want: 0,
-		},
-		{
-			// Just under half: one doubling overshoots, so no drop.
-			name: "just under half overshoots on double, no drop", sentBytes: 13_000_000, limit: limit, maxDrop: 100, want: 0,
-		},
-		{
-			// 1 MB pack out of 50 MB limit: aim for 25 MB. log2(25/1) ≈ 4.6 → 4 doublings.
-			name: "small pack ramps several doublings", sentBytes: 1_000_000, limit: limit, maxDrop: 100, want: 4,
-		},
-		{
-			// 6.2 KB pack (the case from the trace): aim for 25 MB.
-			// log2(25_000_000/6200) ≈ 11.97 → capped at hardCap=8.
-			name: "tiny pack hits hard cap", sentBytes: 6_200, limit: limit, maxDrop: 100, want: 8,
-		},
-		{
-			// Same tiny pack but only 3 checkpoints to drop: respect maxDrop.
-			name: "maxDrop limits drop count", sentBytes: 6_200, limit: limit, maxDrop: 3, want: 3,
-		},
-		{
-			name: "no headroom returns zero", sentBytes: 0, limit: limit, maxDrop: 100, want: 0,
-		},
-		{
-			name: "no limit returns zero", sentBytes: 1024, limit: 0, maxDrop: 100, want: 0,
-		},
-		{
-			name: "no slack returns zero", sentBytes: 1024, limit: limit, maxDrop: 0, want: 0,
-		},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			got := recombineDropCount(c.sentBytes, c.limit, c.maxDrop)
-			if got != c.want {
-				t.Errorf("recombineDropCount(%d, %d, %d) = %d, want %d",
-					c.sentBytes, c.limit, c.maxDrop, got, c.want)
 			}
 		})
 	}
@@ -2711,12 +2522,10 @@ func TestExecuteBatchedObservedCutoffBlocksAnnouncedEscalation(t *testing.T) {
 }
 
 func TestExecuteBatchedIndivisibleSpanIsNotRePushedWhileLaterGapsSplit(t *testing.T) {
-	// subdivideToFactor splits EVERY remaining gap, so a splittable gap later
-	// in the branch grows the checkpoint list even when the current span is
-	// already one commit. Retrying on that basis re-fetches and re-pushes an
-	// identical pack — a one-commit gap has no midpoint to gain — once per
-	// later split. On the repos this path serves that is the same multi-GiB
-	// upload several times in a single run.
+	// A one-commit span has no midpoint, so a push of it that fails for size
+	// must not be retried just because a splittable gap waits later in the
+	// branch: the retry would re-fetch and re-push an identical pack. On the
+	// repos this path serves that is the same multi-GiB upload again.
 	//
 	// Layout: 5 commits planned into 4 batches gives gaps of 1,1,1,2, so the
 	// first checkpoint is indivisible while the last gap can still split.
@@ -2867,12 +2676,10 @@ func TestNextBudgetProvenance(t *testing.T) {
 }
 
 func TestExecuteBatchedPreFlightDoesNotResplitAnIndivisibleSpan(t *testing.T) {
-	// The pre-flight estimate subdivides before pushing, and
-	// subdivideCheckpoints splits EVERY remaining gap — so a splittable gap
-	// later in the branch grows the list even when the current span is one
-	// commit, and the loop re-plans and re-fetches an identical checkpoint.
-	// Cheaper than the post-failure path (a header read, then Close) but the
-	// same asymmetry, and it costs one wasted source fetch per later split.
+	// The pre-flight estimate subdivides before pushing. A one-commit span
+	// has nothing to cut, so the estimate must not send the loop back to
+	// re-fetch an identical checkpoint while a splittable gap waits later in
+	// the branch: that is one wasted source fetch for no smaller pack.
 	//
 	// Layout: 5 commits into 4 batches gives gaps of 1,1,1,2 — the first span
 	// indivisible while the last can still split. makePackHeader(200) makes the
@@ -2906,10 +2713,11 @@ func TestExecuteBatchedPreFlightDoesNotResplitAnIndivisibleSpan(t *testing.T) {
 	}, "empty target")
 
 	_ = err
-	// Re-planning an indivisible span costs a fetch without a push, so the
-	// fetch count is what moves; pushes stay put either way.
-	if fetches != 9 {
-		t.Fatalf("expected 9 source fetches; an indivisible span was re-planned before pushing, got %d (pushes=%d)", fetches, pushes)
+	// Re-planning an indivisible span costs a fetch without a push. Nothing
+	// else here splits: the first push measures the pack, and its bytes per
+	// object and per commit size the rest as one span under the budget.
+	if fetches != pushes || pushes != 2 {
+		t.Fatalf("expected 2 fetches, each pushed; an indivisible span was re-planned before pushing, got %d fetches for %d pushes", fetches, pushes)
 	}
 }
 

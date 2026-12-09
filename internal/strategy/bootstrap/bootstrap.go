@@ -10,6 +10,7 @@ import (
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"io"
 	"log/slog"
+	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -535,13 +536,14 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 	// the target's own ref listing once every branch has had its cutover.
 	var pending []pendingMarker
 
-	// calibratedBytesPerObject tracks the per-object byte estimate
-	// updated from observed rejected pushes. Starts at the static
-	// default (which under-counts blob-heavy repos) and ratchets up as
-	// 413s reveal that the real bytes/object are much higher than 750.
-	// Used in checkPackSizeAndSubdivide so subsequent sub-pack fetches
-	// are pre-emptively split when the calibrated estimate exceeds
-	// p.TargetMaxPack — saving an entire ~limit-sized wasted upload.
+	// calibratedBytesPerObject is the per-object byte estimate the pack
+	// header pre-check multiplies by. It starts at the static default. A
+	// push cut for size raises it pessimistically, so the retries of that
+	// span are split before they upload; a checkpoint push that lands sets
+	// it to what that pack measured. Without the reset, one heavy pack early
+	// in the run would make every later span look over budget (ENT-4675).
+	// Branch-group pushes only raise it; the next checkpoint that lands
+	// resets it.
 	calibratedBytesPerObject := int64(estimatedBytesPerObject)
 
 	// selfImposedBudget tracks the byte ceiling we use for mid-stream
@@ -710,6 +712,18 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		// index, so we must not auto-increment after a retry.
 		idx := startIdx
 		noticedAnnounced := false
+		// A span shown to be too big, by a cut push or by the pack header
+		// estimate, caps the spans re-planned up to its end at half its
+		// length. Re-planning from a lighter neighbour can then merge the
+		// pieces it was cut into, but not rebuild the span that failed, and
+		// each failure there halves the cap again. The latest cut replaces
+		// the cap: a one-commit cut around a heavy commit must not hold the
+		// rest of the branch to one commit per push.
+		capThrough, maxSpan := -1, 0
+		capSpans := func(current, checkpoint plumbing.Hash) {
+			maxSpan = max(spanLength(batch.chain, current, checkpoint)/2, 1)
+			capThrough = chainPosition(batch.chain, checkpoint)
+		}
 		for idx < len(batch.Checkpoints) {
 			checkpoint := batch.Checkpoints[idx]
 			indivisible := isIndivisibleCheckpoint(batch, current, idx)
@@ -754,44 +768,41 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			var packObjectCount int64
 			if p.TargetMaxPack > 0 && len(batch.chain) > 0 {
 				subdivided := false
-				packReader, packObjectCount, err = checkPackSizeAndSubdivide(packReader, p.TargetMaxPack, calibratedBytesPerObject, func(estimated int64) bool {
-					// A span that cannot shrink declines here rather than the
-					// call being skipped, so the header is still parsed and
-					// packObjectCount still feeds the logs and the calibration.
-					//
-					// Declining is necessary for the same reason the
-					// post-failure path stops subdividing: subdivideCheckpoints
-					// splits every remaining gap, so a splittable later gap
-					// would grow the list and re-plan an identical checkpoint —
-					// one wasted fetch per later split. It also sidesteps a
-					// mismatch, since the estimate is compared against
-					// TargetMaxPack, the right bound only while a span can
+				packReader, packObjectCount, err = checkPackSizeAndSubdivide(packReader, selfImposedBudget, calibratedBytesPerObject, func(estimated int64) bool {
+					// Only this span is cut; the checkpoints after it keep
+					// their size. A one-commit span cannot be cut, so it is
+					// declined here rather than the call being skipped: the
+					// header is still parsed and packObjectCount still feeds
+					// the logs and the calibration. The estimate is compared
+					// against the budget, the right bound only while a span can
 					// still be split, not the ceiling an indivisible span is
-					// actually pushed at (see atAnnounced below).
-					if indivisible {
+					// pushed at (see atAnnounced below). It is the budget a cut
+					// push may have lowered, so the pieces fit the cutoff the
+					// target showed instead of being uploaded and cut again.
+					pieces := batchesFor(estimated, selfImposedBudget)
+					expanded := splitSpan(batch.chain, current, batch.Checkpoints[idx:], pieces)
+					if len(expanded) == len(batch.Checkpoints[idx:]) {
 						return false
 					}
-					expanded := subdivideCheckpoints(batch.chain, current, batch.Checkpoints[idx:])
-					if len(expanded) > len(batch.Checkpoints[idx:]) {
-						oldRemaining := len(batch.Checkpoints[idx:])
-						newCount := len(expanded)
-						perPack := estimated / int64(newCount)
-						p.log(ctx, "bootstrap batch subdividing before push (pack header estimate)",
-							"branch", batch.Plan.TargetRef.String(),
-							"old_remaining", oldRemaining,
-							"new_remaining", newCount,
-							"estimated_bytes", estimated,
-							"calibrated_bytes_per_object", calibratedBytesPerObject)
-						p.notice(fmt.Sprintf(
-							"estimated pack ~%s exceeds target limit %s — splitting %d → %d packs (~%s each)",
-							gitproto.HumanBytes(estimated), gitproto.HumanBytes(p.TargetMaxPack),
-							oldRemaining, newCount, gitproto.HumanBytes(perPack),
-						))
-						batch.Checkpoints = append(batch.Checkpoints[:idx], expanded...)
-						subdivided = true
-						return true
-					}
-					return false
+					capSpans(current, checkpoint)
+					oldRemaining := len(batch.Checkpoints[idx:])
+					newCount := len(expanded)
+					pieces = newCount - oldRemaining + 1
+					p.log(ctx, "bootstrap batch subdividing before push (pack header estimate)",
+						"branch", batch.Plan.TargetRef.String(),
+						"old_remaining", oldRemaining,
+						"new_remaining", newCount,
+						"pieces", pieces,
+						"estimated_bytes", estimated,
+						"calibrated_bytes_per_object", calibratedBytesPerObject)
+					p.notice(fmt.Sprintf(
+						"estimated pack ~%s exceeds target limit %s — splitting it into %d packs (~%s each)",
+						gitproto.HumanBytes(estimated), gitproto.HumanBytes(selfImposedBudget),
+						pieces, gitproto.HumanBytes(estimated/int64(pieces)),
+					))
+					batch.Checkpoints = append(batch.Checkpoints[:idx], expanded...)
+					subdivided = true
+					return true
 				})
 				if err != nil {
 					return result, fmt.Errorf("check pack size for %s: %w", batch.Plan.TargetRef, err)
@@ -986,20 +997,13 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 						}
 					}
 					factor := observedSubdivisionFactor(sizingBytes, limit)
-					// Subdividing only helps when THIS span can shrink.
-					// subdivideToFactor splits every remaining gap, so a
-					// splittable gap later in the branch grows the list — and
-					// the retry then re-fetches and re-pushes an identical pack,
-					// because a one-commit gap at idx has no midpoint to gain.
-					// Repeated once per later split, that is the same doomed
-					// upload several times in one run. When the current span is
+					// Only this span was too big, so only this span is cut;
+					// the checkpoints after it keep their size. When it is
 					// already one commit there is nothing to retry for: fall
 					// through and classify.
-					expanded := batch.Checkpoints[idx:]
-					if !indivisible {
-						expanded = subdivideToFactor(batch.chain, current, batch.Checkpoints[idx:], factor)
-					}
+					expanded := splitSpan(batch.chain, current, batch.Checkpoints[idx:], factor)
 					if len(expanded) > len(batch.Checkpoints[idx:]) {
+						capSpans(current, checkpoint)
 						oldRemaining := len(batch.Checkpoints[idx:])
 						newCount := len(expanded)
 						msg := "bootstrap batch subdividing after target size rejection"
@@ -1076,30 +1080,41 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				"branch", batch.Plan.TargetRef.String(),
 				"batch", idx+1,
 				"batch_total", len(batch.Checkpoints))
+			spanCommits := spanLength(batch.chain, current, checkpoint)
 			current = checkpoint
 			pushedCheckpoints = append(pushedCheckpoints, checkpoint)
 			result.BatchCount++
 			p.progress(ProgressTempRefAdvanced, batch.TempRef, checkpoint)
 
-			// Recombine: subdivision is a one-way ratchet, so the fine
-			// granularity needed for one heavy commit sticks around for
-			// the rest of the chain even when the deltas afterward are
-			// tiny. Aim for the next pack to be roughly half the target
-			// limit by dropping enough checkpoints that the span doubles
-			// approximately log2(target/2 / sent) times. If we
-			// overshoot, the abort-early + subdivision path re-splits.
-			// Leave at least the final checkpoint after idx (it carries
-			// the SourceHash cutover), so the cap is len-idx-2.
-			if dropCount := recombineDropCount(sentBytes, p.TargetMaxPack, len(batch.Checkpoints)-idx-2); dropCount > 0 {
-				dropped := batch.Checkpoints[idx+1]
-				batch.Checkpoints = append(batch.Checkpoints[:idx+1], batch.Checkpoints[idx+1+dropCount:]...)
-				p.log(ctx, "bootstrap batch recombining after small push",
+			// The pack that just landed is the best evidence of what the
+			// next one will weigh. Its bytes per object replace whatever an
+			// earlier cut push left in the pre-check estimate.
+			if totalObjects > 0 {
+				calibratedBytesPerObject = max(sentBytes/totalObjects, 1)
+			}
+			// Its bytes per commit re-plan the rest of the chain, so spans
+			// grow or shrink to the budget in one step instead of keeping
+			// the planner's guess or the granularity a heavy span needed.
+			// Up to the end of a span that was too big, the cap holds.
+			if cpPos := chainPosition(batch.chain, checkpoint); spanCommits > 0 && cpPos < len(batch.chain)-1 {
+				oldRemaining := len(batch.Checkpoints) - idx - 1
+				bytesPerCommit := sentBytes / int64(spanCommits)
+				spanCap := 0
+				if cpPos < capThrough {
+					spanCap = maxSpan
+				}
+				batch.Checkpoints = append(batch.Checkpoints[:idx+1],
+					replanAfter(batch.chain, cpPos, bytesPerCommit, selfImposedBudget, spanCap)...)
+				p.log(ctx, "bootstrap batch re-planned remaining checkpoints from measured size",
 					"branch", batch.Plan.TargetRef.String(),
 					"sent_bytes", sentBytes,
-					"target_limit_bytes", p.TargetMaxPack,
-					"dropped_count", dropCount,
-					"first_dropped_checkpoint", planner.ShortHash(dropped),
-					"remaining_checkpoints", len(batch.Checkpoints))
+					"span_commits", spanCommits,
+					"bytes_per_commit", bytesPerCommit,
+					"budget_bytes", selfImposedBudget,
+					"max_span_commits", spanCap,
+					"remaining_commits", len(batch.chain)-cpPos-1,
+					"old_remaining", oldRemaining,
+					"new_remaining", len(batch.Checkpoints)-idx-1)
 			}
 			idx++
 		}
@@ -1713,31 +1728,73 @@ func chainPosition(chain []plumbing.Hash, hash plumbing.Hash) int {
 	return -1
 }
 
-// recombineDropCount picks how many of the upcoming checkpoints to
-// drop after a small successful push. Each dropped checkpoint roughly
-// doubles the span of the next pack — so doubling sentBytes until
-// hitting target/2 gives the count. Capped by maxDrop (always leave
-// at least one checkpoint ahead, including the final one) and by a
-// hard ceiling that keeps any single overshoot's recovery cost
-// bounded. Returns 0 when sentBytes already used at least half the
-// limit, when we have no headroom to estimate, or when nothing can be
-// dropped.
-func recombineDropCount(sentBytes, targetLimit int64, maxDrop int) int {
-	const hardCap = 8
-	if sentBytes <= 0 || targetLimit <= 0 || maxDrop <= 0 {
-		return 0
+// batchesFor reports how many packs a span estimated at bytes needs so each
+// carries at most three quarters of the budget. The last quarter is room for
+// the next span to weigh more than the last one measured before a push
+// reaches the abort threshold just under the budget; a bigger miss is
+// usually caught early, by the abort's projection from the objects sent.
+func batchesFor(bytes, budget int64) int {
+	if bytes <= 0 || budget <= 0 {
+		return 1
 	}
-	target := targetLimit / 2
-	if sentBytes >= target {
-		return 0
+	target := max(budget/4*3, 1)
+	return int(min((bytes+target-1)/target, math.MaxInt32))
+}
+
+// spreadCheckpoints cuts span into n runs of near-equal length and returns
+// the last commit of each, so the final checkpoint is span's tip. n is
+// clamped to one checkpoint per commit.
+func spreadCheckpoints(span []plumbing.Hash, n int) []plumbing.Hash {
+	n = min(max(n, 1), len(span))
+	out := make([]plumbing.Hash, n)
+	for i := range n {
+		out[i] = span[(i+1)*len(span)/n-1]
 	}
-	count := 0
-	span := sentBytes
-	for span*2 <= target && count < maxDrop && count < hardCap {
-		span *= 2
-		count++
+	return out
+}
+
+// splitSpan cuts the span from current to remaining[0] into pieces and leaves
+// the checkpoints after it as they are. It returns remaining unchanged when
+// the span is one commit or its ends are not on chain.
+func splitSpan(chain []plumbing.Hash, current plumbing.Hash, remaining []plumbing.Hash, pieces int) []plumbing.Hash {
+	if len(remaining) == 0 || pieces < 2 {
+		return remaining
 	}
-	return count
+	from := -1
+	if !current.IsZero() {
+		if from = chainPosition(chain, current); from < 0 {
+			return remaining
+		}
+	}
+	to := chainPosition(chain, remaining[0])
+	if to-from < 2 {
+		return remaining
+	}
+	return append(spreadCheckpoints(chain[from+1:to+1], pieces), remaining[1:]...)
+}
+
+// replanAfter plans the checkpoints for the chain after position pos, sized
+// from the bytes per commit a push just measured. maxSpan, when positive,
+// caps each span at that many commits.
+func replanAfter(chain []plumbing.Hash, pos int, bytesPerCommit, budget int64, maxSpan int) []plumbing.Hash {
+	rest := chain[pos+1:]
+	n := batchesFor(int64(len(rest))*bytesPerCommit, budget)
+	if maxSpan > 0 {
+		n = max(n, (len(rest)+maxSpan-1)/maxSpan)
+	}
+	return spreadCheckpoints(rest, n)
+}
+
+// spanLength is the number of chain commits a push from current to checkpoint
+// carried, or 0 when either end is not on chain.
+func spanLength(chain []plumbing.Hash, current, checkpoint plumbing.Hash) int {
+	from := -1
+	if !current.IsZero() {
+		if from = chainPosition(chain, current); from < 0 {
+			return 0
+		}
+	}
+	return max(chainPosition(chain, checkpoint)-from, 0)
 }
 
 // minBytesBeforeAbort is the floor below which the projection-based
@@ -1898,8 +1955,8 @@ func observedSubdivisionFactor(sentBytes, limit int64) int {
 // from, not against Checkpoints[idx-1]: on the stale-temp-ref resume path the
 // checkpoint list is re-planned from ResumeHash with startIdx 0, so idx-1 does
 // not exist and the gap would be counted from the chain root — reporting
-// "divisible" for a span subdivideToFactor just proved otherwise, on exactly
-// the resume route this all exists to serve.
+// "divisible" for a span splitSpan just proved otherwise, on exactly the
+// resume route this all exists to serve.
 //
 // A hash missing from the chain answers false, which merely keeps the error
 // retryable — the safe direction.
@@ -1918,75 +1975,6 @@ func isIndivisibleCheckpoint(batch plannedBatch, current plumbing.Hash, idx int)
 		}
 	}
 	return cpIdx-prevIdx == 1
-}
-
-// subdivideToFactor halves the remaining checkpoint ranges at least
-// once and keeps going while the result is still under targetCount.
-// Returns the input unchanged only when no further split is possible
-// (every remaining gap is already 1 commit).
-//
-// The unconditional first round matters when targetCount <=
-// len(remaining): each surviving range may still produce a pack over
-// the target limit (factor is computed from one rejected attempt, but
-// a multi-piece batch can keep over-shooting if sent_bytes ≈ limit on
-// every retry, so factor stays at 2 indefinitely). Always subdividing
-// once guarantees post-rejection retries make forward progress instead
-// of returning the caller into a hard failure.
-func subdivideToFactor(
-	chain []plumbing.Hash,
-	current plumbing.Hash,
-	remaining []plumbing.Hash,
-	targetCount int,
-) []plumbing.Hash {
-	expanded := subdivideCheckpoints(chain, current, remaining)
-	if len(expanded) <= len(remaining) {
-		// Cannot split further — every gap is already 1 commit.
-		return remaining
-	}
-	for len(expanded) < targetCount {
-		next := subdivideCheckpoints(chain, current, expanded)
-		if len(next) <= len(expanded) {
-			break
-		}
-		expanded = next
-	}
-	return expanded
-}
-
-// subdivideCheckpoints splits each remaining checkpoint range in half using
-// the full commit chain. Called when a batch push is rejected for exceeding
-// the target's body-size limit. Returns the expanded checkpoint list; if no
-// split is possible (ranges are already 1 commit), returns the input unchanged.
-func subdivideCheckpoints(chain []plumbing.Hash, current plumbing.Hash, remaining []plumbing.Hash) []plumbing.Hash {
-	chainIdx := make(map[plumbing.Hash]int, len(chain))
-	for i, h := range chain {
-		chainIdx[h] = i
-	}
-	curIdx, ok := chainIdx[current]
-	if !ok && !current.IsZero() {
-		return remaining
-	}
-	if current.IsZero() {
-		curIdx = -1
-	}
-
-	expanded := make([]plumbing.Hash, 0, len(remaining)*2)
-	prev := curIdx
-	for _, cp := range remaining {
-		cpIdx, ok := chainIdx[cp]
-		if !ok {
-			expanded = append(expanded, cp)
-			continue
-		}
-		gap := cpIdx - prev
-		if gap > 1 {
-			midIdx := prev + gap/2
-			expanded = append(expanded, chain[midIdx])
-		}
-		expanded = append(expanded, cp)
-		prev = cpIdx
-	}
-	return expanded
 }
 
 func evenCheckpoints(chain []plumbing.Hash, numBatches int) []plumbing.Hash {
