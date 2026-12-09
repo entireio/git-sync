@@ -1322,11 +1322,13 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 			}
 		}
 		repResult, err := s.executeReplicate(ctx, desiredRefs, s.target.refMap, pushPlans)
+		// A relay that landed is reported even when a refused delete fails
+		// the run.
+		result.Relay = repResult.Relay
+		result.RelayMode = repResult.RelayMode
+		result.RelayReason = repResult.RelayReason
 		switch {
 		case err == nil:
-			result.Relay = repResult.Relay
-			result.RelayMode = repResult.RelayMode
-			result.RelayReason = repResult.RelayReason
 		case s.canBatchRejectedReplicate(pushPlans, err):
 			batched, err := s.replicateBatchedAfterRejection(ctx, desiredRefs, pushPlans, err)
 			result.Relay = batched.Relay

@@ -1243,3 +1243,32 @@ func TestPushObjectsAtomicRequiresCapability(t *testing.T) {
 		t.Fatalf("got %v, want ErrAtomicPushUnsupported", err)
 	}
 }
+
+func TestIsRefRejection(t *testing.T) {
+	t.Parallel()
+
+	rejected := &RefRejectedError{Ref: "refs/heads/main", Reason: "deletion of the current branch prohibited"}
+	other := errors.New("target receive-pack: connection reset")
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "other error", err: other, want: false},
+		{name: "rejection", err: rejected, want: true},
+		{name: "wrapped rejection", err: fmt.Errorf("report-status: %w", rejected), want: true},
+		{name: "joined rejections", err: errors.Join(rejected, fmt.Errorf("report-status: %w", rejected)), want: true},
+		{name: "rejection joined with other error", err: errors.Join(rejected, other), want: false},
+		{name: "wrapped mixed join", err: fmt.Errorf("delete target refs: %w", errors.Join(rejected, other)), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsRefRejection(tt.err); got != tt.want {
+				t.Fatalf("IsRefRejection(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}

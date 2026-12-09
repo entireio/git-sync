@@ -2572,6 +2572,67 @@ func TestRun_IntegrationReplicateOverwritesDivergentBranch(t *testing.T) {
 	}
 }
 
+func TestRun_IntegrationReplicateKeepsRelayResultPastRefusedDelete(t *testing.T) {
+	sourceRepo, sourceFS := newSourceRepo(t)
+	targetRepo, _ := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+
+	sourceServer := newSmartHTTPRepoServer(t, sourceRepo)
+	targetServer := newSmartHTTPRepoServer(t, targetRepo)
+	targetServer.receivePackThinCap = true
+	defer sourceServer.Close()
+	defer targetServer.Close()
+
+	head, err := sourceRepo.Reference(plumbing.NewBranchReferenceName(testBranch), true)
+	if err != nil {
+		t.Fatalf("source head: %v", err)
+	}
+	staleRef := plumbing.NewBranchReferenceName("stale")
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(staleRef, head.Hash())); err != nil {
+		t.Fatalf("create source stale branch: %v", err)
+	}
+	if _, err := Run(context.Background(), Config{
+		Source: Endpoint{URL: sourceServer.RepoURL()},
+		Target: Endpoint{URL: targetServer.RepoURL()},
+	}); err != nil {
+		t.Fatalf("seed sync failed: %v", err)
+	}
+
+	if err := sourceRepo.Storer.RemoveReference(staleRef); err != nil {
+		t.Fatalf("remove source stale branch: %v", err)
+	}
+	makeCommits(t, sourceRepo, sourceFS, 1)
+
+	targetServer.commandHook = func(req *packp.UpdateRequests) *packp.ReportStatus {
+		report := &packp.ReportStatus{UnpackStatus: "ok"}
+		for _, cmd := range req.Commands {
+			if cmd.Name != staleRef || !cmd.New.IsZero() {
+				return nil
+			}
+			report.CommandStatuses = append(report.CommandStatuses, &packp.CommandStatus{
+				ReferenceName: cmd.Name,
+				Status:        "deletion prohibited",
+			})
+		}
+		return report
+	}
+
+	result, err := Run(context.Background(), Config{
+		Source: Endpoint{URL: sourceServer.RepoURL()},
+		Target: Endpoint{URL: targetServer.RepoURL()},
+		Mode:   modeReplicate,
+		Prune:  true,
+	})
+	var rejected *gitproto.RefRejectedError
+	if !errors.As(err, &rejected) || rejected.Ref != staleRef.String() {
+		t.Fatalf("Run() error = %v, want the refused delete of %s", err, staleRef)
+	}
+	if !result.Relay || result.RelayMode != "replicate" || result.RelayReason != "replicate-overwrite-relay" {
+		t.Fatalf("expected the relay that landed to be reported, got %+v", result)
+	}
+	assertHeadsMatch(t, sourceRepo, targetRepo, testBranch)
+}
+
 func TestRun_IntegrationReplicateBootstrapBatchesWhenConfigured(t *testing.T) {
 	// Large bootstrap-relay pushes can overwhelm targets with body-size
 	// limits (e.g. go-git-based receive-pack on raft-backed storage).
