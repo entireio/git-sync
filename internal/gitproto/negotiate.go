@@ -1,10 +1,12 @@
 package gitproto
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -153,12 +155,12 @@ func hasCommitsV2(ctx context.Context, conn Conn, caps *V2Capabilities, tip plum
 	if !caps.FetchSupports("wait-for-done") {
 		return wantCommitsV2(ctx, conn, caps, commits)
 	}
-	args := make([]string, 0, len(commits)+2)
-	args = append(args, "wait-for-done", "want "+tip.String())
-	for _, h := range commits {
-		args = append(args, "have "+h.String())
+	args := &packp.FetchArgs{
+		Wants:       []plumbing.Hash{tip},
+		Haves:       commits,
+		WaitForDone: true,
 	}
-	body, err := EncodeCommand("fetch", caps.RequestCapabilities(), args)
+	body, err := encodeV2Command("fetch", caps, args)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +168,7 @@ func hasCommitsV2(ctx context.Context, conn Conn, caps *V2Capabilities, tip plum
 	if err != nil {
 		return nil, fmt.Errorf("upload-pack: %w", err)
 	}
-	common, err := parseCommonAcksV2(NewPacketReader(reader))
+	common, err := parseCommonAcksV2(bufio.NewReader(reader))
 	_ = reader.Close()
 	return common, err
 }
@@ -174,43 +176,25 @@ func hasCommitsV2(ctx context.Context, conn Conn, caps *V2Capabilities, tip plum
 // parseCommonAcksV2 reads the acknowledgments section of a v2 fetch
 // response that sends no pack. Each "ACK <oid>" names a have the server
 // holds.
-func parseCommonAcksV2(r *PacketReader) (map[plumbing.Hash]struct{}, error) {
-	common := make(map[plumbing.Hash]struct{})
-	inSection := false
-	for {
-		kind, payload, err := r.ReadPacket()
-		if err != nil {
-			return nil, err
-		}
-		switch kind {
-		case PacketFlush, PacketResponseEnd:
-			if !inSection {
-				return nil, errors.New("fetch response has no acknowledgments")
-			}
-			return common, nil
-		case PacketDelim:
-			return nil, errors.New("server is ready to send a pack it was not asked for")
-		case PacketData:
-		}
-		line := strings.TrimSuffix(string(payload), "\n")
-		switch {
-		case strings.HasPrefix(line, "ERR "):
-			return nil, remoteError(line[4:])
-		case !inSection && line == "acknowledgments":
-			inSection = true
-		case inSection && line == "NAK":
-		case inSection && line == "ready":
-			return nil, errors.New("server is ready to send a pack it was not asked for")
-		case inSection && strings.HasPrefix(line, "ACK "):
-			h, ok := plumbing.FromHex(strings.TrimPrefix(line, "ACK "))
-			if !ok {
-				return nil, fmt.Errorf("malformed acknowledgment %q", line)
-			}
-			common[h] = struct{}{}
-		default:
-			return nil, fmt.Errorf("unexpected fetch response line %q", line)
-		}
+func parseCommonAcksV2(r io.Reader) (map[plumbing.Hash]struct{}, error) {
+	var out packp.FetchOutput
+	err := out.Decode(r)
+	// Check for ready before the error. Decode goes on past "ready" to look
+	// for the pack, and fails when it finds none.
+	if out.Packfile || (out.Acknowledgments != nil && out.Acknowledgments.Ready) {
+		return nil, errors.New("server is ready to send a pack it was not asked for")
 	}
+	if err != nil {
+		return nil, fetchResponseError(err)
+	}
+	if out.Acknowledgments == nil {
+		return nil, errors.New("fetch response has no acknowledgments")
+	}
+	common := make(map[plumbing.Hash]struct{}, len(out.Acknowledgments.ACKs))
+	for _, h := range out.Acknowledgments.ACKs {
+		common[h] = struct{}{}
+	}
+	return common, nil
 }
 
 // wantCommitsV2 wants commits while claiming to have them, so a server that

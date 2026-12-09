@@ -87,13 +87,13 @@ func (c *V2Capabilities) SortedKeys() []string {
 // client that omits it as sha1, so a sha256 server rejects every ls-refs and
 // fetch from a silent client ("mismatched object format"). Echoing what the
 // server advertised never declares a format the server lacks.
-func (c *V2Capabilities) RequestCapabilities() []string {
-	var caps []string
+func (c *V2Capabilities) RequestCapabilities() capability.List {
+	var caps capability.List
 	if agent := c.Value("agent"); agent != "" {
-		caps = append(caps, "agent="+useragent.GoGit())
+		caps.Set(capability.Agent, useragent.GoGit())
 	}
 	if format := c.ObjectFormat(); format != formatcfg.UnsetObjectFormat {
-		caps = append(caps, capability.ObjectFormat+"="+string(format))
+		caps.Set(capability.ObjectFormat, string(format))
 	}
 	return caps
 }

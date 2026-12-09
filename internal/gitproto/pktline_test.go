@@ -8,7 +8,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/format/pktline"
+	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
+
+	"entire.io/entire/git-sync/internal/useragent"
 )
 
 func TestPacketReaderHandlesSpecialPackets(t *testing.T) {
@@ -230,48 +234,33 @@ func TestDecodeV2CapabilitiesEmptyFlush(t *testing.T) {
 	}
 }
 
-func TestEncodeCommand(t *testing.T) {
-	req, err := EncodeCommand(
-		"ls-refs",
-		[]string{"agent=git-sync/test"},
-		[]string{"peel", "ref-prefix refs/heads/"},
-	)
+func TestEncodeV2Command(t *testing.T) {
+	t.Parallel()
+	caps := &V2Capabilities{Caps: map[string]string{"agent": "git/test", "object-format": "sha256"}}
+	args := &packp.FetchArgs{
+		Wants:      []plumbing.Hash{plumbing.NewHash(strings.Repeat("2", 40)), plumbing.NewHash(strings.Repeat("1", 40))},
+		Haves:      []plumbing.Hash{plumbing.NewHash(strings.Repeat("3", 40))},
+		Done:       true,
+		NoProgress: true,
+		OFSDelta:   true,
+	}
+	req, err := encodeV2Command("fetch", caps, args)
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	want := "" +
-		"0014command=ls-refs\n" +
-		"0018agent=git-sync/test\n" +
+	want := FormatPktLine("command=fetch\n") +
+		FormatPktLine("agent="+useragent.GoGit()+"\n") +
+		FormatPktLine("object-format=sha256\n") +
 		"0001" +
-		"0009peel\n" +
-		"001bref-prefix refs/heads/\n" +
+		FormatPktLine("want "+strings.Repeat("1", 40)+"\n") +
+		FormatPktLine("want "+strings.Repeat("2", 40)+"\n") +
+		FormatPktLine("have "+strings.Repeat("3", 40)+"\n") +
+		FormatPktLine("done\n") +
+		FormatPktLine("no-progress\n") +
+		FormatPktLine("ofs-delta\n") +
 		"0000"
 	if string(req) != want {
-		t.Fatalf("unexpected request:\n%s\nwant:\n%s", req, want)
-	}
-}
-
-func TestEncodeCommandNoArgs(t *testing.T) {
-	// EncodeCommand with no command args should emit command + cap args +
-	// flush, with no delimiter section.
-	req, err := EncodeCommand(
-		"ls-refs",
-		[]string{"agent=git-sync/test"},
-		nil,
-	)
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
-	want := "" +
-		"0014command=ls-refs\n" +
-		"0018agent=git-sync/test\n" +
-		"0000"
-	if string(req) != want {
-		t.Fatalf("unexpected request:\ngot:  %q\nwant: %q", string(req), want)
-	}
-	// Verify no delimiter is present in the output.
-	if bytes.Contains(req, []byte("0001")) {
-		t.Fatalf("expected no delimiter section when cmdArgs is nil, but found 0001")
+		t.Fatalf("unexpected request:\ngot:  %q\nwant: %q", req, want)
 	}
 }
 
@@ -284,62 +273,6 @@ func TestPacketReaderEOF(t *testing.T) {
 	}
 	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("expected io.EOF or io.ErrUnexpectedEOF, got %v", err)
-	}
-}
-
-func TestSkipSection(t *testing.T) {
-	tests := []struct {
-		name      string
-		input     string
-		wantErr   bool
-		remainder string
-	}{
-		{
-			name: "data packets followed by delimiter",
-			// Two data packets then a delimiter (0001), then a trailing data packet.
-			input:     "0009hello" + "0009world" + "0001" + "0008end!",
-			remainder: "0008end!",
-		},
-		{
-			name: "data packets followed by flush",
-			// Two data packets then a flush (0000).
-			input: "0009hello" + "0009world" + "0000",
-		},
-		{
-			name:    "EOF before delimiter or flush",
-			input:   "0009hello",
-			wantErr: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			buf := bytes.NewBufferString(tt.input)
-			pr := NewPacketReader(buf)
-			err := SkipSection(pr)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected error, got nil")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			// Verify that the remainder after the section is intact.
-			if tt.remainder != "" {
-				kind, payload, err := pr.ReadPacket()
-				if err != nil {
-					t.Fatalf("reading remainder: %v", err)
-				}
-				if kind != PacketData {
-					t.Fatalf("expected data packet after skip, got kind=%v", kind)
-				}
-				if string(payload) != "end!" {
-					t.Fatalf("remainder payload = %q, want %q", payload, "end!")
-				}
-			}
-		})
 	}
 }
 

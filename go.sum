@@ -21,8 +21,8 @@ github.com/go-git/go-billy/v6 v6.0.0-beta.1.0.20261201110919-ce75b4f92640 h1:2Nm
 github.com/go-git/go-billy/v6 v6.0.0-beta.1.0.20261201110919-ce75b4f92640/go.mod h1:s0g2Xs5xfDhywfpuWUlerBwX9Zcw9PKgIdhW1cBK/1U=
 github.com/go-git/go-git-fixtures/v6 v6.0.0-alpha.1.0.20261119064959-a5796c55ab4e h1:4qZ5xqI6Atmig430SbJ+IpYf+5d2cj277jnANnLwG44=
 github.com/go-git/go-git-fixtures/v6 v6.0.0-alpha.1.0.20261119064959-a5796c55ab4e/go.mod h1:DvqXlJDOI/eY7inoU6CuBwNJjwHRJEcTHsJSoT41Wzc=
-github.com/go-git/go-git/v6 v6.0.0-beta.1.0.20261201234527-892604cc673f h1:/TFh0MuXDb9VmQ7LkWzvW2Ie5XBJDum5/0igGDwzzHY=
-github.com/go-git/go-git/v6 v6.0.0-beta.1.0.20261201234527-892604cc673f/go.mod h1:U8gYDezgjxZN/TRHewlAXfwNUHGiH4GPW/kuPa/aCtg=
+github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261208153737-ee52652af92b h1:s+TPw0cOKtKlrSBzDEVus7HEIxOA7pQnHhhW1tPKSfM=
+github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261208153737-ee52652af92b/go.mod h1:RVEWiOD2flaIjLz8Nnil6ZVLs5ff8NBAFrZv6CvMun4=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/kevinburke/ssh_config v1.6.0 h1:J1FBfmuVosPHf5GRdltRLhPJtJpTlMdKTBjRgTaQBFY=
@@ -48,8 +48,8 @@ github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUm
 go.yaml.in/yaml/v3 v3.0.4/go.mod h1:DhzuOOF2ATzADvBadXxruRBLzYTpT36CKvDb3+aBEFg=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
 go.yaml.in/yaml/v3 v3.0.5/go.mod h1:HVTZu1O7/Vkt2N+BFy8Zza+lnLsABggaTM2ZpNIGuKg=
-golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=
-golang.org/x/crypto v0.59.0/go.mod h1:veDyUwATGs3c+vN3VfTbzViMGXeTBk3WyhBOkn+F/4U=
+golang.org/x/crypto v0.60.0 h1:ZZMKc4TJTB73XU6H3cfAlI5bOWTnn47DUwAop52Vv/I=
+golang.org/x/crypto v0.60.0/go.mod h1:NhOHI5RBk/SM9yMD4GtHS6kNo+dnvAWYDXffMinM6+U=
 golang.org/x/net v0.63.0 h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=
 golang.org/x/net v0.63.0/go.mod h1:15JLg3IX1bLjHK264EZQEbIpTiR/KVLuo9CTRWd0pig=
 golang.org/x/sync v0.25.0 h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=
