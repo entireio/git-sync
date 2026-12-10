@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "toolu_01SkBF3tiyym6xQTA4RJhSJx",
+  "agent_id": "ab5632db6e735aebf",
+  "subagent_type": "general-purpose",
+  "task_description": "Adversarial review: spec and tests",
+  "token_usage": {
+    "input_tokens": 116,
+    "cache_creation_tokens": 261042,
+    "cache_read_tokens": 10199302,
+    "output_tokens": 99503,
+    "api_call_count": 58
+  },
+  "started_at": "2026-12-09T15:37:32.5375+01:00",
+  "completed_at": "2026-12-10T09:50:02.072968+01:00"
+}

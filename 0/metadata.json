@@ -1,0 +1,55 @@
+{
+  "cli_version": "0.13.6",
+  "checkpoint_id": "01M9FJABPT27R52CHKTJ8TJ4VG",
+  "session_id": "8a45ee11-6c89-4280-ac7c-01a6873d1cf5",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-10T08:50:02.579527Z",
+  "branch": "nodo/ent-4675-batched-bootstrap-plan-batches-from-measured",
+  "checkpoints_count": 3,
+  "files_touched": [],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "138cef4ad6bd",
+  "checkpoint_transcript_start": 1378,
+  "transcript_lines_at_start": 1378,
+  "compact_transcript_start": 108,
+  "token_usage": {
+    "input_tokens": 42,
+    "cache_creation_tokens": 19568,
+    "cache_read_tokens": 5123750,
+    "output_tokens": 11532,
+    "api_call_count": 20
+  },
+  "session_token_usage": {
+    "input_tokens": 212,
+    "cache_creation_tokens": 588819,
+    "cache_read_tokens": 25229293,
+    "output_tokens": 212420,
+    "api_call_count": 105,
+    "subagent_tokens": {
+      "input_tokens": 182,
+      "cache_creation_tokens": 505485,
+      "cache_read_tokens": 15609259,
+      "output_tokens": 176134,
+      "api_call_count": 91
+    },
+    "subagent_tokens_complete": true
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 4
+  }
+}
