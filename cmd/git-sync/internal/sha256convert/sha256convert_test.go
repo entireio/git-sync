@@ -15,14 +15,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v6/memfs"
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
+	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	gogitstorer "github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage/filesystem"
@@ -504,6 +508,7 @@ func TestTranslator_WriteMappingFile(t *testing.T) {
 // directly. This exercises the same code path the production
 // pipeline takes.
 func TestTranslator_AmbiguousMessageRefWarning(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
 	dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
@@ -515,10 +520,7 @@ func TestTranslator_AmbiguousMessageRefWarning(t *testing.T) {
 	tr.reachable[one] = plumbing.CommitObject
 	tr.reachable[two] = plumbing.CommitObject
 
-	out, count, err := tr.rewriteMessageRefs("see commit deadbee for details\n", "commit", plumbing.ZeroHash)
-	if err != nil {
-		t.Fatalf("rewriteMessageRefs: %v", err)
-	}
+	out, count := tr.rewriteMessageRefs("see commit deadbee for details\n")
 	if count != 0 {
 		t.Errorf("ambiguous prefix should not be rewritten; got count=%d", count)
 	}
@@ -2071,5 +2073,128 @@ func TestNewTargetConn_SCPHint(t *testing.T) {
 		if got := strings.Contains(err.Error(), "./"+tt.target); got != tt.wantHint {
 			t.Errorf("newTargetConn(%q) = %v, hint shown %v, want %v", tt.target, err, got, tt.wantHint)
 		}
+	}
+}
+
+// TestTranslator_LongLinearHistory is not parallel: SetMaxStack sets a
+// limit for the whole process. The limit is far below what one stack frame
+// chain per commit would take, in the conversion and in --verify-tips.
+func TestTranslator_LongLinearHistory(t *testing.T) {
+	const commits = 200_000
+	built := memory.NewStorage()
+	srcTip := writeLinearHistory(t, built, commits)
+	want := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	wantTip := writeLinearHistory(t, want, commits)
+	// The source is packed in memory. Loose objects would cost a file
+	// each on disk, and memfs renames take time linear in its size.
+	src := filesystem.NewStorage(memfs.New(), cache.NewObjectLRUDefault())
+	packObjects(t, built, src)
+
+	defer debug.SetMaxStack(debug.SetMaxStack(16 << 20))
+	reachable, err := discoverReachable(t.Context(), src, []plumbing.Hash{srcTip}, nil)
+	if err != nil {
+		t.Fatalf("discoverReachable: %v", err)
+	}
+	dst := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	tr := mustTranslator(t, src, dst, true, reachable)
+	got, err := tr.translate(srcTip)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	if got != wantTip {
+		t.Fatalf("translated tip: got %s, want %s", got, wantTip)
+	}
+	if n := len(tr.commits); n != commits {
+		t.Errorf("translated commits: got %d, want %d", n, commits)
+	}
+	check := verifyTips(t.Context(), dst, translate.Headers{}, []tip{{Ref: "refs/heads/main", SHA1: srcTip, SHA256: got}}, nil)
+	if !check.OK {
+		t.Errorf("verify tips: %s", check.Detail)
+	}
+}
+
+func writeLinearHistory(t *testing.T, store interface {
+	NewEncodedObject() plumbing.EncodedObject
+	SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, error)
+}, commits int,
+) plumbing.Hash {
+	t.Helper()
+	tree := writeTree(t, store, nil)
+	var head plumbing.Hash
+	for range commits {
+		raw := "tree " + tree.String() + "\n"
+		if !head.IsZero() {
+			raw += "parent " + head.String() + "\n"
+		}
+		raw += "author a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\nc\n"
+		head = writeObject(t, store, func(o plumbing.EncodedObject) error {
+			o.SetType(plumbing.CommitObject)
+			o.SetSize(int64(len(raw)))
+			w, err := o.Writer()
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write([]byte(raw)); err != nil {
+				return err
+			}
+			return w.Close()
+		})
+	}
+	return head
+}
+
+func packObjects(t *testing.T, from *memory.Storage, to *filesystem.Storage) {
+	t.Helper()
+	var hashes []plumbing.Hash
+	iter, err := from.IterEncodedObjects(plumbing.AnyObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := iter.ForEach(func(o plumbing.EncodedObject) error {
+		hashes = append(hashes, o.Hash())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := to.PackfileWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packfile.NewEncoder(w, from, false).Encode(hashes, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTranslator_MissingObjectNamesReferrer(t *testing.T) {
+	t.Parallel()
+	src := filesystem.NewStorage(memfs.New(), cache.NewObjectLRUDefault())
+	tree := writeTree(t, memory.NewStorage(), nil)
+	raw := "tree " + tree.String() + "\n" +
+		"author a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\nc\n"
+	commit := writeObject(t, src, func(o plumbing.EncodedObject) error {
+		o.SetType(plumbing.CommitObject)
+		o.SetSize(int64(len(raw)))
+		w, err := o.Writer()
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte(raw)); err != nil {
+			return err
+		}
+		return w.Close()
+	})
+	reachable := map[plumbing.Hash]plumbing.ObjectType{commit: plumbing.CommitObject, tree: plumbing.TreeObject}
+	tr := mustTranslator(t, src, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)), false, reachable)
+
+	_, err := tr.translate(commit)
+	var oe *translate.ObjectError
+	if !errors.As(err, &oe) || oe.Hash != commit {
+		t.Fatalf("translate: got %v, want an error naming commit %s", err, commit)
+	}
+	if !errors.Is(err, plumbing.ErrObjectNotFound) {
+		t.Errorf("translate: got %v, want it to wrap %v", err, plumbing.ErrObjectNotFound)
 	}
 }

@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1282,7 +1283,7 @@ type translator struct {
 	// ctx is checked at the top of every translate() call so a Ctrl-C
 	// during a million-object conversion is responsive. It is the same
 	// context passed to Run() and is not stored to outlive its caller.
-	ctx context.Context //nolint:containedctx // translate() is recursive and not directly called by Run; threading ctx through every signature is noisier than a single field used for cancellation only.
+	ctx context.Context //nolint:containedctx // a single field used for cancellation only is less noisy than threading ctx through every signature.
 	src *filesystem.Storage
 	// dst is the SHA256-configured target store. Each translated object
 	// is built with dst.NewEncodedObject (which binds it to the target's
@@ -1298,11 +1299,11 @@ type translator struct {
 	// the translation DFS in topological order.
 	reachable map[plumbing.Hash]plumbing.ObjectType
 	mapping   map[plumbing.Hash]plumbing.Hash
-	// inProgress detects cycles in the translation DFS. Real Git
-	// histories cannot form cycles (the parent/tree/tag-target edges
-	// are a DAG by construction, and SHA1 message-reference cycles are
-	// cryptographically infeasible), but a defensive guard turns
-	// surprising input into a clear error instead of a stack overflow.
+	// inProgress holds the objects on translate's stack whose
+	// references are still being converted. Meeting one again is a
+	// cycle. Parent, tree and tag-target edges cannot form one, but an
+	// abbreviated message reference can. The guard turns that into a
+	// clear error instead of an endless walk.
 	inProgress map[plumbing.Hash]struct{}
 	// commits records every translated commit's old SHA1, in DFS order,
 	// for use by writeOriginNotes. We track separately rather than walking
@@ -1465,51 +1466,66 @@ func discoverReachable(ctx context.Context, src storer.Storer, roots []plumbing.
 	return reachable, nil
 }
 
-// translate is intentionally recursive. Unlike discoverReachable's
-// purely-structural DFS, translate's edges are dynamic: tree entries,
-// commit parents, tag targets, *and* message-reference edges resolved
-// against the partial mapping built so far. Converting that to an
-// explicit work stack would require an "after-children" callback per
-// object type and is easy to get subtly wrong (re-encoding before all
-// referenced hashes are placed silently corrupts the message rewrite).
+// translate converts sha1 and every object it references, message
+// references included, and returns the SHA256 hash of sha1's conversion.
 //
-// Recursion depth is bounded by the longest dependency chain in the
-// source DAG — in practice the longest commit-parent chain, since
-// trees and tags add at most one frame each. Linux kernel history is
-// O(70k) commits along its deepest single-parent path; Go's growable
-// stacks comfortably absorb that (~tens of MiB). Cycle detection above
-// turns any unexpected graph shape into a clear error rather than a
-// stack-overflow crash.
+// It walks the references in post order with an explicit stack and not by
+// recursion. An object is converted only once every object it references
+// has a mapping, so a rewritten message names objects that are already
+// converted. Recursion takes stack frames for each parent, so a linear
+// history of a few hundred thousand commits could exhaust the Go stack.
 func (t *translator) translate(sha1 plumbing.Hash) (plumbing.Hash, error) {
-	// Cheap per-object cancellation check so Ctrl-C during a long
-	// conversion (kernel-scale: ~10M objects) returns promptly rather
-	// than running the whole DFS to completion.
-	if err := t.ctx.Err(); err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("translate %s: %w", sha1, err)
+	stack := []plumbing.Hash{sha1}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		// Cheap per-object cancellation check so Ctrl-C during a long
+		// conversion (kernel-scale: ~10M objects) returns promptly rather
+		// than running the whole walk to completion.
+		if err := t.ctx.Err(); err != nil {
+			clear(t.inProgress)
+			return plumbing.ZeroHash, fmt.Errorf("translate %s: %w", cur, err)
+		}
+		if _, ok := t.mapping[cur]; ok {
+			stack = stack[:len(stack)-1]
+			delete(t.inProgress, cur)
+			continue
+		}
+		missing, err := t.translateObject(cur)
+		if err != nil {
+			clear(t.inProgress)
+			return plumbing.ZeroHash, err
+		}
+		if len(missing) == 0 {
+			stack = stack[:len(stack)-1]
+			delete(t.inProgress, cur)
+			continue
+		}
+		t.inProgress[cur] = struct{}{}
+		for i := len(missing) - 1; i >= 0; i-- {
+			if _, busy := t.inProgress[missing[i]]; busy {
+				// Parent, tree and tag-target edges form a DAG, and a
+				// full-hash message reference cannot close a cycle. An
+				// abbreviated one can, so surface it instead of looping.
+				clear(t.inProgress)
+				return plumbing.ZeroHash, fmt.Errorf("translation cycle detected at %s", missing[i])
+			}
+			stack = append(stack, missing[i])
+		}
 	}
-	if newH, ok := t.mapping[sha1]; ok {
-		return newH, nil
-	}
-	if _, busy := t.inProgress[sha1]; busy {
-		// Real Git histories cannot form cycles via parent, tree, or
-		// tag-target edges (those are a DAG by construction), and
-		// SHA1 message-reference cycles are cryptographically
-		// infeasible (each commit's hash depends on its content,
-		// including any hash it embeds). A trip here would mean an
-		// unexpected graph shape; surface it instead of overflowing
-		// the stack.
-		return plumbing.ZeroHash, fmt.Errorf("translation cycle detected at %s", sha1)
-	}
-	t.inProgress[sha1] = struct{}{}
-	defer delete(t.inProgress, sha1)
+	return t.mapping[sha1], nil
+}
 
+// translateObject converts sha1 when every object it references has a
+// mapping. Otherwise it stores nothing and returns the references still to
+// convert, in the order the object names them.
+func (t *translator) translateObject(sha1 plumbing.Hash) ([]plumbing.Hash, error) {
 	obj, err := t.src.EncodedObject(plumbing.AnyObject, sha1)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("lookup %s: %w", sha1, err)
+		return nil, fmt.Errorf("lookup %s: %w", sha1, err)
 	}
 	switch obj.Type() { //nolint:exhaustive // OFSDelta/REFDelta/AnyObject/InvalidObject cannot reach a resolved storage.
 	case plumbing.BlobObject:
-		return t.translateBlob(sha1, obj)
+		return nil, t.translateBlob(sha1, obj)
 	case plumbing.TreeObject:
 		return t.translateTree(sha1, obj)
 	case plumbing.CommitObject:
@@ -1517,133 +1533,190 @@ func (t *translator) translate(sha1 plumbing.Hash) (plumbing.Hash, error) {
 	case plumbing.TagObject:
 		return t.translateTag(sha1, obj)
 	default:
-		return plumbing.ZeroHash, fmt.Errorf("unexpected object type %v for %s", obj.Type(), sha1)
+		return nil, fmt.Errorf("unexpected object type %v for %s", obj.Type(), sha1)
 	}
 }
 
-func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
+func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObject) error {
 	body, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("blob %s: %w", sha1, err)
+		return fmt.Errorf("blob %s: %w", sha1, err)
 	}
 	newHash, err := t.storeBlob(body)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("blob store: %w", err)
+		return fmt.Errorf("blob store: %w", err)
 	}
 	t.mapping[sha1] = newHash
 	t.blobs.Add(1)
-	return newHash, nil
+	return nil
 }
 
-// mapOID maps an object ID embedded in an object being translated. Gitlinks
-// never reach it: discoverReachable refuses them before anything is written.
+// mapOID returns the MapFunc for one object being translated. It maps an
+// embedded object ID that already has a mapping, and adds one that does not
+// to missing. Gitlinks never reach it: discoverReachable refuses them
+// before anything is written.
 //
 // Every tree entry, parent and tag target is in t.reachable, since
 // discoverReachable followed them. A translated commit header is not
 // followed, by git or by discoverReachable, so an object it names may lie
 // outside the converted history. Nothing would keep such an object alive
 // on the target, and garbage collection could delete it, so it is refused.
-func (t *translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
-	if gitlink {
-		return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
+func (t *translator) mapOID(missing *[]plumbing.Hash) translate.MapFunc {
+	return func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+		if gitlink {
+			return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
+		}
+		if _, ok := t.reachable[oid]; !ok {
+			return plumbing.ZeroHash, fmt.Errorf("%s is not reachable from a converted ref, so nothing would keep it on the target", oid)
+		}
+		if newHash, ok := t.mapping[oid]; ok {
+			return newHash, nil
+		}
+		// A missing object fails here, so the error names the object
+		// that references it.
+		if err := t.src.HasEncodedObject(oid); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("lookup %s: %w", oid, err)
+		}
+		*missing = append(*missing, oid)
+		return plumbing.ZeroHash, nil
 	}
-	if _, ok := t.reachable[oid]; !ok {
-		return plumbing.ZeroHash, fmt.Errorf("%s is not reachable from a converted ref, so nothing would keep it on the target", oid)
-	}
-	return t.translate(oid)
 }
 
 // translateTree, translateCommit and translateTag convert an object as
 // git's object-file-convert.c does (see package translate), so signatures
-// are kept and the result converts back to the original SHA1 object.
-func (t *translator) translateTree(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
+// are kept and the result converts back to the original SHA1 object. Each
+// returns the references still to convert instead when there are any.
+func (t *translator) translateTree(sha1 plumbing.Hash, src plumbing.EncodedObject) ([]plumbing.Hash, error) {
 	raw, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("tree %s: %w", sha1, err)
+		return nil, fmt.Errorf("tree %s: %w", sha1, err)
 	}
-	content, err := translate.ConvertTree(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID)
+	var missing []plumbing.Hash
+	content, err := translate.ConvertTree(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID(&missing))
 	if err != nil {
-		return plumbing.ZeroHash, translate.NewObjectError(plumbing.TreeObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+		return nil, translate.NewObjectError(plumbing.TreeObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+	}
+	if len(missing) > 0 {
+		return missing, nil
 	}
 	newHash, err := t.storeRaw(plumbing.TreeObject, content)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store tree %s: %w", sha1, err)
+		return nil, fmt.Errorf("store tree %s: %w", sha1, err)
 	}
 	t.mapping[sha1] = newHash
 	t.trees.Add(1)
-	return newHash, nil
+	return nil, nil
 }
 
-func (t *translator) translateCommit(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
+func (t *translator) translateCommit(sha1 plumbing.Hash, src plumbing.EncodedObject) ([]plumbing.Hash, error) {
 	raw, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("commit %s: %w", sha1, err)
+		return nil, fmt.Errorf("commit %s: %w", sha1, err)
 	}
-	content, err := translate.ConvertCommit(raw, formatcfg.SHA1, formatcfg.SHA256, t.headers, t.mapOID)
+	var missing []plumbing.Hash
+	content, err := translate.ConvertCommit(raw, formatcfg.SHA1, formatcfg.SHA256, t.headers, t.mapOID(&missing))
 	if err != nil {
-		return plumbing.ZeroHash, translate.NewObjectError(plumbing.CommitObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+		return nil, translate.NewObjectError(plumbing.CommitObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
 	}
-	if content, err = t.rewriteMessage(content, "commit", sha1); err != nil {
-		return plumbing.ZeroHash, err
+	if missing = append(missing, t.unmappedMessageRefs(content, "commit")...); len(missing) > 0 {
+		return missing, nil
 	}
+	content = t.rewriteMessage(content, "commit")
 	newHash, err := t.storeRaw(plumbing.CommitObject, content)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store commit %s: %w", sha1, err)
+		return nil, fmt.Errorf("store commit %s: %w", sha1, err)
 	}
 	t.mapping[sha1] = newHash
 	t.commits = append(t.commits, sha1)
 	t.commitsCount.Add(1)
-	return newHash, nil
+	return nil, nil
 }
 
-func (t *translator) translateTag(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
+func (t *translator) translateTag(sha1 plumbing.Hash, src plumbing.EncodedObject) ([]plumbing.Hash, error) {
 	raw, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("tag %s: %w", sha1, err)
+		return nil, fmt.Errorf("tag %s: %w", sha1, err)
 	}
-	content, err := translate.ConvertTag(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID)
+	var missing []plumbing.Hash
+	content, err := translate.ConvertTag(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID(&missing))
 	if err != nil {
-		return plumbing.ZeroHash, translate.NewObjectError(plumbing.TagObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+		return nil, translate.NewObjectError(plumbing.TagObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
 	}
-	if content, err = t.rewriteMessage(content, "tag", sha1); err != nil {
-		return plumbing.ZeroHash, err
+	if missing = append(missing, t.unmappedMessageRefs(content, "tag")...); len(missing) > 0 {
+		return missing, nil
 	}
+	content = t.rewriteMessage(content, "tag")
 	newHash, err := t.storeRaw(plumbing.TagObject, content)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store tag %s: %w", sha1, err)
+		return nil, fmt.Errorf("store tag %s: %w", sha1, err)
 	}
 	t.mapping[sha1] = newHash
 	t.tags.Add(1)
-	return newHash, nil
+	return nil, nil
+}
+
+// messageSpan returns the bounds of the message the opt-in rewrite reads
+// in a converted commit or tag. A tag's body signature is left out. ok is
+// false when the object has no message.
+func messageSpan(content []byte, kind string) (lo, hi int, ok bool) {
+	eoh := bytes.Index(content, []byte("\n\n"))
+	if eoh < 0 {
+		return 0, 0, false
+	}
+	lo, hi = eoh+2, len(content)
+	if kind == "tag" {
+		hi = lo + translate.SignatureStart(content[lo:])
+	}
+	return lo, hi, true
+}
+
+// unmappedMessageRefs returns the commits and tags that the message of a
+// converted commit or tag names uniquely and that have no mapping yet. The
+// rewrite substitutes their SHA256 hashes, so they must be converted
+// first. That ordering lets a cross-branch reference (a cherry-pick, or a
+// revert of a sibling branch) resolve regardless of which branch ref
+// iteration processed first.
+func (t *translator) unmappedMessageRefs(content []byte, kind string) []plumbing.Hash {
+	if !t.rewriteMessages {
+		return nil
+	}
+	lo, hi, ok := messageSpan(content, kind)
+	if !ok {
+		return nil
+	}
+	var refs []plumbing.Hash
+	for _, tok := range hashPattern.FindAllString(string(content[lo:hi]), -1) {
+		h, result := t.resolveMessageRef(tok)
+		if result != matchUnique {
+			continue
+		}
+		if _, mapped := t.mapping[h]; mapped || slices.Contains(refs, h) {
+			continue
+		}
+		refs = append(refs, h)
+	}
+	return refs
 }
 
 // rewriteMessage applies the opt-in message rewrite to a converted commit
 // or tag. A tag's body signature is left out of the rewrite.
-func (t *translator) rewriteMessage(content []byte, kind string, sha1 plumbing.Hash) ([]byte, error) {
+func (t *translator) rewriteMessage(content []byte, kind string) []byte {
 	if !t.rewriteMessages {
-		return content, nil
+		return content
 	}
-	eoh := bytes.Index(content, []byte("\n\n"))
-	if eoh < 0 {
-		return content, nil
+	lo, hi, ok := messageSpan(content, kind)
+	if !ok {
+		return content
 	}
-	body := content[eoh+2:]
-	end := len(body)
-	if kind == "tag" {
-		end = translate.SignatureStart(body)
-	}
-	rewritten, n, err := t.rewriteMessageRefs(string(body[:end]), kind, sha1)
-	if err != nil {
-		return nil, err
-	}
+	rewritten, n := t.rewriteMessageRefs(string(content[lo:hi]))
 	if n == 0 {
-		return content, nil
+		return content
 	}
 	t.messageRewrites += n
-	out := make([]byte, 0, len(content)+len(rewritten)-end)
-	out = append(out, content[:eoh+2]...)
+	out := make([]byte, 0, len(content)+len(rewritten)-(hi-lo))
+	out = append(out, content[:lo]...)
 	out = append(out, rewritten...)
-	return append(out, body[end:]...), nil
+	return append(out, content[hi:]...)
 }
 
 func readObject(obj plumbing.EncodedObject) ([]byte, error) {
@@ -1739,20 +1812,15 @@ const (
 	matchAmbiguous
 )
 
-// rewriteMessageRefs resolves the SHA1 hash references in a commit or tag
-// message and rewrites the unique in-scope ones to their full SHA256 hex,
-// in a single regex pass over msg. It first translates every referenced
-// object — adding it as an edge in the translation DFS so t.mapping holds
-// the object by the time we substitute. That ordering is what lets a
-// cross-branch reference (a cherry-pick, or a revert of a sibling branch)
-// resolve regardless of which branch ref iteration processed first; it is
-// the subtlest invariant in this file, which is why both translateCommit
-// and translateTag funnel through here instead of copying it.
+// rewriteMessageRefs rewrites the unique in-scope SHA1 hash references in
+// a commit or tag message to their full SHA256 hex, in a single regex pass
+// over msg. translate converts every object a message names uniquely
+// before the object holding the message, so t.mapping holds them here.
 //
-// kind ("commit"/"tag") and sha1 only frame a translate error. Returns the
-// rewritten message and the number of substitutions made. Ambiguous
-// prefixes are left in place and recorded in t.ambiguousMessageRefs so the
-// caller can surface a warning at the end of the run.
+// Returns the rewritten message and the number of substitutions made.
+// Ambiguous prefixes are left in place and recorded in
+// t.ambiguousMessageRefs so the caller can surface a warning at the end of
+// the run.
 //
 // Uniqueness is decided against t.reachable rather than t.mapping so that
 // abbreviated prefixes get the same verdict during translation as they
@@ -1764,52 +1832,27 @@ const (
 // to ~100k commits; slower past that. If this ever matters, build a
 // sorted-prefix index over reachable SHA1 hex strings once and binary
 // search.
-func (t *translator) rewriteMessageRefs(msg, kind string, sha1 plumbing.Hash) (string, int, error) {
+func (t *translator) rewriteMessageRefs(msg string) (string, int) {
 	spans := hashPattern.FindAllStringIndex(msg, -1)
 	if len(spans) == 0 {
-		return msg, 0, nil
+		return msg, 0
 	}
-	// Resolve every match once (resolveMessageRef is memoized), recording
-	// the unique in-scope refs to translate before any substitution.
-	type resolvedMatch struct {
-		lo, hi int
-		hash   plumbing.Hash
-		result matchResult
-	}
-	matches := make([]resolvedMatch, 0, len(spans))
-	seen := make(map[plumbing.Hash]struct{})
-	var refs []plumbing.Hash
-	for _, s := range spans {
-		hash, result := t.resolveMessageRef(msg[s[0]:s[1]])
-		matches = append(matches, resolvedMatch{lo: s[0], hi: s[1], hash: hash, result: result})
-		if result == matchUnique {
-			if _, dup := seen[hash]; !dup {
-				seen[hash] = struct{}{}
-				refs = append(refs, hash)
-			}
-		}
-	}
-	for _, ref := range refs {
-		if _, err := t.translate(ref); err != nil {
-			return "", 0, fmt.Errorf("%s %s message ref %s: %w", kind, sha1, ref, err)
-		}
-	}
-	// Rebuild msg, substituting each unique ref now present in the mapping.
 	var b strings.Builder
 	b.Grow(len(msg))
 	prev, count := 0, 0
-	for _, m := range matches {
-		b.WriteString(msg[prev:m.lo])
-		tok := msg[m.lo:m.hi]
-		switch m.result {
+	for _, s := range spans {
+		b.WriteString(msg[prev:s[0]])
+		tok := msg[s[0]:s[1]]
+		hash, result := t.resolveMessageRef(tok)
+		switch result {
 		case matchUnique:
-			if newHash, ok := t.mapping[m.hash]; ok {
+			if newHash, ok := t.mapping[hash]; ok {
 				b.WriteString(newHash.String())
 				count++
 			} else {
-				// reachable says this SHA1 is in scope but the DFS hasn't
-				// placed it. Shouldn't happen — we translated every ref
-				// above — so leave the original hex if it somehow does.
+				// translate maps every unique ref before the message that
+				// names it. Leave the original hex if one is somehow
+				// missing.
 				b.WriteString(tok)
 			}
 		case matchAmbiguous:
@@ -1818,10 +1861,10 @@ func (t *translator) rewriteMessageRefs(msg, kind string, sha1 plumbing.Hash) (s
 		case matchNone:
 			b.WriteString(tok)
 		}
-		prev = m.hi
+		prev = s[1]
 	}
 	b.WriteString(msg[prev:])
-	return b.String(), count, nil
+	return b.String(), count
 }
 
 // resolveCacheEntry holds a memoized (Hash, matchResult) pair from
