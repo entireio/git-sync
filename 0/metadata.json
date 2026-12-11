@@ -46,6 +46,40 @@
       "shell_stdin": 0
     }
   },
+  "skill_events_version": 1,
+  "skill_events": [
+    {
+      "id": "claude-skill-toolu_01QiTCmRKJYH4URpuFF84rfF",
+      "event_type": "tool_invocation",
+      "skill": {
+        "name": "entire:address-findings"
+      },
+      "source": {
+        "agent": "claude-code",
+        "signal": "skill_tool_use",
+        "confidence": "explicit"
+      },
+      "turn_id": "211e3c127cde",
+      "transcript_anchor": {
+        "unit": "line",
+        "start": 974,
+        "end": 975,
+        "entry_ids": [
+          "46828afa-e59d-43a0-84d3-c3118f51176c"
+        ],
+        "tool_use_id": "toolu_01QiTCmRKJYH4URpuFF84rfF"
+      },
+      "native": {
+        "tool_name": "Skill",
+        "tool_use_id": "toolu_01QiTCmRKJYH4URpuFF84rfF"
+      },
+      "collapse": {
+        "target": "tool_pair",
+        "label": "Skill: entire:address-findings",
+        "default_collapsed": true
+      }
+    }
+  ],
   "session_metrics": {
     "turn_count": 7
   }
