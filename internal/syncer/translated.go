@@ -167,7 +167,7 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 
 	seed := make(map[plumbing.Hash]plumbing.Hash)
 	if !originNotes.IsZero() {
-		converted, _, err := translate.ReadHashNotes(sourceStore, originNotes)
+		converted, _, err := translate.ReadHashNotes(sourceStore, originNotes, formatcfg.SHA256, formatcfg.SHA1)
 		if err != nil {
 			return Result{}, fmt.Errorf("read %s: %w", sourceOriginNotesRef, err)
 		}
@@ -760,7 +760,7 @@ func (s *syncSession) readTargetNotes(ctx context.Context, tip plumbing.Hash) (m
 	if err := service.FetchToStore(ctx, store, s.target.conn, desired, nil); err != nil {
 		return nil, nil, fmt.Errorf("fetch target %s: %w", targetOriginNotesRef, err)
 	}
-	values, entries, err := translate.ReadHashNotes(store, tip)
+	values, entries, err := translate.ReadHashNotes(store, tip, formatcfg.SHA1, formatcfg.SHA256)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read target %s: %w", targetOriginNotesRef, err)
 	}
