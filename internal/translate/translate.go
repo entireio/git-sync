@@ -409,9 +409,9 @@ func mapHexLine(line []byte, prefix string, hexSize int, mapOID MapFunc) (plumbi
 	if len(hex) != hexSize {
 		return plumbing.ZeroHash, fmt.Errorf("bad %s in commit", name)
 	}
-	oid, ok := plumbing.FromHex(string(hex))
-	if !ok {
-		return plumbing.ZeroHash, fmt.Errorf("bad %s in commit", name)
+	oid, err := parseLowerHex(hex)
+	if err != nil {
+		return plumbing.ZeroHash, fmt.Errorf("bad %s in commit: %w", name, err)
 	}
 	mapped, err := mapOID(oid, false)
 	if err != nil {
@@ -428,9 +428,26 @@ func TagObject(raw []byte, f formatcfg.ObjectFormat) (plumbing.Hash, error) {
 	if entryLen >= len(raw) || !bytes.HasPrefix(raw, []byte("object ")) || raw[entryLen] != '\n' {
 		return plumbing.ZeroHash, errors.New("bogus tag object")
 	}
-	oid, ok := plumbing.FromHex(string(raw[len("object "):entryLen]))
+	oid, err := parseLowerHex(raw[len("object "):entryLen])
+	if err != nil {
+		return plumbing.ZeroHash, fmt.Errorf("bad tag object ID: %w", err)
+	}
+	return oid, nil
+}
+
+// parseLowerHex parses a hex object ID and refuses one with an uppercase
+// digit. git accepts uppercase there, but its conversion writes the
+// mapped ID in lowercase. Converting such an object back then yields a
+// different object, so the two IDs would not name one object.
+func parseLowerHex(hex []byte) (plumbing.Hash, error) {
+	for _, c := range hex {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return plumbing.ZeroHash, fmt.Errorf("object ID %q is not lowercase hex", hex)
+		}
+	}
+	oid, ok := plumbing.FromHex(string(hex))
 	if !ok {
-		return plumbing.ZeroHash, errors.New("bad tag object ID")
+		return plumbing.ZeroHash, fmt.Errorf("object ID %q is not lowercase hex", hex)
 	}
 	return oid, nil
 }
