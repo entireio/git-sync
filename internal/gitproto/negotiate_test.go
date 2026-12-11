@@ -1,6 +1,7 @@
 package gitproto
 
 import (
+	"crypto/sha1"
 	"fmt"
 	"io"
 	"maps"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -282,4 +284,48 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return string(out)
+}
+
+// Without wait-for-done, HasCommits wants the commits it checks and offers
+// them as haves. A want missing from the haves would bring its history
+// along, so every request offers all its wants and stays within MaxHaves.
+func TestHasCommits_WantFallbackBatchesWithinMaxHaves(t *testing.T) {
+	t.Parallel()
+	header := []byte("PACK\x00\x00\x00\x02\x00\x00\x00\x00")
+	sum := sha1.Sum(header)
+	emptyPack := string(header) + string(sum[:])
+	conn := &roundConn{t: t, respond: func(int, []string) string {
+		return pkt("packfile\n") + pkt("\x01"+emptyPack) + "0000"
+	}}
+	service := &RefService{Protocol: "v2", V2Caps: testV2Caps}
+	commits := testHashes(2*MaxHaves+88, 0)
+
+	got, err := service.HasCommits(t.Context(), conn, testHashes(1, 10000), commits)
+	if err != nil {
+		t.Fatalf("HasCommits: %v", err)
+	}
+	if len(got) != len(commits) {
+		t.Fatalf("held %d commits, want %d", len(got), len(commits))
+	}
+
+	var offered []plumbing.Hash
+	for i, lines := range conn.requests {
+		var wants []plumbing.Hash
+		for _, line := range lines {
+			if hex, ok := strings.CutPrefix(line, "want "); ok {
+				wants = append(wants, plumbing.NewHash(hex))
+			}
+		}
+		haves := havesOf(lines)
+		if len(haves) > MaxHaves {
+			t.Errorf("request %d offers %d haves, want at most %d", i+1, len(haves), MaxHaves)
+		}
+		if !slices.Equal(SortedUniqueHashes(wants), SortedUniqueHashes(haves)) {
+			t.Errorf("request %d wants %d commits but offers %d of them as haves", i+1, len(wants), len(haves))
+		}
+		offered = append(offered, haves...)
+	}
+	if len(offered) != len(commits) || !slices.Equal(SortedUniqueHashes(offered), SortedUniqueHashes(commits)) {
+		t.Fatalf("offered %d commits across %d requests, want each of the %d once", len(offered), len(conn.requests), len(commits))
+	}
 }
