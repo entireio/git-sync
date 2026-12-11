@@ -16,6 +16,8 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/storage/memory"
+
+	"entire.io/entire/git-sync/internal/syncertest"
 )
 
 // TestTranslate_MatchesGitCompatObjectFormat checks the translator against
@@ -112,7 +114,7 @@ func requireCompatGit(t *testing.T) {
 	t.Helper()
 	for _, bin := range []string{"git", "ssh-keygen"} {
 		if _, err := exec.LookPath(bin); err != nil {
-			t.Skipf("%s not available: %v", bin, err)
+			syncertest.SkipOrFailInCI(t, "%s not available: %v", bin, err)
 		}
 	}
 	dir := t.TempDir()
@@ -123,7 +125,7 @@ func requireCompatGit(t *testing.T) {
 	cmd.Dir = dir
 	cmd.Env = isolatedGitEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Skipf("git does not support extensions.compatObjectFormat: %v\n%s", err, out)
+		syncertest.SkipOrFailInCI(t, "git does not support extensions.compatObjectFormat: %v\n%s", err, out)
 	}
 }
 

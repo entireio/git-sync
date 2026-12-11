@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v6/plumbing"
+
+	"entire.io/entire/git-sync/internal/syncertest"
 )
 
 // TestRun_RefusesSubmodule converts a repository whose only submodule sits
@@ -20,7 +22,7 @@ func TestRun_RefusesSubmodule(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()

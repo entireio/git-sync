@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	gitsync "entire.io/entire/git-sync"
+	"entire.io/entire/git-sync/internal/syncertest"
 )
 
 // TestBackSync_NoteWithoutCommit has the target keep a note for a commit it
@@ -21,7 +22,7 @@ func TestBackSync_NoteWithoutCommit(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	const token = "back-sync-token"

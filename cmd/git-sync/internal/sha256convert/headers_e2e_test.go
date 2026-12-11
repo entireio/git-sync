@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	gitsync "entire.io/entire/git-sync"
+	"entire.io/entire/git-sync/internal/syncertest"
 	"entire.io/entire/git-sync/internal/translate"
 )
 
@@ -23,7 +24,7 @@ func TestRun_CommitHeaders(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	const token = "back-sync-token"
