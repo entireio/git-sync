@@ -283,7 +283,9 @@ func ConvertTree(raw []byte, from, _ formatcfg.ObjectFormat, mapOID MapFunc) ([]
 		if !ok {
 			return nil, errors.New("failed to decode tree entry")
 		}
-		mapped, err := mapOID(oid, mode == 0o160000)
+		// The type bits alone mark a gitlink. git reads 160644 as a
+		// gitlink too, and fsck reports it as badFilemode.
+		mapped, err := mapOID(oid, mode&0o170000 == 0o160000)
 		if err != nil {
 			return nil, mapError(err, "failed to map tree entry for %s", oid)
 		}
@@ -325,6 +327,13 @@ func decodeTreeEntry(p []byte, hashSize int) (uint32, int, error) {
 func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, headers Headers, mapOID MapFunc) ([]byte, error) {
 	out := make([]byte, 0, len(raw)+len(raw)/8)
 	hexSize := from.HexSize()
+	// git fsck requires one tree line first and parent lines right after
+	// it (missingTree, missingAuthor, missingCommitter). Converting an
+	// object that breaks this order is refused.
+	if !bytes.HasPrefix(raw, []byte("tree ")) {
+		return nil, errors.New("bad tree in commit: the first header must be tree")
+	}
+	pastParents := false
 	p := raw
 	for len(p) > 0 && p[0] != '\n' {
 		eol := bytes.IndexByte(p, '\n')
@@ -332,6 +341,15 @@ func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, headers Headers,
 			return nil, errors.New("bad line in commit")
 		}
 		line := p[:eol]
+		isTree := bytes.HasPrefix(line, []byte("tree "))
+		isParent := bytes.HasPrefix(line, []byte("parent "))
+		switch {
+		case isTree && len(out) > 0:
+			return nil, errors.New("bad tree in commit: more than one tree line")
+		case isParent && pastParents:
+			return nil, errors.New("bad parent in commit: parent after a header other than tree or parent")
+		}
+		pastParents = pastParents || (!isTree && !isParent)
 		switch {
 		case len(line) > 5 && bytes.HasPrefix(line, []byte("tree ")):
 			mapped, err := mapHexLine(line, "tree ", hexSize, mapOID)
