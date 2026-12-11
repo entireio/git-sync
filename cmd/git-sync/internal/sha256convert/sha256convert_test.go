@@ -28,6 +28,7 @@ import (
 	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/storage/memory"
 
+	gitsync "entire.io/entire/git-sync"
 	"entire.io/entire/git-sync/internal/gitproto"
 	"entire.io/entire/git-sync/internal/planner"
 	"entire.io/entire/git-sync/internal/translate"
@@ -2070,6 +2071,43 @@ func TestNewTargetConn_SCPHint(t *testing.T) {
 		}
 		if got := strings.Contains(err.Error(), "./"+tt.target); got != tt.wantHint {
 			t.Errorf("newTargetConn(%q) = %v, hint shown %v, want %v", tt.target, err, got, tt.wantHint)
+		}
+	}
+}
+
+func TestRun_GitHTTPBackend_RefusesSHA256Source(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skipf("set %s=1 to run the convert-sha256 git-http-backend integration test", gitHTTPBackendEnv)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git binary not available: %v", err)
+	}
+
+	root := t.TempDir()
+	srcBare := filepath.Join(root, "source.git")
+	worktree := filepath.Join(root, "work")
+	dstDir := filepath.Join(root, "target.git")
+	mustGit(t, root, "init", "--bare", "--object-format=sha256", srcBare)
+	mustGit(t, root, "init", "--object-format=sha256", "-b", "main", worktree)
+	mustGit(t, worktree, "config", "user.name", "convert-sha256 test")
+	mustGit(t, worktree, "config", "user.email", "test@example.com")
+	mustWrite(t, filepath.Join(worktree, "README"), "hello\n")
+	mustGit(t, worktree, "add", "README")
+	mustGit(t, worktree, "commit", "-m", "initial")
+	mustGit(t, worktree, "push", srcBare, "HEAD:refs/heads/main")
+
+	srv := newCGIBackend(t, gitBin, root)
+	defer srv.Close()
+
+	for _, mode := range []gitsync.ProtocolMode{gitsync.ProtocolV1, gitsync.ProtocolV2} {
+		_, err = Run(t.Context(), Request{SourceURL: srv.URL + "/source.git", TargetDir: dstDir, ProtocolMode: mode, Out: io.Discard})
+		if err == nil || !strings.Contains(err.Error(), "source repository uses sha256 objects") {
+			t.Fatalf("convert a SHA256 source over %s: got %v, want a refusal naming sha256", mode, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dstDir, "objects")); !os.IsNotExist(statErr) {
+			t.Errorf("target %s holds a repository after the refusal over %s", dstDir, mode)
 		}
 	}
 }
