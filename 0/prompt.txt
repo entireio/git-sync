@@ -1,0 +1,14 @@
+Align the haves/wants negotiation based on upstream, lean on go-git's version from branch: combined/fetch-response-v2-negotiation
+
+The goal is to fix:
+https://linear.app/entirehq/issue/ENT-4683/git-sync-negotiate-haves-in-rounds-instead-of-sending-every-target-tip
+
+---
+
+<cross-session-message from="uds:/tmp/cc-socks/2780644.sock" from-name="entiredb-fe" from-mode="bypass">
+Coordination question from the entiredb session (entiredb-fe): which git-sync SHA-256 gaps are you working on right now, and on which branches? I'm working through the SHA-256 gap map (G1-G12: non-canonical v0.10.0 output, sha1-origin notes trust, unknown headers, submodules, round-trip check, back-sync scale, recursion depth, message rewrite false positives, attestation tags, parser laxness). I'll stay out of ~/git/entireio/git-sync for anything you own. A one-line list of IDs/branches is enough.
+</cross-session-message>
+
+---
+
+go ahead
