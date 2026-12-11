@@ -403,3 +403,35 @@ func TestAddTargetNoteSeeds(t *testing.T) {
 		t.Errorf("fromTarget: got %v, want only %s", fromTarget, translated)
 	}
 }
+
+func TestCheckRecordedHeaders(t *testing.T) {
+	t.Parallel()
+
+	store := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	tree := storeTree(t, store)
+	title := "git-sync convert-sha256: SHA1 origin notes\n"
+	recorded := storeCommit(t, store, tree, title+translate.Headers{Copy: []string{"x-review"}}.Trailers())
+	unrecorded := storeCommit(t, store, tree, title)
+
+	for _, tc := range []struct {
+		name    string
+		notes   plumbing.Hash
+		headers translate.Headers
+		wantErr bool
+	}{
+		{"same lists", recorded, translate.Headers{Copy: []string{"x-review", "change-id"}}, false},
+		{"missing copy", recorded, translate.Headers{}, true},
+		{"copy translated instead", recorded, translate.Headers{Translate: []string{"x-review"}}, true},
+		{"extra header", recorded, translate.Headers{Copy: []string{"x-review", "x-other"}}, true},
+		{"nothing recorded", unrecorded, translate.Headers{Copy: []string{"x-review"}}, false},
+		{"notes tree tip", tree, translate.Headers{Copy: []string{"x-review"}}, false},
+	} {
+		err := checkRecordedHeaders(store, tc.notes, tc.headers)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: got %v, want error %v", tc.name, err, tc.wantErr)
+		}
+		if err != nil && !strings.Contains(err.Error(), "--copy-commit-header x-review") {
+			t.Errorf("%s: error %q does not name the recorded lists", tc.name, err)
+		}
+	}
+}
