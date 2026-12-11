@@ -6,7 +6,7 @@ toolchain go1.27.4
 
 require (
 	github.com/go-git/go-billy/v6 v6.0.0-beta.1.0.20261201110919-ce75b4f92640
-	github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261210162129-23eaff9222fc
+	github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261211115134-8c59b6798c4f
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/term v0.48.0

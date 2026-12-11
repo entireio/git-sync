@@ -21,8 +21,8 @@ github.com/go-git/go-billy/v6 v6.0.0-beta.1.0.20261201110919-ce75b4f92640 h1:2Nm
 github.com/go-git/go-billy/v6 v6.0.0-beta.1.0.20261201110919-ce75b4f92640/go.mod h1:s0g2Xs5xfDhywfpuWUlerBwX9Zcw9PKgIdhW1cBK/1U=
 github.com/go-git/go-git-fixtures/v6 v6.0.0-alpha.1.0.20261119064959-a5796c55ab4e h1:4qZ5xqI6Atmig430SbJ+IpYf+5d2cj277jnANnLwG44=
 github.com/go-git/go-git-fixtures/v6 v6.0.0-alpha.1.0.20261119064959-a5796c55ab4e/go.mod h1:DvqXlJDOI/eY7inoU6CuBwNJjwHRJEcTHsJSoT41Wzc=
-github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261210162129-23eaff9222fc h1:rrndncK6yWOFxt/3DQa0RAYO0yZIXKXwj1qMcOaZ19c=
-github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261210162129-23eaff9222fc/go.mod h1:RVEWiOD2flaIjLz8Nnil6ZVLs5ff8NBAFrZv6CvMun4=
+github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261211115134-8c59b6798c4f h1:kjvK1FFXfkEba+DLhy4ZEJoVrdhcjnUmKAGm7wjLJfk=
+github.com/go-git/go-git/v6 v6.0.0-beta.2.0.20261211115134-8c59b6798c4f/go.mod h1:RVEWiOD2flaIjLz8Nnil6ZVLs5ff8NBAFrZv6CvMun4=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
 github.com/kevinburke/ssh_config v1.6.0 h1:J1FBfmuVosPHf5GRdltRLhPJtJpTlMdKTBjRgTaQBFY=
