@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	defaultTargetMaxPackBytes = 512 * 1024 * 1024
+	// DefaultTargetMaxPackBytes is the initial budget for automatic batching.
+	DefaultTargetMaxPackBytes = 512 * 1024 * 1024
 	relayModeBootstrap        = "bootstrap"
 )
 
@@ -53,9 +54,12 @@ type Params struct {
 	// Empty if unknown. When set, batched bootstrap plans this branch first and
 	// uses its commit-graph reachability as a cutoff for subsequent branches.
 	SourceHeadTarget plumbing.ReferenceName
-	MaxPackBytes     int64
-	TargetMaxPack    int64
-	Verbose          bool
+	// OneShotLimit bounds speculative transfer before switching to batches.
+	// It is only set for sources that can serve checkpoint packs.
+	OneShotLimit  int64
+	MaxPackBytes  int64
+	TargetMaxPack int64
+	Verbose       bool
 	// Logger is the -v log: the CLI's human-readable stderr stream. Nil when
 	// verbose is off.
 	Logger *slog.Logger
@@ -342,7 +346,13 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	if err != nil {
 		return result, fmt.Errorf("fetch source pack: %w", err)
 	}
-	packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
+	var probe *limitWatcher
+	if p.OneShotLimit > 0 && planning.BranchesTotal > 0 && (p.MaxPackBytes <= 0 || p.OneShotLimit < p.MaxPackBytes) {
+		probe = &limitWatcher{ReadCloser: gitproto.LimitPackReader(packReader, p.OneShotLimit)}
+		packReader = probe
+	} else {
+		packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
+	}
 	packReader = gitproto.CloseOnce(packReader)
 
 	p.log(ctx, "bootstrap pushing refs to target", "ref_count", len(plans))
@@ -357,7 +367,10 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 		// request can land creates before a later one fails. Those are
 		// progress whatever happens next.
 		p.progressAppliedCreates(cmds)
-		if !batchAfterPushError(ctx, &p, pushErr) {
+		if probe != nil && probe.hit.Load() && ctx.Err() == nil {
+			p.TargetMaxPack = p.OneShotLimit
+			p.log(ctx, "bootstrap single pack exceeded local probe budget", "limit_bytes", p.OneShotLimit)
+		} else if !batchAfterPushError(ctx, &p, pushErr) {
 			return result, fmt.Errorf("push target refs: %w", actionableTargetPushError(p, pushErr))
 		}
 		return executeBatched(ctx, p, plans, result)
@@ -535,13 +548,8 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 	// the target's own ref listing once every branch has had its cutover.
 	var pending []pendingMarker
 
-	// calibratedBytesPerObject tracks the per-object byte estimate
-	// updated from observed rejected pushes. Starts at the static
-	// default (which under-counts blob-heavy repos) and ratchets up as
-	// 413s reveal that the real bytes/object are much higher than 750.
-	// Used in checkPackSizeAndSubdivide so subsequent sub-pack fetches
-	// are pre-emptively split when the calibrated estimate exceeds
-	// p.TargetMaxPack — saving an entire ~limit-sized wasted upload.
+	// A rejected prefix is a conservative estimate until the next complete
+	// pack gives us an actual measurement.
 	calibratedBytesPerObject := int64(estimatedBytesPerObject)
 
 	// selfImposedBudget tracks the byte ceiling we use for mid-stream
@@ -1076,21 +1084,19 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				"branch", batch.Plan.TargetRef.String(),
 				"batch", idx+1,
 				"batch_total", len(batch.Checkpoints))
+			previous := current
 			current = checkpoint
 			pushedCheckpoints = append(pushedCheckpoints, checkpoint)
 			result.BatchCount++
 			p.progress(ProgressTempRefAdvanced, batch.TempRef, checkpoint)
 
-			// Recombine: subdivision is a one-way ratchet, so the fine
-			// granularity needed for one heavy commit sticks around for
-			// the rest of the chain even when the deltas afterward are
-			// tiny. Aim for the next pack to be roughly half the target
-			// limit by dropping enough checkpoints that the span doubles
-			// approximately log2(target/2 / sent) times. If we
-			// overshoot, the abort-early + subdivision path re-splits.
-			// Leave at least the final checkpoint after idx (it carries
-			// the SourceHash cutover), so the cap is len-idx-2.
-			if dropCount := recombineDropCount(sentBytes, p.TargetMaxPack, len(batch.Checkpoints)-idx-2); dropCount > 0 {
+			// Only first-parent spans guarantee that a later checkpoint
+			// includes every skipped commit. Keep the existing plan for
+			// topological walks and independently limited source reads.
+			if p.Strategy != "topo" && fetchLimit <= 0 && sentBytes > 0 && totalObjects > 0 {
+				calibratedBytesPerObject = max(1, sentBytes/totalObjects)
+				batch.Checkpoints = planNextSpan(batch.chain, batch.Checkpoints, idx, previous, sentBytes, selfImposedBudget)
+			} else if dropCount := recombineDropCount(sentBytes, p.TargetMaxPack, len(batch.Checkpoints)-idx-2); dropCount > 0 {
 				dropped := batch.Checkpoints[idx+1]
 				batch.Checkpoints = append(batch.Checkpoints[:idx+1], batch.Checkpoints[idx+1+dropCount:]...)
 				p.log(ctx, "bootstrap batch recombining after small push",
@@ -1713,6 +1719,37 @@ func chainPosition(chain []plumbing.Hash, hash plumbing.Hash) int {
 	return -1
 }
 
+// planNextSpan retains the completed prefix, one measured span and the
+// branch tip. A subdivision may expand that span again on the next push.
+// Keeping just one prediction avoids allocating the entire remaining plan
+// every time a small checkpoint lands.
+func planNextSpan(chain, checkpoints []plumbing.Hash, idx int, previous plumbing.Hash, sent, budget int64) []plumbing.Hash {
+	if idx+1 >= len(checkpoints) || sent <= 0 || budget <= 0 {
+		return checkpoints
+	}
+	start := -1
+	if !previous.IsZero() {
+		start = chainPosition(chain, previous)
+		if start < 0 {
+			return checkpoints
+		}
+	}
+	pos := chainPosition(chain, checkpoints[idx])
+	if pos <= start || pos >= len(chain)-1 {
+		return checkpoints
+	}
+	// Leave room for variation in the next span. Cap growth following a
+	// tiny outlier to avoid repeatedly fetching a large rejected pack.
+	bytesPerCommit := max(1, sent/int64(pos-start))
+	count := min(int64(pos-start)*8, max(1, budget/4*3/bytesPerCommit))
+	next := pos + int(min(count, int64(len(chain)-1-pos)))
+	plan := checkpoints[:idx+1]
+	if next < len(chain)-1 {
+		plan = append(plan, chain[next])
+	}
+	return append(plan, chain[len(chain)-1])
+}
+
 // recombineDropCount picks how many of the upcoming checkpoints to
 // drop after a small successful push. Each dropped checkpoint roughly
 // doubles the span of the next pack — so doubling sentBytes until
@@ -2058,7 +2095,7 @@ func autoTargetMaxPackBytes(p Params, err error) (int64, bool) {
 	if p.SourceService == nil || !p.SourceService.SupportsBootstrapBatch() {
 		return 0, false
 	}
-	limit := int64(defaultTargetMaxPackBytes)
+	limit := int64(DefaultTargetMaxPackBytes)
 	if targetLimit := targetBodyLimit(err); targetLimit > 0 {
 		derived := targetLimit / 2
 		if derived <= 0 {

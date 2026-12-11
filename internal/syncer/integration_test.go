@@ -2780,44 +2780,63 @@ func TestRun_IntegrationReplicateBatchesMissingRefsAfterTargetBodyLimit(t *testi
 // those creates delivered, so the update pack must offer that branch as a
 // have, or it re-sends the branch's history and hits the limit again.
 func TestRun_IntegrationReplicateRejectedPackUpdateUsesCreatedRefs(t *testing.T) {
-	sourceRepo, sourceFS := newSourceRepo(t)
-	makeCommits(t, sourceRepo, sourceFS, 2)
-	trunkRef := plumbing.NewBranchReferenceName(testBranch)
+	for _, tc := range []struct {
+		name       string
+		threshold  int
+		wantReason string
+	}{
+		{"rejected relay", 0, planner.ReasonReplicatePackRejected},
+		{"direct batches", 1, planner.ReasonReplicateBatch},
+		{"below threshold", 2, planner.ReasonReplicatePackRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sourceRepo, sourceFS := newSourceRepo(t)
+			makeCommits(t, sourceRepo, sourceFS, 2)
+			trunkRef := plumbing.NewBranchReferenceName(testBranch)
 
-	targetRepo, err := git.Init(memory.NewStorage())
-	if err != nil {
-		t.Fatalf("init target repo: %v", err)
-	}
-	if err := copyRefsAndObjects(sourceRepo.Storer, targetRepo.Storer, []plumbing.ReferenceName{trunkRef}); err != nil {
-		t.Fatalf("copy trunk to target: %v", err)
-	}
+			targetRepo, err := git.Init(memory.NewStorage())
+			if err != nil {
+				t.Fatalf("init target repo: %v", err)
+			}
+			if err := copyRefsAndObjects(sourceRepo.Storer, targetRepo.Storer, []plumbing.ReferenceName{trunkRef}); err != nil {
+				t.Fatalf("copy trunk to target: %v", err)
+			}
 
-	makeLargeCommits(t, sourceRepo, sourceFS, 4, 100_000)
-	featureRef := plumbing.NewBranchReferenceName("feature")
-	syncertest.SetRefAtBranch(t, sourceRepo, featureRef, testBranch)
-	makeCommits(t, sourceRepo, sourceFS, 1)
+			if tc.wantReason == planner.ReasonReplicateBatch {
+				syncertest.SetRefAtBranch(t, targetRepo, plumbing.NewBranchReferenceName("feature/old"), testBranch)
+			}
+			makeLargeCommits(t, sourceRepo, sourceFS, 4, 100_000)
+			featureRef := plumbing.NewBranchReferenceName("feature")
+			syncertest.SetRefAtBranch(t, sourceRepo, featureRef, testBranch)
+			makeCommits(t, sourceRepo, sourceFS, 1)
 
-	sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
-	targetServer := newSmartHTTPRepoServer(t, targetRepo)
-	targetServer.receivePackBodyLimit = 300_000
-	defer sourceServer.Close()
-	defer targetServer.Close()
+			sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+			targetServer := newSmartHTTPRepoServer(t, targetRepo)
+			targetServer.receivePackBodyLimit = 300_000
+			defer sourceServer.Close()
+			defer targetServer.Close()
 
-	result, err := Run(context.Background(), Config{
-		Source:       Endpoint{URL: sourceServer.RepoURL()},
-		Target:       Endpoint{URL: targetServer.RepoURL()},
-		Mode:         modeReplicate,
-		Prune:        true,
-		ProtocolMode: protocolModeAuto,
-	})
-	if err != nil {
-		t.Fatalf("replicate after target body limit failed: %v", err)
+			result, err := Run(context.Background(), Config{
+				Source:                  Endpoint{URL: sourceServer.RepoURL()},
+				Target:                  Endpoint{URL: targetServer.RepoURL()},
+				Mode:                    modeReplicate,
+				Prune:                   true,
+				BootstrapBatchThreshold: tc.threshold,
+				ProtocolMode:            protocolModeAuto,
+			})
+			if err != nil {
+				t.Fatalf("replicate after target body limit failed: %v", err)
+			}
+			if result.RelayReason != tc.wantReason || result.Pushed != 2 {
+				t.Fatalf("expected the batched create and the update, got %+v", result)
+			}
+			assertHeadsMatch(t, sourceRepo, targetRepo, testBranch)
+			assertHeadsMatch(t, sourceRepo, targetRepo, "feature")
+			if _, err := targetRepo.Reference(plumbing.NewBranchReferenceName("feature/old"), false); !errors.Is(err, plumbing.ErrReferenceNotFound) {
+				t.Fatalf("stale ref survived prune: %v", err)
+			}
+		})
 	}
-	if result.RelayReason != planner.ReasonReplicatePackRejected || result.Pushed != 2 {
-		t.Fatalf("expected the batched create and the update, got %+v", result)
-	}
-	assertHeadsMatch(t, sourceRepo, targetRepo, testBranch)
-	assertHeadsMatch(t, sourceRepo, targetRepo, "feature")
 }
 
 // TestRun_IntegrationReplicateRejectedPackCreateMovedConcurrently covers a

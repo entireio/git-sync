@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -218,13 +219,15 @@ func splitGroup(members []plannedBatch, parts int) [][]plannedBatch {
 type limitWatcher struct {
 	io.ReadCloser
 
-	hit bool
+	hit atomic.Bool
 }
 
 func (w *limitWatcher) Read(b []byte) (int, error) {
 	n, err := w.ReadCloser.Read(b)
 	if errors.Is(err, gitproto.ErrSourcePackTooLarge) {
-		w.hit = true
+		w.hit.Store(true)
+		// Never forward the tail of an over-budget pack to receive-pack.
+		n = 0
 	}
 	return n, err //nolint:wrapcheck // passes the reader's own error through, io.EOF included
 }
@@ -298,7 +301,7 @@ func pushBranchGroup(ctx context.Context, p Params, members []plannedBatch, st g
 		if pushErr != nil {
 			var parts int
 			switch {
-			case watcher.hit:
+			case watcher.hit.Load():
 				// A source-side limit says nothing about the target.
 				parts = 2
 			case observer.Aborted() || isBatchableTargetPushError(pushErr):
@@ -315,7 +318,7 @@ func pushBranchGroup(ctx context.Context, p Params, members []plannedBatch, st g
 				"pending", len(pending),
 				"sent_bytes", observer.Bytes(),
 				"aborted_early", observer.Aborted(),
-				"source_limit_hit", watcher.hit,
+				"source_limit_hit", watcher.hit.Load(),
 				"budget_bytes", *st.budget,
 				"parts", parts,
 				"error", sanitize.Line(pushErr.Error()))

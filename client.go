@@ -30,6 +30,13 @@ type Options struct {
 	// and the batching margin for these uploads only. Non-positive disables the
 	// fallback. This is local policy, not evidence of the target's capacity.
 	BootstrapFallbackMaxPackBytes int64
+	// BootstrapBatchThreshold opts Replicate into checkpointed transfer when
+	// at least this many desired refs are missing or a live bootstrap marker
+	// remains. On empty targets below that threshold, a speculative branch
+	// pack switches to batching after 512 MiB. Non-positive keeps the
+	// existing preflight and fallback behavior.
+	// Requires a protocol v2 source with fetch filtering.
+	BootstrapBatchThreshold int
 	// OnProgress, when non-nil, is called each time a bootstrap landed
 	// something on the target: a checkpoint advanced a temp ref, or a ref was
 	// created. It is the signal a caller uses to tell a slow bootstrap from a
@@ -60,6 +67,7 @@ type Client struct {
 	auth                          AuthProvider
 	bootstrapLogger               *slog.Logger
 	bootstrapFallbackMaxPackBytes int64
+	bootstrapBatchThreshold       int
 	onProgress                    func(ProgressEvent)
 }
 
@@ -68,6 +76,7 @@ func New(opts Options) *Client {
 	return &Client{
 		httpClient: opts.HTTPClient, auth: opts.Auth, bootstrapLogger: opts.BootstrapLogger,
 		bootstrapFallbackMaxPackBytes: opts.BootstrapFallbackMaxPackBytes,
+		bootstrapBatchThreshold:       opts.BootstrapBatchThreshold,
 		onProgress:                    opts.OnProgress,
 	}
 }
@@ -210,6 +219,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest, dryRun bo
 		Target:                        syncerEndpoint(req.Target, targetAuth),
 		BootstrapLogger:               c.bootstrapLogger,
 		BootstrapFallbackMaxPackBytes: c.bootstrapFallbackMaxPackBytes,
+		BootstrapBatchThreshold:       c.bootstrapBatchThreshold,
 		OnProgress:                    syncerProgress(c.onProgress),
 		HTTPClient:                    c.httpClient,
 		Branches:                      append([]string(nil), req.Scope.Branches...),
