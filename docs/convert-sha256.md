@@ -125,7 +125,9 @@ external systems such as issue trackers or deploy manifests.
 
 **`--rewrite-messages`** replaces 7-to-40-character hex runs in commit and
 tag messages with the full SHA256 hash when the run uniquely matches a
-commit or tag in the converted set, across branches. Ambiguous prefixes are
+commit or tag in the converted set, across branches. A run shorter than 40
+characters must hold a letter a to f, so issue numbers and dates stay as
+written. Ambiguous prefixes are
 left alone and reported on stderr and in `--json`'s
 `ambiguousMessageRefs`. Off by default, because a rewritten object no
 longer converts back to its SHA1 original and its signatures stop
