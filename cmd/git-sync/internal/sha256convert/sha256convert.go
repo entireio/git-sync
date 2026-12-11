@@ -694,7 +694,7 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 
 	if req.SignMode == SignModeTips {
 		signing := st.beginQuiet("Signing branch tips")
-		signed, err := signBranchTips(ctx, targetDir, req.SignKey, redactedSourceURL, desired, func(tag string) {
+		signed, err := signBranchTips(ctx, targetDir, req.SignKey, redactedSourceURL, desired, tr.lastNotesCommit, func(tag string) {
 			st.note("signing " + tag)
 		})
 		// signBranchTips returns the tags it had already created
@@ -816,9 +816,12 @@ func run(ctx context.Context, req Request, st *status) (Result, error) {
 // interactively. A failure short-circuits the run; tags signed before
 // the failure stay in the target repo.
 //
+// notesCommit is the refs/notes/sha1-origin commit this run wrote, or zero
+// when it wrote none.
+//
 // announce is called with each tag's ref name before it is signed, so a
 // passphrase prompt can be told apart from the next.
-func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef, announce func(tag string)) ([]string, error) {
+func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef, notesCommit plumbing.Hash, announce func(tag string)) ([]string, error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return nil, fmt.Errorf("git binary required to sign: %w", err)
@@ -839,10 +842,7 @@ func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, d
 		shortName := plumbing.ReferenceName(refName).Short()
 		tagName := strings.TrimPrefix(attestationTagPrefix, "refs/tags/") + shortName
 
-		msg := fmt.Sprintf(
-			"SHA1 → SHA256 conversion attestation for %s.\n\n"+
-				"Source: %s\nProduced by git-sync convert-sha256.\n",
-			refName, sourceURL)
+		msg := attestationMessage(refName, sourceURL, desired[plumbing.ReferenceName(refName)].SourceHash, notesCommit)
 		args := []string{"-C", targetDir, "tag", "-s", "-m", msg}
 		if signKey != "" {
 			args = append(args, "-u", signKey)
@@ -867,6 +867,22 @@ func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, d
 		signed = append(signed, "refs/tags/"+tagName)
 	}
 	return signed, nil
+}
+
+// attestationMessage is the message of the attestation tag for refName.
+// The tag signs the SHA256 tip it points at. The message adds the SHA1
+// commit that tip was converted from, and the notes commit that maps the
+// whole history back to SHA1, so the signature covers both.
+func attestationMessage(refName, sourceURL string, sourceTip, notesCommit plumbing.Hash) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "SHA1 → SHA256 conversion attestation for %s.\n\n", refName)
+	fmt.Fprintf(&b, "Source: %s\n", sourceURL)
+	fmt.Fprintf(&b, "Source commit: %s\n", sourceTip)
+	if !notesCommit.IsZero() {
+		fmt.Fprintf(&b, "Origin notes: %s\n", notesCommit)
+	}
+	b.WriteString("Produced by git-sync convert-sha256.\n")
+	return b.String()
 }
 
 // runChecks performs lightweight verification of the converted repo.
