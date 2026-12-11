@@ -272,12 +272,14 @@ func TestTranslator_RewritesCrossBranchReferences(t *testing.T) {
 	// cB has no parent in common with cA — they are siblings under
 	// no ancestor, exactly the case where ancestor-only inline
 	// rewriting would have failed.
+	// cA's first eight digits are all decimal, which couldBeHash leaves
+	// alone. The first ten hold a letter.
 	cAHex := cA.String()
 	cB := writeObject(t, srcRepo.Storer, (&object.Commit{
 		Author:    sig,
 		Committer: sig,
 		Message: fmt.Sprintf("branch B tip\n\nCherry-picked from %s\nsee short %s\n",
-			cAHex, cAHex[:8]),
+			cAHex, cAHex[:10]),
 		TreeHash: treeB,
 	}).Encode)
 
@@ -2070,6 +2072,54 @@ func TestNewTargetConn_SCPHint(t *testing.T) {
 		}
 		if got := strings.Contains(err.Error(), "./"+tt.target); got != tt.wantHint {
 			t.Errorf("newTargetConn(%q) = %v, hint shown %v, want %v", tt.target, err, got, tt.wantHint)
+		}
+	}
+}
+
+func TestRewriteMessageRefs_IgnoresDecimalNumbers(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
+	dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
+	reachable := map[plumbing.Hash]plumbing.ObjectType{
+		plumbing.NewHash("1234567890123456789012345678901234567890"): plumbing.CommitObject,
+		plumbing.NewHash("7654321abcdef0123456789abcdef0123456789a"): plumbing.CommitObject,
+	}
+	tr, err := newTranslator(t.Context(), srcRepo.Storer, dstRepo.Storer, true, reachable)
+	if err != nil {
+		t.Fatalf("newTranslator: %v", err)
+	}
+
+	for _, msg := range []string{
+		"Fixes issue 1234567\n",
+		"Released on 20240101, build 12345678\n",
+		"Ticket 7654321 and 1234567890\n",
+	} {
+		got, n, err := tr.rewriteMessageRefs(msg, "commit", plumbing.ZeroHash)
+		if err != nil {
+			t.Fatalf("rewriteMessageRefs(%q): %v", msg, err)
+		}
+		if got != msg || n != 0 {
+			t.Errorf("rewriteMessageRefs(%q) = %q with %d rewrites, want it unchanged", msg, got, n)
+		}
+	}
+}
+
+func TestCouldBeHash(t *testing.T) {
+	t.Parallel()
+
+	for tok, want := range map[string]bool{
+		"1234567":  false,
+		"20240101": false,
+		"1234567a": true,
+		"abcdef0":  true,
+		"ABCDEF0":  true,
+		"1234567890123456789012345678901234567890": true,
+		"123456789012345678901234567890123456789":  false,
+	} {
+		if got := couldBeHash(tok); got != want {
+			t.Errorf("couldBeHash(%q) = %v, want %v", tok, got, want)
 		}
 	}
 }

@@ -1720,11 +1720,19 @@ func (t *translator) storeRaw(typ plumbing.ObjectType, content []byte) (plumbing
 // so messages that paste an uppercase or mixed-case hash (e.g. from
 // some commit graph viewers) still resolve — the lookup canonicalizes
 // to lowercase before checking the reachable set. We only rewrite a
-// match if the prefix uniquely identifies a commit or tag in the
-// reachable set, so false positives on incidental hex strings are
-// essentially impossible (a random hex would have to collide with a
-// real source SHA1).
+// match if couldBeHash accepts it and the prefix uniquely identifies a
+// commit or tag in the reachable set.
 var hashPattern = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
+
+// couldBeHash reports whether a hashPattern match is worth resolving. A
+// run of decimal digits shorter than a full SHA1 is far more often an
+// issue number, a date or a build number than an abbreviated hash. With
+// a million commits, a 7-digit number is the prefix of a commit about
+// once in 270 numbers, and every such hit would be rewritten. An
+// abbreviated hash with no letter a to f is left as written.
+func couldBeHash(tok string) bool {
+	return len(tok) == 40 || strings.ContainsAny(tok, "abcdefABCDEF")
+}
 
 // matchResult is the 3-state outcome of resolving a hex prefix in a
 // commit/tag message against the reachable set. We distinguish
@@ -1780,6 +1788,9 @@ func (t *translator) rewriteMessageRefs(msg, kind string, sha1 plumbing.Hash) (s
 	seen := make(map[plumbing.Hash]struct{})
 	var refs []plumbing.Hash
 	for _, s := range spans {
+		if !couldBeHash(msg[s[0]:s[1]]) {
+			continue
+		}
 		hash, result := t.resolveMessageRef(msg[s[0]:s[1]])
 		matches = append(matches, resolvedMatch{lo: s[0], hi: s[1], hash: hash, result: result})
 		if result == matchUnique {
