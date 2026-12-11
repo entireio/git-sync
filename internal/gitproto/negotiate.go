@@ -198,18 +198,20 @@ func parseCommonAcksV2(r io.Reader) (map[plumbing.Hash]struct{}, error) {
 }
 
 // wantCommitsV2 wants commits while claiming to have them, so a server that
-// holds them all sends an empty pack.
+// holds them all sends an empty pack. It asks in batches of at most MaxHaves.
+// A fetch offers no more haves than that, and a want left out of the haves
+// would bring its whole history along.
 func wantCommitsV2(ctx context.Context, conn Conn, caps *V2Capabilities, commits []plumbing.Hash) (map[plumbing.Hash]struct{}, error) {
-	desired := make(map[plumbing.ReferenceName]DesiredRef, len(commits))
-	haves := make(map[plumbing.ReferenceName]plumbing.Hash, len(commits))
-	for _, h := range commits {
-		name := plumbing.ReferenceName("refs/git-sync/check/" + h.String())
-		desired[name] = DesiredRef{SourceRef: name, TargetRef: name, SourceHash: h}
-		haves[name] = h
-	}
 	store := memory.NewStorage(memory.WithObjectFormat(caps.ObjectFormat()))
-	if err := fetchToStoreV2(ctx, store, conn, caps, desired, haves, false); err != nil {
-		return nil, fmt.Errorf("upload-pack refused %d commit(s), or does not hold them: %w", len(commits), err)
+	for batch := range slices.Chunk(commits, MaxHaves) {
+		desired := make(map[plumbing.ReferenceName]DesiredRef, len(batch))
+		for _, h := range batch {
+			name := plumbing.ReferenceName("refs/git-sync/check/" + h.String())
+			desired[name] = DesiredRef{SourceRef: name, TargetRef: name, SourceHash: h}
+		}
+		if err := fetchToStoreV2(ctx, store, conn, caps, desired, batch, false); err != nil {
+			return nil, fmt.Errorf("upload-pack refused %d commit(s), or does not hold them: %w", len(batch), err)
+		}
 	}
 	common := make(map[plumbing.Hash]struct{}, len(commits))
 	for _, h := range commits {

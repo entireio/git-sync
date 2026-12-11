@@ -252,12 +252,12 @@ func TestEncodeV2Command(t *testing.T) {
 		FormatPktLine("agent="+useragent.GoGit()+"\n") +
 		FormatPktLine("object-format=sha256\n") +
 		"0001" +
-		FormatPktLine("want "+strings.Repeat("1", 40)+"\n") +
-		FormatPktLine("want "+strings.Repeat("2", 40)+"\n") +
-		FormatPktLine("have "+strings.Repeat("3", 40)+"\n") +
-		FormatPktLine("done\n") +
 		FormatPktLine("no-progress\n") +
 		FormatPktLine("ofs-delta\n") +
+		FormatPktLine("want "+strings.Repeat("2", 40)+"\n") +
+		FormatPktLine("want "+strings.Repeat("1", 40)+"\n") +
+		FormatPktLine("have "+strings.Repeat("3", 40)+"\n") +
+		FormatPktLine("done\n") +
 		"0000"
 	if string(req) != want {
 		t.Fatalf("unexpected request:\ngot:  %q\nwant: %q", req, want)

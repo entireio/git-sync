@@ -133,6 +133,66 @@ func (c *SSHConn) PostRPCStreamBody(ctx context.Context, service string, body io
 	}, nil
 }
 
+// openUploadPackV2 starts one upload-pack for every fetch command of a
+// protocol v2 negotiation. A v2 upload-pack waits for the next command after
+// each response, so the rounds share one ssh connection.
+func (c *SSHConn) openUploadPackV2(ctx context.Context) (*sshV2Session, error) {
+	cmd, stderr, err := c.startRPC(ctx, "git-upload-pack", GitProtocolV2)
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := discardSSHAdvertisement(cmd.Stdout)
+	if err != nil || ctx.Err() != nil {
+		_ = cmd.Stdin.Close()
+		_ = cmd.Stdout.Close()
+		waitErr := cmd.wait()
+		if ctx.Err() != nil {
+			return nil, errors.Join(ctx.Err(), stderr.wrap(err), waitErr)
+		}
+		return nil, fmt.Errorf("git-upload-pack advertisement: %w", errors.Join(stderr.wrap(err), waitErr))
+	}
+	return &sshV2Session{ctx: ctx, cmd: cmd, stdout: stdout, stderr: stderr}, nil
+}
+
+// sshV2Session is one upload-pack over ssh that serves several v2 commands.
+type sshV2Session struct {
+	ctx    context.Context
+	cmd    *sshCommand
+	stdout io.ReadCloser
+	stderr *sshCommandError
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// command writes body and returns the session's output, where the response
+// follows. The output is not an io.Closer, as it stays open for the next
+// command. upload-pack reads a whole command before it answers, so the write
+// cannot block on a response nobody reads.
+func (s *sshV2Session) command(_ context.Context, body []byte) (io.Reader, error) {
+	if _, err := s.cmd.Stdin.Write(body); err != nil {
+		return nil, fmt.Errorf("write upload-pack command: %w", s.stderr.wrap(err))
+	}
+	return struct{ io.Reader }{s.stdout}, nil
+}
+
+// Close ends upload-pack. Closing its input makes it exit once it has
+// written what it was asked for. Whatever it still writes is read, up to a
+// bound, so that ssh does not die on a broken pipe after a complete fetch.
+func (s *sshV2Session) Close() error {
+	s.closeOnce.Do(func() {
+		stdinErr := s.cmd.Stdin.Close()
+		//nolint:errcheck // a read error here also surfaces from Close or wait
+		_, _ = io.CopyN(io.Discard, s.stdout, maxTrailingResponseBytes)
+		stdoutErr := s.stdout.Close()
+		s.closeErr = errors.Join(stdinErr, stdoutErr, s.stderr.wrap(s.cmd.wait()))
+		if s.ctx.Err() != nil {
+			s.closeErr = errors.Join(s.ctx.Err(), s.closeErr)
+		}
+	})
+	return s.closeErr
+}
+
 func (c *SSHConn) startRPC(ctx context.Context, service string, gitProtocol string) (*sshCommand, *sshCommandError, error) {
 	args, err := sshInvocationArgs(c.EndpointURL, service, gitProtocol)
 	if err != nil {

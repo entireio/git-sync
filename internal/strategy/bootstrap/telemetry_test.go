@@ -57,7 +57,7 @@ func newTelemetryHarness(t *testing.T) *telemetryHarness {
 			}
 			return sent, nil
 		},
-		fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+		fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 			return packWithObjects(1), nil
 		},
 	}
@@ -226,7 +226,7 @@ func TestExecuteOneShotReportsBranchCountOnly(t *testing.T) {
 	var events []ProgressEvent
 	result, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},

@@ -132,7 +132,7 @@ func TestExecuteSettlesObservationWhenPusherDoesNotClose(t *testing.T) {
 	if !ok {
 		t.Fatal("expected fixture source")
 	}
-	source.fetchPack = func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+	source.fetchPack = func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 	p.SourceService = source

@@ -244,7 +244,7 @@ func pushBranchGroup(ctx context.Context, p Params, members []plannedBatch, st g
 	cmds := convert.PlansToPushCommands(plans, false)
 
 	desired := convert.DesiredRefsForPlans(p.DesiredRefs, plans)
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.CopyRefHashMap(st.completedRefs))
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(st.completedRefs, planner.PlannedHaveRefs(plans)))
 	switch {
 	case errors.Is(err, git.NoErrAlreadyUpToDate):
 		// Earlier pushes already delivered every object; only the refs are new.

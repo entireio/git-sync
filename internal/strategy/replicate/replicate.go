@@ -18,7 +18,7 @@ import (
 type Params struct {
 	SourceConn    gitproto.Conn
 	SourceService interface {
-		FetchPack(ctx context.Context, conn gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
+		FetchPack(ctx context.Context, conn gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error)
 	}
 	TargetPusher interface {
 		PushPack(ctx context.Context, cmds []gitproto.PushCommand, pack io.ReadCloser) error
@@ -88,7 +88,7 @@ func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan
 		return nil
 	}
 	desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, p.TargetRefs)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(updatePlans)))
 	if err != nil {
 		return fmt.Errorf("fetch source pack: %w", err)
 	}
