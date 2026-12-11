@@ -1,0 +1,12 @@
+<pasted_content id="dd41">
+1. P1 — Planning re-fetches unchanged branches. The planning fetch requests every desired tip, including refs already at the correct hash. With 300 unchanged branches and one new commit on main, the base fetched 1 object. The PR fetched 286 after Git accepted the first 16 haves, exceeding a 10-object materialization limit before the push. Omit already-matching refs from the planning fetch's wants. syncer.go:1172
+2. P1 — Early ready can make a merge exceed the pack limit. With both merge parents already on the target, replicate offered the old main tip in round one. The topic tip fell outside the first 16 haves, and Git declared ready before seeing it. The base sent 197 bytes. The PR resent the topic's objects in a 2,098,117-byte pack and failed with MaxPackBytes=1 MiB. For size-limited relays, offer the available base tips together or retry with more haves when the first pack exceeds the limit. fetchv2.go:122 · Git protocol v2 ready semantics
+</pasted_content id="dd41">
+
+---
+
+also check the trail findings
+
+---
+
+go ahead
