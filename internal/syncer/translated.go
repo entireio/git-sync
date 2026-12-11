@@ -171,6 +171,9 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 		if err != nil {
 			return Result{}, fmt.Errorf("read %s: %w", sourceOriginNotesRef, err)
 		}
+		if err := checkRecordedHeaders(sourceStore, originNotes, s.cfg.commitHeaders()); err != nil {
+			return Result{}, err
+		}
 		maps.Copy(seed, converted)
 	}
 	targetNotes := s.target.refMap[targetOriginNotesRef]
@@ -725,6 +728,50 @@ func (s *syncSession) sourceRefHash(ctx context.Context, name plumbing.Reference
 		return plumbing.ZeroHash, fmt.Errorf("list source %s: %w", name, err)
 	}
 	return gitproto.RefHashMap(refs)[name], nil
+}
+
+// checkRecordedHeaders fails when the source's notes commit records commit
+// header lists that differ from headers. A header the conversion copied
+// but the sync translates, or the reverse, makes the translated commits
+// differ from the SHA1 commits the conversion started from. Notes that
+// record no lists, written by an earlier release or for a conversion with
+// none, are not checked.
+func checkRecordedHeaders(store storer.EncodedObjectStorer, notes plumbing.Hash, headers translate.Headers) error {
+	obj, err := store.EncodedObject(plumbing.AnyObject, notes)
+	if err != nil {
+		return fmt.Errorf("load %s: %w", sourceOriginNotesRef, err)
+	}
+	if obj.Type() != plumbing.CommitObject {
+		return nil
+	}
+	c, err := object.DecodeCommit(store, obj)
+	if err != nil {
+		return fmt.Errorf("decode %s commit %s: %w", sourceOriginNotesRef, notes, err)
+	}
+	recorded, ok := translate.ParseHeaderTrailers(c.Message)
+	if !ok || recorded.Same(headers) {
+		return nil
+	}
+	return fmt.Errorf("the source was converted with %s, but this sync passes %s. "+
+		"Pass the same --copy-commit-header and --translate-commit-header lists as the conversion",
+		describeHeaders(recorded), describeHeaders(headers))
+}
+
+// describeHeaders spells h as the flags that set it.
+func describeHeaders(h translate.Headers) string {
+	var flags []string
+	for _, name := range h.Copy {
+		if !slices.Contains(translate.DefaultCopyHeaders, name) {
+			flags = append(flags, "--copy-commit-header "+name)
+		}
+	}
+	for _, name := range h.Translate {
+		flags = append(flags, "--translate-commit-header "+name)
+	}
+	if len(flags) == 0 {
+		return "no commit header flags"
+	}
+	return strings.Join(flags, " ")
 }
 
 // addTargetNoteSeeds adds to seed the SHA256 to SHA1 pairs the target's

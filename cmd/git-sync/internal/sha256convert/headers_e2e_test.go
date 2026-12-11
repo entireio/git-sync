@@ -18,6 +18,7 @@ import (
 // translated one maps its object ID, so the history converts back to the
 // original SHA1 commits.
 func TestRun_CommitHeaders(t *testing.T) {
+	t.Parallel()
 	if os.Getenv(gitHTTPBackendEnv) == "" {
 		t.Skipf("set %s=1 to run the commit header end-to-end test", gitHTTPBackendEnv)
 	}
@@ -93,6 +94,13 @@ func TestRun_CommitHeaders(t *testing.T) {
 	}
 	if _, err := client.Sync(context.Background(), sync); err == nil || !strings.Contains(err.Error(), "x-base") {
 		t.Fatalf("back-sync without header flags: got %v, want an error naming x-base", err)
+	}
+	sync.Policy.CopyCommitHeaders = []string{"x-meta", "x-base"}
+	if _, err := client.Sync(context.Background(), sync); err == nil || !strings.Contains(err.Error(), "the source was converted with") {
+		t.Fatalf("back-sync copying a header the conversion translated: got %v, want the recorded lists named", err)
+	}
+	if got := revParse(t, origin, "refs/heads/main"); got != meta {
+		t.Fatalf("main after refused back-syncs: got %s, want %s", got, meta)
 	}
 	sync.Policy.CopyCommitHeaders = headers.Copy
 	sync.Policy.TranslateCommitHeaders = headers.Translate

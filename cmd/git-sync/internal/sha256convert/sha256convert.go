@@ -1960,7 +1960,7 @@ func (t *translator) writeOriginNotes(refName string) (string, error) {
 	commit := &object.Commit{
 		Author:    sig,
 		Committer: sig,
-		Message:   "git-sync convert-sha256: SHA1 origin notes\n",
+		Message:   "git-sync convert-sha256: SHA1 origin notes\n" + t.headers.Trailers(),
 		TreeHash:  treeHash,
 	}
 	commitHash, err := t.store(commit.Encode)

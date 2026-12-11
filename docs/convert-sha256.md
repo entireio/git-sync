@@ -216,6 +216,9 @@ one might embed an object ID. git-sync does the same, except:
 A listed commit still converts back to its SHA1 original byte for byte,
 provided the way back is given the same lists. Pass the same flags to
 `sync` when [keeping the SHA1 repository](#keeping-the-sha1-repository-as-a-reference).
+The notes commit of `refs/notes/sha1-origin` records the lists, one
+`Copy-Commit-Header:` or `Translate-Commit-Header:` line per header, and
+`sync` fails when it is given other lists.
 git's own conversion still refuses these commits, so a repository with
 `extensions.compatObjectFormat` cannot map them.
 `refs/notes/sha1-origin` and `--write-mapping` record them anyway.
@@ -410,7 +413,8 @@ Translation details:
 - Hashes in messages are copied unchanged.
 - `--copy-commit-header` and `--translate-commit-header` accept the
   commit headers git does not convert, as for `convert-sha256`. Give them
-  the lists the conversion was given.
+  the lists the conversion was given. A sync refuses other lists when the
+  notes record them. Releases before this one recorded none.
 - Submodule gitlinks fail the sync.
 - `refs/tags/converted/*` attestation tags are never synced.
 

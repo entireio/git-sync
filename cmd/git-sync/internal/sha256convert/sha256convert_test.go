@@ -2073,3 +2073,44 @@ func TestNewTargetConn_SCPHint(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslator_WriteOriginNotesRecordsHeaders(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		headers translate.Headers
+		want    string
+	}{
+		{translate.Headers{}, "git-sync convert-sha256: SHA1 origin notes\n"},
+		{
+			translate.Headers{Copy: []string{"x-review"}, Translate: []string{"x-base"}},
+			"git-sync convert-sha256: SHA1 origin notes\n\nCopy-Commit-Header: x-review\nTranslate-Commit-Header: x-base\n",
+		},
+	} {
+		root := t.TempDir()
+		srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
+		dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
+		tree := writeTree(t, srcRepo.Storer, nil)
+		sig := object.Signature{Name: "Test", Email: "t@example.com", When: time.Unix(1700000000, 0).UTC()}
+		c := writeObject(t, srcRepo.Storer, (&object.Commit{Author: sig, Committer: sig, Message: "c\n", TreeHash: tree}).Encode)
+		reachable, err := discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{c}, nil)
+		if err != nil {
+			t.Fatalf("discoverReachable: %v", err)
+		}
+		tr := mustTranslator(t, srcRepo.Storer, dstRepo.Storer, false, reachable)
+		tr.headers = tc.headers
+		if _, err := tr.translate(c); err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		if _, err := tr.writeOriginNotes(originNotesRef); err != nil {
+			t.Fatalf("writeOriginNotes: %v", err)
+		}
+		notes, err := object.GetCommit(dstRepo.Storer, tr.lastNotesCommit)
+		if err != nil {
+			t.Fatalf("read notes commit: %v", err)
+		}
+		if notes.Message != tc.want {
+			t.Errorf("notes message with %+v: got %q, want %q", tc.headers, notes.Message, tc.want)
+		}
+	}
+}
