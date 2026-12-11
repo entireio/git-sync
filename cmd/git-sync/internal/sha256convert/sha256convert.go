@@ -1210,6 +1210,16 @@ func openSource(ctx context.Context, req Request, planCfg planner.PlanConfig) (g
 		_ = conn.Close()
 		return nil, nil, nil, fmt.Errorf("list source refs: %w", err)
 	}
+	// The fetch reads the pack into a SHA1 store, which fails on a SHA256
+	// pack with a checksum error that does not name the cause.
+	format := svc.ObjectFormat()
+	if format == formatcfg.UnsetObjectFormat {
+		format = formatcfg.SHA1
+	}
+	if format != formatcfg.SHA1 {
+		_ = conn.Close()
+		return nil, nil, nil, fmt.Errorf("source repository uses %s objects; convert-sha256 converts sha1 repositories", format)
+	}
 	return conn, svc, refs, nil
 }
 
