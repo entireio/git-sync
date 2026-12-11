@@ -3,6 +3,7 @@ package translate
 import (
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -68,6 +69,30 @@ func TestTranslate_StopsAtSeed(t *testing.T) {
 	}
 	if used := tr.SeedsUsed(); len(used) != 1 || used[0] != (Pair{Source: absentParent, Target: seededParent}) {
 		t.Errorf("seeds used: got %v, want only the parent", used)
+	}
+}
+
+// TestTranslate_LongLinearHistory is not parallel: SetMaxStack sets a
+// limit for the whole process. The limit is far below what one stack frame
+// chain per commit would take.
+func TestTranslate_LongLinearHistory(t *testing.T) {
+	const commits = 200_000
+	src := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	want := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA1))
+	srcTip := writeLinearHistory(t, src, commits)
+	wantTip := writeLinearHistory(t, want, commits)
+
+	defer debug.SetMaxStack(debug.SetMaxStack(16 << 20))
+	tr := New(src, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA1)), formatcfg.SHA256, formatcfg.SHA1, nil)
+	got, err := tr.Translate(srcTip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != wantTip {
+		t.Fatalf("translated tip: got %s, want %s", got, wantTip)
+	}
+	if n := len(tr.Commits()); n != commits {
+		t.Errorf("translated commits: got %d, want %d", n, commits)
 	}
 }
 
@@ -392,6 +417,16 @@ func buildHistory(t *testing.T, store *memory.Storage) plumbing.Hash {
 	})
 	first := writeCommit(t, store, root1, plumbing.ZeroHash, "initial")
 	return writeCommit(t, store, root2, first, "second")
+}
+
+func writeLinearHistory(t *testing.T, store *memory.Storage, commits int) plumbing.Hash {
+	t.Helper()
+	tree := writeRaw(t, store, plumbing.TreeObject, "")
+	tip := plumbing.ZeroHash
+	for range commits {
+		tip = writeCommit(t, store, tree, tip, "c")
+	}
+	return tip
 }
 
 func writeTree(t *testing.T, store *memory.Storage) plumbing.Hash {
