@@ -1004,6 +1004,14 @@ func TestRun_GitHTTPBackend_Sign(t *testing.T) {
 	if !strings.Contains(tagShow, "SHA1 → SHA256 conversion attestation") {
 		t.Errorf("expected signed tag message to contain attestation text:\n%s", tagShow)
 	}
+	sourceTip := strings.TrimSpace(mustGitOutput(t, srcBare, "rev-parse", "refs/heads/main"))
+	if !strings.Contains(tagShow, "Source commit: "+sourceTip+"\n") {
+		t.Errorf("signed tag message does not name the SHA1 source tip %s:\n%s", sourceTip, tagShow)
+	}
+	notesCommit := strings.TrimSpace(mustGitOutput(t, dstDir, "rev-parse", originNotesRef))
+	if !strings.Contains(tagShow, "Origin notes: "+notesCommit+"\n") {
+		t.Errorf("signed tag message does not name the notes commit %s:\n%s", notesCommit, tagShow)
+	}
 
 	// Tag's target should be the branch tip (the SHA256 hash of the
 	// converted main).
@@ -2071,5 +2079,27 @@ func TestNewTargetConn_SCPHint(t *testing.T) {
 		if got := strings.Contains(err.Error(), "./"+tt.target); got != tt.wantHint {
 			t.Errorf("newTargetConn(%q) = %v, hint shown %v, want %v", tt.target, err, got, tt.wantHint)
 		}
+	}
+}
+
+func TestAttestationMessage_NamesSourceCommitAndNotes(t *testing.T) {
+	t.Parallel()
+
+	sourceTip := plumbing.NewHash("1111111111111111111111111111111111111111")
+	notes := plumbing.NewHash(strings.Repeat("2", 64))
+
+	got := attestationMessage("refs/heads/main", "https://example.com/r.git", sourceTip, notes)
+	want := "SHA1 → SHA256 conversion attestation for refs/heads/main.\n\n" +
+		"Source: https://example.com/r.git\n" +
+		"Source commit: " + sourceTip.String() + "\n" +
+		"Origin notes: " + notes.String() + "\n" +
+		"Produced by git-sync convert-sha256.\n"
+	if got != want {
+		t.Errorf("attestation message:\ngot  %q\nwant %q", got, want)
+	}
+
+	got = attestationMessage("refs/heads/main", "https://example.com/r.git", sourceTip, plumbing.ZeroHash)
+	if strings.Contains(got, "Origin notes") || !strings.Contains(got, "Source commit: "+sourceTip.String()) {
+		t.Errorf("attestation message without origin notes: got %q", got)
 	}
 }

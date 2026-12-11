@@ -133,7 +133,9 @@ verifying.
 
 **`--sign-mode tips`** runs `git tag -s converted/<branch> <tip>` for every
 converted branch. Each tag is the converter's attestation of that branch's
-whole SHA256 history, verifiable with `git verify-tag`. Original author
+whole SHA256 history, verifiable with `git verify-tag`. The tag message
+names the SHA1 commit the tip came from and the `refs/notes/sha1-origin`
+commit, so the signature covers both. Original author
 signatures cover only the SHA1 form. Signing uses the target's git signing
 config (`user.signingkey`, `gpg.format`, OpenPGP or SSH), or
 `--sign-key <id>`. It needs `git` on `PATH`. A signing failure aborts the
