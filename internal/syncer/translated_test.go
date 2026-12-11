@@ -121,6 +121,39 @@ func TestRoundTrips(t *testing.T) {
 	}
 }
 
+func TestUnverifiedSeeds(t *testing.T) {
+	t.Parallel()
+	f := newTranslatedFixture(t)
+	honest := translate.New(f.store, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		formatcfg.SHA1, formatcfg.SHA256, nil)
+	base, err := honest.Translate(f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := honest.Translate(f.sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTree, _ := honest.Lookup(f.baseTree)
+
+	seed := map[plumbing.Hash]plumbing.Hash{f.base: base, f.sibling: base, f.nextTree: baseTree}
+	tr := translate.New(f.store, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		formatcfg.SHA1, formatcfg.SHA256, seed)
+	used := []translate.Pair{
+		{Source: f.base, Target: base},
+		{Source: f.sibling, Target: base},
+		{Source: f.nextTree, Target: baseTree},
+	}
+	got, err := unverifiedSeeds(f.store, formatcfg.SHA1, formatcfg.SHA256, tr, used)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []translate.Pair{{Source: f.sibling, Target: base}, {Source: f.nextTree, Target: baseTree}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unverified seeds: got %v, want %v (sibling translates to %s)", got, want, sibling)
+	}
+}
+
 func TestDropConvertedTags(t *testing.T) {
 	t.Parallel()
 	desired := map[plumbing.ReferenceName]planner.DesiredRef{
@@ -296,6 +329,7 @@ func TestValidateTranslationFlags(t *testing.T) {
 		translating  bool
 		targetAtomic bool
 		retranslate  bool
+		trustNotes   bool
 		wantErr      string
 	}{
 		{name: "off", translating: true},
@@ -305,9 +339,11 @@ func TestValidateTranslationFlags(t *testing.T) {
 		{name: "target lacks atomic", atomic: true, translating: true, wantErr: "atomic"},
 		{name: "retranslate tags", retranslate: true, translating: true},
 		{name: "retranslate tags without translation", retranslate: true, wantErr: "--retranslate-tags"},
+		{name: "trust origin notes", trustNotes: true, translating: true},
+		{name: "trust origin notes without translation", trustNotes: true, wantErr: "--trust-origin-notes"},
 	}
 	for _, tt := range tests {
-		err := validateTranslationFlags(Config{Atomic: tt.atomic, RetranslateTags: tt.retranslate}, tt.translating, tt.targetAtomic)
+		err := validateTranslationFlags(Config{Atomic: tt.atomic, RetranslateTags: tt.retranslate, TrustOriginNotes: tt.trustNotes}, tt.translating, tt.targetAtomic)
 		switch {
 		case tt.wantErr == "" && err != nil:
 			t.Errorf("%s: unexpected error %v", tt.name, err)
