@@ -3266,7 +3266,10 @@ func TestGroupedSubsumedOutcomes(t *testing.T) {
 		}
 		pushed := 0
 		broken := errors.New("response interrupted")
-		mock := h.params.TargetPusher.(fakeBootstrapPusher)
+		mock, ok := h.params.TargetPusher.(fakeBootstrapPusher)
+		if !ok {
+			t.Fatal("unexpected pusher type")
+		}
 		send := mock.pushCommands
 		mock.pushCommands = func(ctx context.Context, cmds []gitproto.PushCommand) error {
 			if len(cmds) == 2 && !cmds[0].Delete && !cmds[1].Delete {
