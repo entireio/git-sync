@@ -229,6 +229,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest, dryRun bo
 		BestEffort:                    req.Policy.BestEffort,
 		Atomic:                        req.Policy.Atomic,
 		RetranslateTags:               req.Policy.RetranslateTags,
+		TrustOriginNotes:              req.Policy.TrustOriginNotes,
 		CopyCommitHeaders:             req.Policy.CopyCommitHeaders,
 		TranslateCommitHeaders:        req.Policy.TranslateCommitHeaders,
 		AllowEmptySource:              req.Policy.AllowEmptySource,

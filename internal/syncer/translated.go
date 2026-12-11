@@ -105,6 +105,8 @@ func validateTranslationFlags(cfg Config, translating, targetAtomic bool) error 
 		return errors.New("--atomic" + only)
 	case cfg.RetranslateTags && !translating:
 		return errors.New("--retranslate-tags" + only)
+	case cfg.TrustOriginNotes && !translating:
+		return errors.New("--trust-origin-notes" + only)
 	case (len(cfg.CopyCommitHeaders) > 0 || len(cfg.TranslateCommitHeaders) > 0) && !translating:
 		return errors.New("--copy-commit-header and --translate-commit-header" + only)
 	case cfg.Atomic && !targetAtomic:
@@ -211,6 +213,20 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 		newCommits, err = landedCommits(sourceStore, refs.tr.Commits(), refs.plans, refs.translated, seed)
 		if err != nil {
 			return result, err
+		}
+		// The seeds are checked before the no-change exit. A forged note
+		// that names the target's current commit as the translation of the
+		// source tip would otherwise make a stale ref look up to date.
+		retranslate, err := s.checkSeeds(sourceStore, refs.tr, fromTargetNotes)
+		if err != nil {
+			return result, err
+		}
+		if len(retranslate) > 0 {
+			for _, h := range retranslate {
+				delete(seed, h)
+				delete(fromTargetNotes, h)
+			}
+			continue
 		}
 		if !changesRefs(refs.plans) && len(newCommits) == 0 {
 			break
@@ -598,27 +614,80 @@ func objectsMissingFromTarget(
 	return out, nil
 }
 
-// roundTrips reports whether source commit c converts back to the
+// checkSeeds checks that each seed the translated objects build on converts
+// back to the SHA1 object its note names. Without the check, whoever can
+// write a notes ref picks the SHA1 parents of the commits synced, from any
+// commit the target holds.
+//
+// A failing seed only the target's notes record, listed in fromTargetNotes,
+// is returned to be translated again. One the source's notes record fails
+// the sync, unless TrustOriginNotes accepts it unchecked.
+//
+// The check covers the seeds used, not their ancestors. A commit that
+// converts back names its SHA1 parents in its own bytes, so a forged note
+// further down can only pick among the commits those parents reach.
+func (s *syncSession) checkSeeds(sourceStore storer.EncodedObjectStorer, tr *translate.Translator, fromTargetNotes map[plumbing.Hash]struct{}) ([]plumbing.Hash, error) {
+	seeds := tr.SeedsUsed()
+	if s.cfg.TrustOriginNotes {
+		seeds = slices.DeleteFunc(seeds, func(p translate.Pair) bool {
+			_, fromTarget := fromTargetNotes[p.Source]
+			return !fromTarget
+		})
+	}
+	unverified, err := unverifiedSeeds(sourceStore, formatcfg.SHA256, formatcfg.SHA1, tr, seeds)
+	if err != nil {
+		return nil, err
+	}
+	var retranslate []plumbing.Hash
+	for _, p := range unverified {
+		if _, ok := fromTargetNotes[p.Source]; ok {
+			retranslate = append(retranslate, p.Source)
+			continue
+		}
+		return nil, fmt.Errorf("%s records SHA256 %s as SHA1 %s, but it does not convert back to that object, so the note may be forged. "+
+			"For a repository converted by convert-sha256 before v0.11.0 or with --rewrite-messages, pass --trust-origin-notes",
+			sourceOriginNotesRef, p.Source, p.Target)
+	}
+	return retranslate, nil
+}
+
+// unverifiedSeeds returns the seeds whose source object does not convert to
+// the target object the seed names.
+func unverifiedSeeds(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator, seeds []translate.Pair) ([]translate.Pair, error) {
+	var out []translate.Pair
+	for _, p := range seeds {
+		ok, err := roundTrips(store, from, to, tr, p.Source)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// roundTrips reports whether source object h converts back to the
 // translation tr holds for it, a seeded one included. A commit that does
 // embeds the translation of its tree, so a target holding the commit holds
 // that tree. One converted by a convert-sha256 release that re-encoded
-// trees, or with --rewrite-messages, may not. A commit that cannot be
+// trees, or with --rewrite-messages, may not. An object that cannot be
 // converted, such as one with an unknown gitlink, counts as not round-tripping.
-func roundTrips(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator, c plumbing.Hash) (bool, error) {
-	want, ok := tr.Lookup(c)
+func roundTrips(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator, h plumbing.Hash) (bool, error) {
+	want, ok := tr.Lookup(h)
 	if !ok {
 		return false, nil
 	}
-	obj, err := store.EncodedObject(plumbing.CommitObject, c)
+	obj, err := store.EncodedObject(plumbing.AnyObject, h)
 	if err != nil {
-		return false, fmt.Errorf("load commit %s: %w", c, err)
+		return false, fmt.Errorf("load object %s: %w", h, err)
 	}
 	raw, err := readEncoded(obj)
 	if err != nil {
-		return false, fmt.Errorf("read commit %s: %w", c, err)
+		return false, fmt.Errorf("read %s %s: %w", obj.Type(), h, err)
 	}
 	// Lookup first, so the parents' seeds are not reported as used.
-	content, err := translate.ConvertCommit(raw, from, to, tr.Headers, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+	content, err := translate.ConvertObject(obj.Type(), raw, from, to, tr.Headers, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
 		if out, ok := tr.Lookup(oid); ok {
 			return out, nil
 		}
@@ -630,9 +699,9 @@ func roundTrips(store storer.EncodedObjectStorer, from, to formatcfg.ObjectForma
 	if err != nil {
 		return false, nil //nolint:nilerr // an object that does not convert does not round-trip
 	}
-	hasher := plumbing.NewHasher(to, plumbing.CommitObject, int64(len(content)))
+	hasher := plumbing.NewHasher(to, obj.Type(), int64(len(content)))
 	if _, err := hasher.Write(content); err != nil {
-		return false, fmt.Errorf("hash commit %s: %w", c, err)
+		return false, fmt.Errorf("hash %s %s: %w", obj.Type(), h, err)
 	}
 	return hasher.Sum() == want, nil
 }

@@ -380,6 +380,17 @@ history builds on, as haves, and stops naming any it does not acknowledge.
 Where an older conversion normalized tree modes (such as `100011` to
 `100644`), git-sync pushes the SHA1 translation of the affected trees.
 
+**Notes are checked before new commits build on them.** Anyone who can
+push `refs/notes/sha1-origin` could otherwise make new SHA1 commits extend
+any commit the SHA1 repository holds, or make a stale branch look up to
+date. Each noted commit that new history builds on, or that a branch tip
+maps to, must convert back to the SHA1 commit its note names, or the sync
+fails. Commits from a `convert-sha256` before v0.11.0, or made with
+`--rewrite-messages`, do not convert back. For those repositories pass
+`--trust-origin-notes`, and let only trusted identities push the notes
+ref. A note in `refs/notes/sha256-origin` that does not convert back is
+ignored, and its commit is translated again.
+
 **What it writes is recorded.** `refs/notes/sha256-origin` on the SHA1
 repository maps each commit git-sync wrote to its SHA256 origin, so nothing
 is translated twice. The ref is one parentless commit that each sync

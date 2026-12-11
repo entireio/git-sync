@@ -127,6 +127,9 @@ type Config struct {
 	// because the target has them, to record origin notes their commits
 	// lack. The tags are never changed.
 	RetranslateTags bool
+	// TrustOriginNotes builds on commits the source's origin notes record
+	// even when they do not convert back to the noted SHA1 commit.
+	TrustOriginNotes bool
 	// CopyCommitHeaders and TranslateCommitHeaders name commit headers git
 	// does not convert that a translated sync copies or translates instead
 	// of refusing the commit (see translate.Headers). They must match what
