@@ -718,7 +718,7 @@ func TestExecuteBatchesPrivateGitHubRepoFromAuthenticatedPreflight(t *testing.T)
 	}
 	p.TargetRefs = map[plumbing.ReferenceName]plumbing.Hash{}
 	p.SourceService = fakeBootstrapSource{
-		fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+		fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 			t.Fatal("a private repo over the threshold fetched a one-shot pack")
 			return nil, nil //nolint:nilnil // unreachable after t.Fatal
 		},

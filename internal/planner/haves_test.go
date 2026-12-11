@@ -90,3 +90,20 @@ func TestFetchHavesLeavesInputUntouched(t *testing.T) {
 		t.Fatalf("FetchHaves modified its input: %v", target)
 	}
 }
+
+func TestOrderedHaves(t *testing.T) {
+	t.Parallel()
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/entire/checkpoints/v1": hash("1"),
+		"refs/tags/v1":               hash("2"),
+		"refs/heads/zeta":            hash("3"),
+		"refs/heads/alpha":           hash("4"),
+		"refs/heads/main":            hash("5"),
+		"refs/heads/gone":            plumbing.ZeroHash,
+	}
+	got := OrderedHaves(refs)
+	want := []plumbing.Hash{hash("5"), hash("4"), hash("3"), hash("2"), hash("1")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OrderedHaves = %v, want %v", got, want)
+	}
+}

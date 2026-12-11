@@ -15,16 +15,16 @@ import (
 )
 
 type fakeSourceService struct {
-	fetchPack func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
+	fetchPack func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error)
 }
 
 func (f fakeSourceService) FetchPack(
 	ctx context.Context,
 	conn gitproto.Conn,
 	desired map[plumbing.ReferenceName]gitproto.DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) (io.ReadCloser, error) {
-	return f.fetchPack(ctx, conn, desired, targetRefs)
+	return f.fetchPack(ctx, conn, desired, haves)
 }
 
 type fakeTargetPusher struct {
@@ -76,14 +76,14 @@ func TestExecuteIncrementalRelayUsesTargetRefsAsHaves(t *testing.T) {
 	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
 
 	var gotDesired map[plumbing.ReferenceName]gitproto.DesiredRef
-	var gotHaves map[plumbing.ReferenceName]plumbing.Hash
+	var gotHaves []plumbing.Hash
 	var pushed []gitproto.PushCommand
 
 	params := Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, targetRefs map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
 				gotDesired = desired
-				gotHaves = targetRefs
+				gotHaves = haves
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -128,8 +128,8 @@ func TestExecuteIncrementalRelayUsesTargetRefsAsHaves(t *testing.T) {
 	if gotDesired[mainRef].SourceHash != newHash {
 		t.Fatalf("desired source hash = %s, want %s", gotDesired[mainRef].SourceHash, newHash)
 	}
-	if gotHaves[mainRef] != oldHash {
-		t.Fatalf("have hash = %s, want %s", gotHaves[mainRef], oldHash)
+	if len(gotHaves) != 1 || gotHaves[0] != oldHash {
+		t.Fatalf("haves = %v, want [%s]", gotHaves, oldHash)
 	}
 	if len(pushed) != 1 || pushed[0].Name != mainRef || pushed[0].New != newHash || pushed[0].Old != oldHash {
 		t.Fatalf("unexpected pushed commands: %+v", pushed)
@@ -140,12 +140,12 @@ func TestExecuteFullTagCreateRelayOmitsHaves(t *testing.T) {
 	tagRef := plumbing.NewTagReferenceName("v1.0.0")
 	tagHash := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-	var gotHaves map[plumbing.ReferenceName]plumbing.Hash
+	var gotHaves []plumbing.Hash
 
 	params := Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, targetRefs map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
-				gotHaves = targetRefs
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
+				gotHaves = haves
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -199,7 +199,7 @@ func TestExecuteIncrementalRelayClosesPackOnPushError(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -246,7 +246,7 @@ func TestExecuteIncrementalRelayClosesPackOnReadInterruption(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},

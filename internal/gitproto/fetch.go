@@ -12,7 +12,6 @@ import (
 	"github.com/go-git/go-git/v6/plumbing"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
-	"github.com/go-git/go-git/v6/plumbing/format/pktline"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp/sideband"
@@ -55,7 +54,7 @@ func (s *RefService) FetchToStore(
 	store storer.Storer,
 	conn Conn,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) error {
 	if b, ok := store.(ObjectBudget); ok {
 		b.ResetObjectBudget()
@@ -63,9 +62,9 @@ func (s *RefService) FetchToStore(
 	var err error
 	switch s.Protocol {
 	case "v2":
-		err = fetchToStoreV2(ctx, store, conn, s.V2Caps, desired, targetRefs, s.Verbose)
+		err = fetchToStoreV2(ctx, store, conn, s.V2Caps, desired, haves, s.Verbose)
 	case "v1":
-		err = fetchToStoreV1(ctx, store, conn, s.V1Adv, desired, targetRefs, s.Verbose)
+		err = fetchToStoreV1(ctx, store, conn, s.V1Adv, desired, haves, s.Verbose)
 	default:
 		return fmt.Errorf("unsupported source protocol %q", s.Protocol)
 	}
@@ -89,13 +88,13 @@ func (s *RefService) FetchPack(
 	ctx context.Context,
 	conn Conn,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) (io.ReadCloser, error) {
 	switch s.Protocol {
 	case "v2":
-		return fetchPackV2(ctx, conn, s.V2Caps, desired, targetRefs, s.Verbose, s.ThinPack)
+		return fetchPackV2(ctx, conn, s.V2Caps, desired, haves, s.Verbose, s.ThinPack)
 	case "v1":
-		return fetchPackV1(ctx, conn, s.V1Adv, desired, targetRefs, s.Verbose, s.ThinPack)
+		return fetchPackV1(ctx, conn, s.V1Adv, desired, haves, s.Verbose, s.ThinPack)
 	default:
 		return nil, fmt.Errorf("unsupported source protocol %q", s.Protocol)
 	}
@@ -129,28 +128,15 @@ func (s *RefService) FetchCommitParents(
 		return map[plumbing.Hash][]plumbing.Hash{}, nil
 	}
 
-	args := &packp.FetchArgs{
-		Wants:      sortedWants,
-		Haves:      SortedUniqueHashes(haves),
-		Done:       true,
-		NoProgress: true,
-		OFSDelta:   true,
-		Filter:     packp.FilterTreeDepth(0),
-	}
-	body, err := encodeV2Command("fetch", s.V2Caps, args)
+	pack, err := fetchV2(ctx, conn, s.V2Caps, v2FetchRequest{
+		wants:  sortedWants,
+		haves:  haves,
+		filter: packp.FilterTreeDepth(0),
+	})
 	if err != nil {
 		return nil, err
 	}
-	reader, err := PostRPCStream(ctx, conn, transport.UploadPackService, body, true, "upload-pack fetch")
-	if err != nil {
-		return nil, err
-	}
-	defer ioutil.CheckClose(reader, &err)
-
-	pack, err := readV2FetchResponse(reader, false, nil)
-	if err != nil {
-		return nil, err
-	}
+	defer ioutil.CheckClose(pack, &err)
 	return ExtractCommitParents(pack, s.ObjectFormat())
 }
 
@@ -187,34 +173,29 @@ func fetchToStoreV2(
 	conn Conn,
 	caps *V2Capabilities,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 	verbose bool,
 ) (err error) {
 	wants := collectWants(desired)
-	haves := SortedUniqueHashes(refValues(targetRefs))
 	if len(wants) == 0 {
 		return git.NoErrAlreadyUpToDate
 	}
 
 	// No thin pack. The pack is decoded into store, so it must be
 	// self-contained.
-	args := &packp.FetchArgs{
-		Wants:      wants,
-		Haves:      haves,
-		Done:       true,
-		NoProgress: !verbose,
-		OFSDelta:   true,
-	}
-	body, err := encodeV2Command("fetch", caps, args)
+	pack, err := fetchV2(ctx, conn, caps, v2FetchRequest{
+		wants:   wants,
+		haves:   haves,
+		verbose: verbose,
+	})
 	if err != nil {
 		return err
 	}
-	reader, err := PostRPCStream(ctx, conn, transport.UploadPackService, body, true, "upload-pack fetch")
-	if err != nil {
-		return err
+	defer closeJoin(pack, &err)
+	if err := packfile.UpdateObjectStorage(store, pack); err != nil {
+		return fmt.Errorf("update object storage: %w", err)
 	}
-	defer closeJoin(reader, &err)
-	return storeV2FetchPack(store, reader, verbose, conn.ProgressWriter())
+	return nil
 }
 
 // maxTrailingResponseBytes bounds how much closeJoin reads past the pack. Only
@@ -240,98 +221,24 @@ func fetchPackV2(
 	conn Conn,
 	caps *V2Capabilities,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 	verbose bool,
 	thin bool,
 ) (io.ReadCloser, error) {
 	wants := collectWants(desired)
-	haves := SortedUniqueHashes(refValues(targetRefs))
 	if len(wants) == 0 {
 		return nil, git.NoErrAlreadyUpToDate
 	}
-
-	args := &packp.FetchArgs{
-		Wants: wants,
-		Haves: haves,
-		Done:  true,
+	return fetchV2(ctx, conn, caps, v2FetchRequest{
+		wants: wants,
+		haves: haves,
+		// Only request include-tag if the server supports it (issue #6).
+		includeTag: hasTag(desired) && caps.FetchSupports("include-tag"),
 		// A thin pack only where RefService.ThinPack allows one. Otherwise
 		// the pack stays self-contained, as a "no-thin" receive-pack requires.
-		ThinPack:   thin,
-		NoProgress: !verbose,
-		// Only request include-tag if the server supports it (issue #6).
-		IncludeTag: hasTag(desired) && caps.FetchSupports("include-tag"),
-		OFSDelta:   true,
-	}
-	body, err := encodeV2Command("fetch", caps, args)
-	if err != nil {
-		return nil, err
-	}
-	reader, err := PostRPCStream(ctx, conn, transport.UploadPackService, body, true, "upload-pack fetch")
-	if err != nil {
-		return nil, err
-	}
-	packStream, err := openV2PackStream(reader, verbose, conn.ProgressWriter())
-	if err != nil {
-		_ = reader.Close()
-		return nil, err
-	}
-	return packStream, nil
-}
-
-func storeV2FetchPack(store storer.Storer, r io.Reader, verbose bool, progressOut io.Writer) error {
-	pack, err := readV2FetchResponse(r, verbose, progressOut)
-	if err != nil {
-		return err
-	}
-	if err := packfile.UpdateObjectStorage(store, pack); err != nil {
-		return fmt.Errorf("update object storage: %w", err)
-	}
-	return nil
-}
-
-func openV2PackStream(body io.ReadCloser, verbose bool, progressOut io.Writer) (io.ReadCloser, error) {
-	pack, err := readV2FetchResponse(body, verbose, progressOut)
-	if err != nil {
-		return nil, err
-	}
-	return &wrappedRC{Reader: pack, Closer: body}, nil
-}
-
-// readV2FetchResponse reads a protocol v2 fetch response up to its packfile
-// section and returns the demultiplexed pack stream. Every caller has wants,
-// so the server owes a pack. A response that ends without one is an error,
-// not a fetch that succeeds having stored nothing.
-func readV2FetchResponse(r io.Reader, verbose bool, progressOut io.Writer) (io.Reader, error) {
-	br := bufio.NewReaderSize(r, 64<<10)
-	var out packp.FetchOutput
-	if err := out.Decode(br); err != nil {
-		return nil, fetchResponseError(err)
-	}
-	if !out.Packfile {
-		if out.Acknowledgments != nil {
-			return nil, errors.New("protocol v2 fetch response ended without packfile after acknowledgments")
-		}
-		return nil, io.ErrUnexpectedEOF
-	}
-	demux := sideband.NewDemuxer(sideband.Sideband64k, br)
-	demux.Progress = progressSink(verbose, "source: ", progressOut)
-	return demux, nil
-}
-
-// fetchResponseError maps an error from FetchOutput.Decode. An ERR line
-// becomes a remoteError. FetchOutput.Decode reports a response cut short
-// inside a section as a bare io.EOF, which would read as a clean end, so it
-// becomes io.ErrUnexpectedEOF.
-func fetchResponseError(err error) error {
-	var errLine *pktline.ErrorLine
-	switch {
-	case errors.As(err, &errLine):
-		return remoteError(errLine.Text)
-	case errors.Is(err, io.EOF):
-		return io.ErrUnexpectedEOF
-	default:
-		return fmt.Errorf("decode protocol v2 fetch response: %w", err)
-	}
+		thin:    thin,
+		verbose: verbose,
+	})
 }
 
 // --- V1 fetch implementation ---
@@ -340,13 +247,12 @@ func fetchResponseError(err error) error {
 func buildV1UploadPackBody(
 	adv *packp.AdvRefs,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 	includeTags bool,
 	verbose bool,
 	thin bool,
 ) ([]byte, *capability.List, error) {
 	wants := collectWants(desired)
-	haves := SortedUniqueHashes(refValues(targetRefs))
 	if len(wants) == 0 {
 		return nil, nil, git.NoErrAlreadyUpToDate
 	}
@@ -382,7 +288,10 @@ func buildV1UploadPackBody(
 	if err := req.Encode(&buf); err != nil {
 		return nil, nil, fmt.Errorf("encode upload-request: %w", err)
 	}
-	uphav := &packp.UploadHaves{Haves: haves, Done: true}
+	// v0 and v1 send every have in one request with "done". Without
+	// rounds, the cap and the caller's order are what keep the source's
+	// work before the first pack byte bounded.
+	uphav := &packp.UploadHaves{Haves: limitHaves(haves), Done: true}
 	if err := uphav.Encode(&buf); err != nil {
 		return nil, nil, fmt.Errorf("encode upload-haves: %w", err)
 	}
@@ -395,11 +304,11 @@ func fetchToStoreV1(
 	conn Conn,
 	adv *packp.AdvRefs,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 	verbose bool,
 ) (err error) {
 	// the pack is decoded into store, so it must be self-contained
-	body, caps, err := buildV1UploadPackBody(adv, desired, targetRefs, hasTag(desired), verbose, false)
+	body, caps, err := buildV1UploadPackBody(adv, desired, haves, hasTag(desired), verbose, false)
 	if err != nil {
 		return err
 	}
@@ -433,11 +342,11 @@ func fetchPackV1(
 	conn Conn,
 	adv *packp.AdvRefs,
 	desired map[plumbing.ReferenceName]DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 	verbose bool,
 	thin bool,
 ) (io.ReadCloser, error) {
-	body, caps, err := buildV1UploadPackBody(adv, desired, targetRefs, hasTag(desired), verbose, thin)
+	body, caps, err := buildV1UploadPackBody(adv, desired, haves, hasTag(desired), verbose, thin)
 	if err != nil {
 		return nil, err
 	}
@@ -498,16 +407,6 @@ func hasTag(desired map[plumbing.ReferenceName]DesiredRef) bool {
 		}
 	}
 	return false
-}
-
-func refValues(m map[plumbing.ReferenceName]plumbing.Hash) []plumbing.Hash {
-	out := make([]plumbing.Hash, 0, len(m))
-	for _, h := range m {
-		if !h.IsZero() {
-			out = append(out, h)
-		}
-	}
-	return out
 }
 
 // SortedUniqueHashes deduplicates and sorts a hash slice.

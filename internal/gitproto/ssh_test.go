@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/transport"
+	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 // A host or username beginning with "-" must be refused, not handed to ssh as
@@ -748,5 +750,46 @@ func TestSSHConnRequestInfoRefsDoesNotHangOnEndlessAdvertisement(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("RequestInfoRefs did not return: the transport hung after the read limit was reached")
+	}
+}
+
+// Every round of a v2 negotiation goes to the same upload-pack, which keeps
+// serving commands until its input closes.
+func TestSSHConnFetchPackNegotiatesOverOneSession(t *testing.T) {
+	repo := newSSHTestRepo(t)
+	gitIn(t, repo, "commit", "-q", "--allow-empty", "-m", "second")
+	base := plumbing.NewHash(strings.TrimSpace(gitIn(t, repo, "rev-parse", "HEAD~1")))
+	tip := plumbing.NewHash(strings.TrimSpace(gitIn(t, repo, "rev-parse", "HEAD")))
+
+	server := newSSHLocalServer(t, true)
+	logFile := filepath.Join(t.TempDir(), "invocations")
+	script := filepath.Join(t.TempDir(), "ssh-counting.sh")
+	content := "#!/bin/sh\necho x >>" + shellQuote(logFile) + "\nexec " + shellQuote(server) + " \"$@\"\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write ssh shim: %v", err)
+	}
+	conn := newSSHTestConn(t, "ssh://example.com"+repo, script)
+
+	// The source shares none of the first round's haves, so the shared one
+	// is only found in the second round.
+	haves := append(testHashes(20, 1000), base)
+	main := plumbing.NewBranchReferenceName("main")
+	desired := map[plumbing.ReferenceName]DesiredRef{main: {SourceRef: main, TargetRef: main, SourceHash: tip}}
+	rs := &RefService{Protocol: "v2", V2Caps: &V2Capabilities{Caps: map[string]string{"fetch": ""}}}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	store := memory.NewStorage()
+	if err := rs.FetchToStore(ctx, store, conn, desired, haves); err != nil {
+		t.Fatalf("FetchToStore: %v", err)
+	}
+	if _, err := store.EncodedObject(plumbing.CommitObject, tip); err != nil {
+		t.Fatalf("tip not fetched: %v", err)
+	}
+	if _, err := store.EncodedObject(plumbing.CommitObject, base); err == nil {
+		t.Fatal("the pack holds the common commit, so the negotiation did not find it")
+	}
+	if got := readLogLines(t, logFile); len(got) != 1 {
+		t.Fatalf("ssh started %d times, want 1", len(got))
 	}
 }

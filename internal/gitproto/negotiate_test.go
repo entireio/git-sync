@@ -82,12 +82,9 @@ func TestRemoteErrorKeptToOneSafeLine(t *testing.T) {
 			_, err := parseCommonAcksV2(strings.NewReader(r))
 			return err
 		},
-		"fetch pack": func(r string) error {
-			_, err := readV2FetchResponse(strings.NewReader(r), false, io.Discard)
-			return err
-		},
-		"pack stream": func(r string) error {
-			_, err := openV2PackStream(io.NopCloser(strings.NewReader(r)), false, io.Discard)
+		"fetch": func(r string) error {
+			conn := &roundConn{t: t, respond: func(int, []string) string { return r }}
+			_, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: testHashes(1, 0)})
 			return err
 		},
 	}

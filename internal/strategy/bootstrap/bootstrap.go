@@ -36,7 +36,7 @@ var bodyLimitPattern = regexp.MustCompile(`body exceeded size limit ([0-9]+)`)
 type Params struct {
 	SourceConn    gitproto.Conn
 	SourceService interface {
-		FetchPack(ctx context.Context, conn gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
+		FetchPack(ctx context.Context, conn gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error)
 		FetchCommitParents(ctx context.Context, conn gitproto.Conn, wants []plumbing.Hash, haves []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error)
 		SupportsBootstrapBatch() bool
 	}
@@ -338,7 +338,7 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	// Prune is the cleaner instead: isLiveBootstrapMarker classifies the
 	// marker as stale exactly when the branch really is present, so the cost
 	// of being right is one extra run.
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, gpDesired, p.TargetRefs)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, gpDesired, planner.OrderedHaves(p.TargetRefs))
 	if err != nil {
 		return result, fmt.Errorf("fetch source pack: %w", err)
 	}
@@ -1200,9 +1200,9 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		// whose creates were confirmed, and the temp refs still anchoring the
 		// ones that were not. Re-deriving from the plans here would claim the
 		// creates the cutover deliberately withheld.
-		tailTargetRefs := planner.CopyRefHashMap(completedRefs)
+		tailHaves := planner.OrderedHaves(completedRefs)
 		cmds := convert.PlansToPushCommands(tailPlans, false)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, tailDesired, tailTargetRefs)
+		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, tailDesired, tailHaves)
 		if err != nil {
 			if errors.Is(err, git.NoErrAlreadyUpToDate) {
 				if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
@@ -2006,31 +2006,28 @@ func evenCheckpoints(chain []plumbing.Hash, numBatches int) []plumbing.Hash {
 	return checkpoints
 }
 
-// buildCheckpointHaves merges every checkpoint already pushed in this
-// batch with the already-completed branch tips into a single haves
-// map for the next checkpoint fetch. Under topo ordering each
-// checkpoint covers a different region of the graph: the latest one
-// is on the chain's frontier, but earlier checkpoints capture side
-// branches that aren't ancestors of the latest. Declaring all of
-// them keeps merge commits' deltas to genuinely-new content instead
-// of re-sending side-branch ancestry we already pushed.
+// buildCheckpointHaves lists the haves for the next checkpoint fetch: every
+// checkpoint already pushed in this batch, newest first, then the
+// already-completed branch tips. Under topo ordering each checkpoint covers
+// a different region of the graph: the latest one is on the chain's
+// frontier, but earlier checkpoints capture side branches that aren't
+// ancestors of the latest. Declaring all of them keeps merge commits' deltas
+// to genuinely-new content instead of re-sending side-branch ancestry we
+// already pushed.
 //
-// Each pushed checkpoint gets a synthetic ref name so the map
-// deduplicates by position; the wire only carries the hash values.
+// The fetch offers the haves in rounds from the front and stops once the
+// source is ready, which the newest checkpoint usually makes it.
 func buildCheckpointHaves(
-	tempRef plumbing.ReferenceName,
 	pushedCheckpoints []plumbing.Hash,
 	completedRefs map[plumbing.ReferenceName]plumbing.Hash,
-) map[plumbing.ReferenceName]plumbing.Hash {
-	haves := planner.CopyRefHashMap(completedRefs)
-	for i, h := range pushedCheckpoints {
-		if h.IsZero() {
-			continue
+) []plumbing.Hash {
+	haves := make([]plumbing.Hash, 0, len(pushedCheckpoints)+len(completedRefs))
+	for _, h := range slices.Backward(pushedCheckpoints) {
+		if !h.IsZero() {
+			haves = append(haves, h)
 		}
-		name := plumbing.ReferenceName(fmt.Sprintf("%s-have-%d", tempRef, i))
-		haves[name] = h
 	}
-	return haves
+	return append(haves, planner.OrderedHaves(completedRefs)...)
 }
 
 func packReaderForCheckpoint(
@@ -2043,7 +2040,7 @@ func packReaderForCheckpoint(
 	batchLimit int64,
 ) (io.ReadCloser, error) {
 	desired := singleGP(batch.Plan.SourceRef, batch.TempRef, checkpoint)
-	haves := buildCheckpointHaves(batch.TempRef, pushedCheckpoints, completedRefs)
+	haves := buildCheckpointHaves(pushedCheckpoints, completedRefs)
 	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, haves)
 	if err != nil {
 		return nil, fmt.Errorf("fetch checkpoint pack: %w", err)

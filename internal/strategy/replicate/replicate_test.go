@@ -16,16 +16,16 @@ import (
 )
 
 type fakeSourceService struct {
-	fetchPack func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
+	fetchPack func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error)
 }
 
 func (f fakeSourceService) FetchPack(
 	ctx context.Context,
 	conn gitproto.Conn,
 	desired map[plumbing.ReferenceName]gitproto.DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) (io.ReadCloser, error) {
-	return f.fetchPack(ctx, conn, desired, targetRefs)
+	return f.fetchPack(ctx, conn, desired, haves)
 }
 
 type fakeTargetPusher struct {
@@ -48,15 +48,15 @@ func TestExecuteReplicateRelaysUpdatesAndDeletesSeparately(t *testing.T) {
 	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
 
 	var gotDesired map[plumbing.ReferenceName]gitproto.DesiredRef
-	var gotHaves map[plumbing.ReferenceName]plumbing.Hash
+	var gotHaves []plumbing.Hash
 	var pushed []gitproto.PushCommand
 	var deleted []gitproto.PushCommand
 
 	result, err := Execute(context.Background(), Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, targetRefs map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
 				gotDesired = desired
-				gotHaves = targetRefs
+				gotHaves = haves
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -109,7 +109,7 @@ func TestExecuteReplicateRelaysUpdatesAndDeletesSeparately(t *testing.T) {
 	if len(gotDesired) != 1 || gotDesired[mainRef].SourceHash != newHash {
 		t.Fatalf("unexpected desired refs: %+v", gotDesired)
 	}
-	if gotHaves[mainRef] != oldHash {
+	if !slices.Contains(gotHaves, oldHash) {
 		t.Fatalf("expected target ref haves, got %+v", gotHaves)
 	}
 	if len(pushed) != 1 || pushed[0].Name != mainRef || pushed[0].New != newHash {
@@ -131,7 +131,7 @@ func TestExecuteReplicateDeletesBeforeUpdates(t *testing.T) {
 	var calls []string
 	_, err := Execute(t.Context(), Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -190,7 +190,7 @@ func TestExecuteReplicatePushesUpdatesPastRefusedDeletes(t *testing.T) {
 			var packed bool
 			result, err := Execute(t.Context(), Params{
 				SourceService: fakeSourceService{
-					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 						return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 					},
 				},

@@ -204,6 +204,8 @@ Capabilities are appended to the first `want` line, separated from the hash by a
 
 Response: a pkt-line stream that begins with NAK / ACK negotiation packets and transitions into pack data on sideband channel `0x01`. Channel `0x02` carries progress text; channel `0x03` is fatal.
 
+A v1 fetch sends every have in this one request, so the haves are capped at `gitproto.MaxHaves` (256), in the order the caller gives them.
+
 ### v2
 
 Request body is built by `EncodeCommand("fetch", capabilityArgs, commandArgs)`:
@@ -221,6 +223,20 @@ done\n
 The capability section is separated from the command-arg section by a delim packet (`0001`), and the whole body is terminated by a flush packet (`0000`). Filter features like `filter tree:0` go in the command-arg section, and so does `thin-pack` when the pack is relayed to a target that accepts thin packs.
 
 Response: pkt-line sections delimited by `0001`. The interesting section is `packfile`, where each subsequent pkt-line carries one byte of channel selector + payload (same sideband-64k encoding as v1).
+
+#### Have rounds
+
+A v2 fetch negotiates in rounds, as `git fetch` does, through go-git's `x/plumbing/transport.NegotiateV2` (`fetchV2` in `internal/gitproto/fetchv2.go`). The first round offers 16 haves without `done`, and each later round twice as many new ones, together with the haves the source acknowledged so far. The source answers a round with an `acknowledgments` section of `ACK <hash>` lines, or `NAK`. The rounds end when:
+
+- the source says `ready`, which it does once every want reaches an acknowledged have, and sends the pack in the same response;
+- the haves run out, and a round with no new haves says `done`;
+- after the first acknowledgment, 256 haves in a row go unacknowledged. The round that reaches that count says `done`.
+
+The haves are offered in the order the caller gives them, so the ones the source most likely shares go first. `planner.OrderedHaves` puts `main` and `master` first, then the other branches, tags and every other ref. A batched bootstrap offers the checkpoints it pushed newest first. Every fetch offers at most `gitproto.MaxHaves` (256) haves, however many refs the target holds.
+
+Over smart HTTP and remote helpers each round is a request of its own, and the source remembers nothing between them. Over SSH every round goes to the same `upload-pack`, which keeps serving commands until its input closes.
+
+When every want is already among the haves, `fetchV2` sends a single request with `done`, and the source answers with an empty pack that a relay pushes with the ref updates.
 
 ### Demux
 
