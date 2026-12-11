@@ -16,50 +16,50 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 )
 
-// roundConn answers each upload-pack request with what respond returns for
-// it, and keeps the requests' lines.
-type roundConn struct {
+// uploadPackConn answers each upload-pack request with what respond returns
+// for it, and keeps the requests' lines.
+type uploadPackConn struct {
 	t       *testing.T
-	respond func(round int, lines []string) string
+	respond func(n int, lines []string) string
 
 	mu       sync.Mutex
 	requests [][]string
 	closed   []bool
 }
 
-func (c *roundConn) RequestInfoRefs(context.Context, string, string) ([]byte, error) {
+func (c *uploadPackConn) RequestInfoRefs(context.Context, string, string) ([]byte, error) {
 	return nil, errors.New("unexpected RequestInfoRefs call")
 }
 
-func (c *roundConn) PostRPCStreamBody(_ context.Context, _ string, body io.Reader, _ bool, _ string) (io.ReadCloser, error) {
+func (c *uploadPackConn) PostRPCStreamBody(_ context.Context, _ string, body io.Reader, _ bool, _ string) (io.ReadCloser, error) {
 	raw, err := io.ReadAll(body)
 	if err != nil {
 		return nil, err
 	}
 	lines := readV2FetchRequestLines(c.t, raw)
 	c.mu.Lock()
-	round := len(c.requests)
+	n := len(c.requests)
 	c.requests = append(c.requests, lines)
 	c.closed = append(c.closed, false)
 	c.mu.Unlock()
-	return &roundBody{Reader: strings.NewReader(c.respond(round, lines)), conn: c, round: round}, nil
+	return &uploadPackBody{Reader: strings.NewReader(c.respond(n, lines)), conn: c, n: n}, nil
 }
 
-func (c *roundConn) Endpoint() *url.URL          { return &url.URL{Scheme: "https", Host: "example.com"} }
-func (c *roundConn) ProgressWriter() io.Writer   { return nil }
-func (c *roundConn) SetProgressWriter(io.Writer) {}
-func (c *roundConn) Close() error                { return nil }
+func (c *uploadPackConn) Endpoint() *url.URL          { return &url.URL{Scheme: "https", Host: "example.com"} }
+func (c *uploadPackConn) ProgressWriter() io.Writer   { return nil }
+func (c *uploadPackConn) SetProgressWriter(io.Writer) {}
+func (c *uploadPackConn) Close() error                { return nil }
 
-type roundBody struct {
+type uploadPackBody struct {
 	io.Reader
 
-	conn  *roundConn
-	round int
+	conn *uploadPackConn
+	n    int
 }
 
-func (b *roundBody) Close() error {
+func (b *uploadPackBody) Close() error {
 	b.conn.mu.Lock()
-	b.conn.closed[b.round] = true
+	b.conn.closed[b.n] = true
 	b.conn.mu.Unlock()
 	return nil
 }
@@ -118,52 +118,12 @@ func readPack(t *testing.T, rc io.ReadCloser) {
 
 var testV2Caps = &V2Capabilities{Caps: map[string]string{"fetch": ""}}
 
-func TestFetchV2StopsAtReady(t *testing.T) {
+// Every have goes in the one request with done, so a source cannot say it
+// is ready before it has seen a tip the new history builds on.
+func TestFetchV2OffersCappedHavesInOneRequest(t *testing.T) {
 	t.Parallel()
-	want := testHashes(1, 0)
-	haves := testHashes(40, 100)
-	conn := &roundConn{t: t, respond: func(round int, _ []string) string {
-		if round == 0 {
-			return pkt("acknowledgments\n") + pkt("ACK "+haves[3].String()+"\n") + "0000"
-		}
-		return packResponse(haves[20])
-	}}
-
-	rc, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: want, haves: haves})
-	if err != nil {
-		t.Fatalf("fetchV2: %v", err)
-	}
-	readPack(t, rc)
-
-	if len(conn.requests) != 2 {
-		t.Fatalf("requests = %d, want 2", len(conn.requests))
-	}
-	if got := havesOf(conn.requests[0]); !slices.Equal(got, haves[:16]) {
-		t.Errorf("round 1 haves = %v, want the first 16 in order", got)
-	}
-	wantRound2 := append([]plumbing.Hash{haves[3]}, haves[16:]...)
-	if got := havesOf(conn.requests[1]); !slices.Equal(got, wantRound2) {
-		t.Errorf("round 2 haves = %v, want the common have and then the rest", got)
-	}
-	for i, lines := range conn.requests {
-		if containsLine(lines, "done") {
-			t.Errorf("round %d sent done before the source was ready", i+1)
-		}
-	}
-	if !conn.closed[0] || !conn.closed[1] {
-		t.Errorf("closed = %v, want every response closed", conn.closed)
-	}
-}
-
-func TestFetchV2SendsDoneWhenHavesRunOut(t *testing.T) {
-	t.Parallel()
-	haves := testHashes(20, 100)
-	conn := &roundConn{t: t, respond: func(_ int, lines []string) string {
-		if containsLine(lines, "done") {
-			return packResponse()
-		}
-		return nakResponse()
-	}}
+	haves := testHashes(MaxHaves+40, 100)
+	conn := &uploadPackConn{t: t, respond: func(int, []string) string { return packResponse(haves[3]) }}
 
 	rc, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: testHashes(1, 0), haves: haves})
 	if err != nil {
@@ -171,68 +131,23 @@ func TestFetchV2SendsDoneWhenHavesRunOut(t *testing.T) {
 	}
 	readPack(t, rc)
 
-	var got [][]plumbing.Hash
-	for _, lines := range conn.requests {
-		got = append(got, havesOf(lines))
+	if len(conn.requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(conn.requests))
 	}
-	want := [][]plumbing.Hash{haves[:16], haves[16:], nil}
-	if len(got) != len(want) {
-		t.Fatalf("rounds = %d, want %d", len(got), len(want))
+	if got := havesOf(conn.requests[0]); !slices.Equal(got, haves[:MaxHaves]) {
+		t.Errorf("offered %d haves, want the first %d in order", len(got), MaxHaves)
 	}
-	for i := range want {
-		if !slices.Equal(got[i], want[i]) {
-			t.Errorf("round %d haves = %v, want %v", i+1, got[i], want[i])
-		}
+	if !containsLine(conn.requests[0], "done") {
+		t.Error("request lacks done")
 	}
-	if !containsLine(conn.requests[2], "done") {
-		t.Error("last round did not send done")
-	}
-}
-
-func TestFetchV2OffersAtMostMaxHaves(t *testing.T) {
-	t.Parallel()
-	haves := testHashes(10*MaxHaves, 100)
-	conn := &roundConn{t: t, respond: func(_ int, lines []string) string {
-		if containsLine(lines, "done") {
-			return packResponse()
-		}
-		return nakResponse()
-	}}
-
-	rc, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: testHashes(1, 0), haves: haves})
-	if err != nil {
-		t.Fatalf("fetchV2: %v", err)
-	}
-	readPack(t, rc)
-
-	var offered []plumbing.Hash
-	for _, lines := range conn.requests {
-		offered = append(offered, havesOf(lines)...)
-	}
-	if !slices.Equal(offered, haves[:MaxHaves]) {
-		t.Fatalf("offered %d haves, want the first %d in order", len(offered), MaxHaves)
-	}
-}
-
-func TestFetchV2WantsAmongHavesSendsDone(t *testing.T) {
-	t.Parallel()
-	want := testHashes(1, 0)
-	conn := &roundConn{t: t, respond: func(int, []string) string { return packResponse() }}
-
-	rc, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: want, haves: want})
-	if err != nil {
-		t.Fatalf("fetchV2: %v", err)
-	}
-	readPack(t, rc)
-
-	if len(conn.requests) != 1 || !containsLine(conn.requests[0], "done") {
-		t.Fatalf("requests = %q, want one request with done", conn.requests)
+	if !conn.closed[0] {
+		t.Error("response left open")
 	}
 }
 
 func TestFetchV2SetsRequestedArguments(t *testing.T) {
 	t.Parallel()
-	conn := &roundConn{t: t, respond: func(int, []string) string { return packResponse() }}
+	conn := &uploadPackConn{t: t, respond: func(int, []string) string { return packResponse() }}
 
 	rc, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{
 		wants:      testHashes(1, 0),
@@ -268,7 +183,7 @@ func TestFetchV2ResponseErrors(t *testing.T) {
 		{
 			name:  "no packfile after done",
 			resp:  nakResponse(),
-			check: func(err error) bool { return strings.Contains(err.Error(), "no packfile after done") },
+			check: func(err error) bool { return strings.Contains(err.Error(), "without packfile after done") },
 		},
 		{
 			name:  "flush only",
@@ -294,7 +209,7 @@ func TestFetchV2ResponseErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			conn := &roundConn{t: t, respond: func(int, []string) string { return tt.resp }}
+			conn := &uploadPackConn{t: t, respond: func(int, []string) string { return tt.resp }}
 			_, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: testHashes(1, 0)})
 			if err == nil || !tt.check(err) {
 				t.Fatalf("error = %v", err)
@@ -311,14 +226,14 @@ func TestFetchV2ResponseErrors(t *testing.T) {
 func TestLimitHaves(t *testing.T) {
 	t.Parallel()
 	hs := testHashes(3, 0)
-	got := limitHaves([]plumbing.Hash{hs[2], plumbing.ZeroHash, hs[0], hs[2], hs[1]})
+	got := LimitHaves([]plumbing.Hash{hs[2], plumbing.ZeroHash, hs[0], hs[2], hs[1]})
 	if want := []plumbing.Hash{hs[2], hs[0], hs[1]}; !slices.Equal(got, want) {
-		t.Fatalf("limitHaves = %v, want %v", got, want)
+		t.Fatalf("LimitHaves = %v, want %v", got, want)
 	}
 
 	many := testHashes(MaxHaves+10, 0)
-	if got := limitHaves(many); !slices.Equal(got, many[:MaxHaves]) {
-		t.Fatalf("limitHaves kept %d, want the first %d", len(got), MaxHaves)
+	if got := LimitHaves(many); !slices.Equal(got, many[:MaxHaves]) {
+		t.Fatalf("LimitHaves kept %d, want the first %d", len(got), MaxHaves)
 	}
 }
 

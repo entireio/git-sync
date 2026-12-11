@@ -288,10 +288,10 @@ func buildV1UploadPackBody(
 	if err := req.Encode(&buf); err != nil {
 		return nil, nil, fmt.Errorf("encode upload-request: %w", err)
 	}
-	// v0 and v1 send every have in one request with "done". Without
-	// rounds, the cap and the caller's order are what keep the source's
-	// work before the first pack byte bounded.
-	uphav := &packp.UploadHaves{Haves: limitHaves(haves), Done: true}
+	// As with v2, the haves go in one request with "done". The cap and the
+	// caller's order keep the source's work before the first pack byte
+	// bounded.
+	uphav := &packp.UploadHaves{Haves: LimitHaves(haves), Done: true}
 	if err := uphav.Encode(&buf); err != nil {
 		return nil, nil, fmt.Errorf("encode upload-haves: %w", err)
 	}

@@ -43,9 +43,9 @@ func FetchHaves(
 }
 
 // OrderedHaves returns the hashes of refs as an ordered have list, the ones
-// the source most likely shares first. A fetch offers haves in rounds from
-// the front, stops once the source is ready, and offers at most a capped
-// number of them, so the order decides which get offered at all.
+// the source most likely shares first. A fetch offers at most a capped
+// number of haves from the front, so the order decides which get offered at
+// all.
 //
 // The refs named in first come first, in their order. They are the refs the
 // run is about to change, whose current values the new history most likely

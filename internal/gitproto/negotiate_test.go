@@ -85,7 +85,7 @@ func TestRemoteErrorKeptToOneSafeLine(t *testing.T) {
 			return err
 		},
 		"fetch": func(r string) error {
-			conn := &roundConn{t: t, respond: func(int, []string) string { return r }}
+			conn := &uploadPackConn{t: t, respond: func(int, []string) string { return r }}
 			_, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: testHashes(1, 0)})
 			return err
 		},
@@ -294,7 +294,7 @@ func TestHasCommits_WantFallbackBatchesWithinMaxHaves(t *testing.T) {
 	header := []byte("PACK\x00\x00\x00\x02\x00\x00\x00\x00")
 	sum := sha1.Sum(header)
 	emptyPack := string(header) + string(sum[:])
-	conn := &roundConn{t: t, respond: func(int, []string) string {
+	conn := &uploadPackConn{t: t, respond: func(int, []string) string {
 		return pkt("packfile\n") + pkt("\x01"+emptyPack) + "0000"
 	}}
 	service := &RefService{Protocol: "v2", V2Caps: testV2Caps}
