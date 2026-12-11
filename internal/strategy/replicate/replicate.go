@@ -88,7 +88,7 @@ func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan
 		return nil
 	}
 	desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs))
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(updatePlans)))
 	if err != nil {
 		return fmt.Errorf("fetch source pack: %w", err)
 	}

@@ -56,7 +56,7 @@ func Execute(ctx context.Context, p Params, cfg planner.PlanConfig) (Result, err
 	cmds := convert.PlansToPushCommands(p.PushPlans, p.ForceBlind)
 	if ok, reason := canRelay(cfg.Force, cfg.Prune, false, p.PushPlans); ok {
 		desired := convert.DesiredRefsForPlans(p.DesiredRefs, p.PushPlans)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs))
+		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(p.PushPlans)))
 		if err != nil {
 			return Result{}, fmt.Errorf("fetch source pack: %w", err)
 		}

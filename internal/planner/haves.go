@@ -44,16 +44,33 @@ func FetchHaves(
 
 // OrderedHaves returns the hashes of refs as an ordered have list, the ones
 // the source most likely shares first. A fetch offers haves in rounds from
-// the front and stops once the source is ready, so the order decides how
-// many get offered.
+// the front, stops once the source is ready, and offers at most a capped
+// number of them, so the order decides which get offered at all.
 //
-// main and master come first, as most history builds on them, then the
-// other branches, then tags, then every other ref. Within each group refs
-// are ordered by name, so the list is the same from run to run.
-func OrderedHaves(refs map[plumbing.ReferenceName]plumbing.Hash) []plumbing.Hash {
-	names := make([]plumbing.ReferenceName, 0, len(refs))
+// The refs named in first come first, in their order. They are the refs the
+// run is about to change, whose current values the new history most likely
+// builds on. A ref with a history of its own, such as a checkpoint branch,
+// shares nothing with main, so a pack for it is only small when its own old
+// tip is offered. Names in first that refs lacks are skipped.
+//
+// Then come main and master, as most history builds on them, then the other
+// branches, then tags, then every other ref. Within each group refs are
+// ordered by name, so the list is the same from run to run.
+func OrderedHaves(refs map[plumbing.ReferenceName]plumbing.Hash, first []plumbing.ReferenceName) []plumbing.Hash {
+	placed := make(map[plumbing.ReferenceName]struct{}, len(first))
+	haves := make([]plumbing.Hash, 0, len(refs))
+	for _, name := range first {
+		if _, ok := placed[name]; ok {
+			continue
+		}
+		if hash := refs[name]; !hash.IsZero() {
+			placed[name] = struct{}{}
+			haves = append(haves, hash)
+		}
+	}
+	names := make([]plumbing.ReferenceName, 0, len(refs)-len(placed))
 	for name, hash := range refs {
-		if !hash.IsZero() {
+		if _, ok := placed[name]; !ok && !hash.IsZero() {
 			names = append(names, name)
 		}
 	}
@@ -63,11 +80,35 @@ func OrderedHaves(refs map[plumbing.ReferenceName]plumbing.Hash) []plumbing.Hash
 		}
 		return cmp.Compare(a, b)
 	})
-	haves := make([]plumbing.Hash, len(names))
-	for i, name := range names {
-		haves[i] = refs[name]
+	for _, name := range names {
+		haves = append(haves, refs[name])
 	}
 	return haves
+}
+
+// PlannedHaveRefs names the target refs whose values a fetch for plans offers
+// first: each planned ref, and the batched-bootstrap temp ref that holds the
+// resume point of a create that did not finish.
+func PlannedHaveRefs(plans []BranchPlan) []plumbing.ReferenceName {
+	names := make([]plumbing.ReferenceName, 0, 2*len(plans))
+	for _, plan := range plans {
+		names = append(names, plan.TargetRef, BootstrapTempRef(plan.TargetRef))
+	}
+	return names
+}
+
+// ChangedHaveRefs names, in name order, the desired target refs that refs
+// holds with a value other than the source's. They are the refs a fetch of
+// desired is about to change, before any plan exists.
+func ChangedHaveRefs(desired map[plumbing.ReferenceName]DesiredRef, refs map[plumbing.ReferenceName]plumbing.Hash) []plumbing.ReferenceName {
+	names := make([]plumbing.ReferenceName, 0, len(desired))
+	for _, ref := range desired {
+		if hash := refs[ref.TargetRef]; !hash.IsZero() && hash != ref.SourceHash {
+			names = append(names, ref.TargetRef)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func haveRank(name plumbing.ReferenceName) int {

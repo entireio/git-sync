@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -377,5 +378,50 @@ func TestToGP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The updated ref's old tip goes first even when hundreds of refs sort ahead
+// of it, so the cap on haves never drops the base of its new history.
+func TestExecuteIncrementalOffersUpdatedRefFirst(t *testing.T) {
+	t.Parallel()
+	ckpt := plumbing.NewBranchReferenceName("entire/checkpoints/v1")
+	oldHash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
+	targetRefs := map[plumbing.ReferenceName]plumbing.Hash{ckpt: oldHash}
+	for i := range 300 {
+		targetRefs[plumbing.NewBranchReferenceName(fmt.Sprintf("a/%03d", i))] = plumbing.NewHash(fmt.Sprintf("%040x", i+16))
+	}
+
+	var gotHaves []plumbing.Hash
+	_, err := Execute(context.Background(), Params{
+		SourceService: fakeSourceService{
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
+				gotHaves = haves
+				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
+			},
+		},
+		TargetPusher: fakeTargetPusher{
+			pushPack: func(_ context.Context, _ []gitproto.PushCommand, pack io.ReadCloser) error {
+				return pack.Close()
+			},
+		},
+		DesiredRefs: map[plumbing.ReferenceName]planner.DesiredRef{
+			ckpt: {SourceRef: ckpt, TargetRef: ckpt, SourceHash: newHash, Kind: planner.RefKindBranch},
+		},
+		TargetRefs: targetRefs,
+		PushPlans: []planner.BranchPlan{{
+			SourceRef: ckpt, TargetRef: ckpt, SourceHash: newHash, TargetHash: oldHash,
+			Kind: planner.RefKindBranch, Action: planner.ActionUpdate,
+		}},
+		CanRelay: func(bool, bool, bool, []planner.BranchPlan) (bool, string) {
+			return true, testReasonFastForward
+		},
+	}, planner.PlanConfig{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if len(gotHaves) == 0 || gotHaves[0] != oldHash {
+		t.Fatalf("first have = %v, want %s", gotHaves[:min(len(gotHaves), 1)], oldHash)
 	}
 }

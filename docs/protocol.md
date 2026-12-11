@@ -232,7 +232,7 @@ A v2 fetch negotiates in rounds, as `git fetch` does, through go-git's `x/plumbi
 - the haves run out, and a round with no new haves says `done`;
 - after the first acknowledgment, 256 haves in a row go unacknowledged. The round that reaches that count says `done`.
 
-The haves are offered in the order the caller gives them, so the ones the source most likely shares go first. `planner.OrderedHaves` puts `main` and `master` first, then the other branches, tags and every other ref. A batched bootstrap offers the checkpoints it pushed newest first. Every fetch offers at most `gitproto.MaxHaves` (256) haves, however many refs the target holds.
+The haves are offered in the order the caller gives them, so the ones the source most likely shares go first. `planner.OrderedHaves` puts first the current values of the refs the run changes, and the batched-bootstrap temp refs that hold their resume points. A ref with a history of its own, such as `refs/heads/entire/checkpoints/v1`, shares nothing with `main`, so its pack is small only when its own old tip is offered. Then come `main` and `master`, then the other branches, tags and every other ref. A batched bootstrap offers the checkpoints it pushed newest first. Every fetch offers at most `gitproto.MaxHaves` (256) haves, however many refs the target holds.
 
 Over smart HTTP and remote helpers each round is a request of its own, and the source remembers nothing between them. Over SSH every round goes to the same `upload-pack`, which keeps serving commands until its input closes.
 

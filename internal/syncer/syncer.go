@@ -1169,7 +1169,7 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 		if closureFetched {
 			return nil
 		}
-		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap)); err != nil {
+		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap))); err != nil {
 			if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 				return fmt.Errorf("fetch to store: %w", err)
 			}
@@ -1671,7 +1671,7 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	}
 
 	gpDesired := convert.DesiredRefs(desiredRefs)
-	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap)); err != nil {
+	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap))); err != nil {
 		if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 			return FetchResult{}, fmt.Errorf("fetch to store: %w", err)
 		}
