@@ -1,0 +1,197 @@
+Add go mod bumps for:
+
+
+
+<pasted_content id="dd41">
+Vulnerability #1: GO-2026-7052
+14
+    Excessive CPU usage in ReverseProxy when forwarding many trailers in
+15
+    net/http/httputil
+16
+  More info: https://pkg.go.dev/vuln/GO-2026-7052
+17
+  Module: golang.org/x/net
+18
+    Found in: golang.org/x/net@v0.63.0
+19
+    Fixed in: golang.org/x/net@v0.64.0
+20
+
+21
+  Standard library
+22
+    Found in: net/http/internal/http2@go1.27.4
+23
+    Fixed in: net/http/internal/http2@go1.27.5
+24
+    Example traces found:
+25
+Error:       #1: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.NetHTTPClientConn.Close
+26
+Error:       #2: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.NetHTTPClientConn.Close
+27
+Error:       #3: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.NetHTTPClientConn.RoundTrip
+28
+Error:       #4: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.NetHTTPClientConn.RoundTrip
+29
+Error:       #5: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.AddConn
+30
+Error:       #6: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.AddConn
+31
+Error:       #7: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut, which eventually calls http2.Transport.CloseIdleConnections
+32
+Error:       #8: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut, which eventually calls http2.Transport.CloseIdleConnections
+33
+Error:       #9: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.NewClientConn
+34
+Error:       #10: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.NewClientConn
+35
+Error:       #11: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.RoundTrip
+36
+Error:       #12: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.RoundTrip
+37
+Error:       #13: internal/gitproto/push.go:1164:31: gitproto.prefixedLineWriter.Write calls io.WriteString, which eventually calls http2.chunkWriter.Write
+38
+Error:       #14: internal/gitproto/push.go:1164:31: gitproto.prefixedLineWriter.Write calls io.WriteString, which eventually calls http2.chunkWriter.Write
+39
+Error:       #15: internal/gitproto/smarthttp.go:839:2: gitproto.HTTPConn.EnsureAuthForService calls http2.gzipReader.Close
+40
+Error:       #16: internal/gitproto/smarthttp.go:839:2: gitproto.HTTPConn.EnsureAuthForService calls http2.gzipReader.Close
+41
+Error:       #17: internal/syncer/stats.go:278:29: syncer.countingReadCloser.Read calls http2.gzipReader.Read
+42
+Error:       #18: internal/syncer/stats.go:278:29: syncer.countingReadCloser.Read calls http2.gzipReader.Read
+43
+Error:       #19: internal/syncertest/repo.go:44:36: syncertest.SetRefAtBranch calls filesystem.ReferenceStorage.SetReference, which eventually calls http2.responseWriterState.declareTrailer
+44
+Error:       #20: internal/syncertest/repo.go:44:36: syncertest.SetRefAtBranch calls filesystem.ReferenceStorage.SetReference, which eventually calls http2.responseWriterState.declareTrailer
+45
+Error:       #21: internal/gitproto/push.go:1164:31: gitproto.prefixedLineWriter.Write calls io.WriteString, which eventually calls http2.stickyErrWriter.Write
+46
+Error:       #22: internal/gitproto/push.go:1164:31: gitproto.prefixedLineWriter.Write calls io.WriteString, which eventually calls http2.stickyErrWriter.Write
+47
+Error:       #23: internal/gitproto/smarthttp.go:839:2: gitproto.HTTPConn.EnsureAuthForService calls http2.transportResponseBody.Close
+48
+Error:       #24: internal/gitproto/smarthttp.go:839:2: gitproto.HTTPConn.EnsureAuthForService calls http2.transportResponseBody.Close
+49
+Error:       #25: internal/syncer/stats.go:278:29: syncer.countingReadCloser.Read calls http2.transportResponseBody.Read
+50
+Error:       #26: internal/syncer/stats.go:278:29: syncer.countingReadCloser.Read calls http2.transportResponseBody.Read
+51
+Error:       #27: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut
+52
+Error:       #28: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut
+53
+
+54
+Vulnerability #2: GO-2026-7051
+55
+    Excessive CPU consumption in IDNA processing in net/http
+56
+  More info: https://pkg.go.dev/vuln/GO-2026-7051
+57
+  Module: golang.org/x/net
+58
+    Found in: golang.org/x/net@v0.63.0
+59
+    Fixed in: golang.org/x/net@v0.64.0
+60
+
+61
+  Standard library
+62
+    Found in: net/http@go1.27.4
+63
+    Fixed in: net/http@go1.27.5
+64
+    Example traces found:
+65
+Error:       #1: internal/gitproto/smarthttp.go:1097:23: gitproto.HTTPConn.doInfoRefsRequest calls http.Client.Do
+66
+Error:       #2: internal/gitproto/smarthttp.go:1097:23: gitproto.HTTPConn.doInfoRefsRequest calls http.Client.Do
+67
+Error:       #3: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut, which calls http.Transport.CloseIdleConnections
+68
+Error:       #4: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut, which calls http.Transport.CloseIdleConnections
+69
+Error:       #5: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip
+70
+Error:       #6: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip
+71
+Error:       #7: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.NetHTTPClientConn.RoundTrip
+72
+Error:       #8: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.NetHTTPClientConn.RoundTrip
+73
+Error:       #9: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.AddConn
+74
+Error:       #10: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.AddConn
+75
+Error:       #11: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.RoundTrip
+76
+Error:       #12: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls http2.Transport.RoundTrip
+77
+Error:       #13: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls httpcommon.EncodeHeaders
+78
+Error:       #14: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip, which eventually calls httpcommon.EncodeHeaders
+79
+
+80
+Vulnerability #3: GO-2026-7049
+81
+    HTTPS proxy HTTP/2 connection pooled under target authority in net/http
+82
+  More info: https://pkg.go.dev/vuln/GO-2026-7049
+83
+  Standard library
+84
+    Found in: net/http@go1.27.4
+85
+    Fixed in: net/http@go1.27.5
+86
+    Example traces found:
+87
+Error:       #1: internal/gitproto/smarthttp.go:1097:23: gitproto.HTTPConn.doInfoRefsRequest calls http.Client.Do
+88
+Error:       #2: internal/gitproto/smarthttp.go:164:38: gitproto.dumpOutgoingRequest calls httputil.DumpRequestOut, which calls http.Transport.CloseIdleConnections
+89
+Error:       #3: internal/syncer/stats.go:241:31: syncer.countingRoundTripper.RoundTrip calls http.Transport.RoundTrip
+90
+
+91
+Vulnerability #4: GO-2026-7038
+92
+    Excessive memory consumption from unused JSON errors in decoding in
+93
+    encoding/json
+94
+  More info: https://pkg.go.dev/vuln/GO-2026-7038
+95
+  Standard library
+96
+    Found in: encoding/json@go1.27.4
+97
+    Fixed in: encoding/json@go1.27.5
+98
+    Example traces found:
+99
+Error:       #1: internal/strategy/bootstrap/github_preflight.go:173:40: bootstrap.requestGitHubRepoSize calls json.Decoder.Decode
+100
+Error:       #2: internal/strategy/bootstrap/github_preflight.go:173:40: bootstrap.requestGitHubRepoSize calls json.Decoder.Decode
+101
+Error:       #3: internal/syncer/syncer.go:404:24: syncer.FetchResult.MarshalJSON calls json.Marshal, which calls json.Marshal
+102
+Error:       #4: internal/syncer/syncer.go:404:24: syncer.FetchResult.MarshalJSON calls json.Marshal, which calls json.Marshal
+103
+Error:       #5: internal/syncer/syncer.go:779:18: syncer.resolveAncestry calls slog.Logger.Debug, which eventually calls json.MarshalEncode
+104
+Error:       #6: internal/syncer/syncer.go:779:18: syncer.resolveAncestry calls slog.Logger.Debug, which eventually calls json.MarshalEncode
+105
+Error:       #7: internal/strategy/bootstrap/github_preflight.go:173:40: bootstrap.requestGitHubRepoSize calls json.Decoder.Decode, which calls json.Unmarshal
+106
+Error:       #8: internal/strategy/bootstrap/github_preflight.go:173:40: bootstrap.requestGitHubRepoSize calls json.Decoder.Decode, which calls json.Unmarshal
+</pasted_content id="dd41">
+
+---
+
+go ahead, then fix findings for https://entire.com/gh/entireio/-/trails/3173/changes/git-sync/25

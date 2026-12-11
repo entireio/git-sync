@@ -1,0 +1,52 @@
+{
+  "cli_version": "0.13.7-nightly.202612050615.a1966955a.0.20261207235829-a1a0aeee4a4c",
+  "checkpoint_id": "01M9JWMZJ4P6NS031WHQZZJDH4",
+  "session_id": "f61f2d8e-cf05-4766-9ced-0419301650a1",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-11T15:48:22.335915775Z",
+  "branch": "paulo/ent-4683-git-sync-negotiate-haves-in-rounds-instead-of",
+  "checkpoints_count": 2,
+  "save_step_count": 1,
+  "files_touched": [
+    "go.mod",
+    "go.sum",
+    "mise.toml"
+  ],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "211e3c127cde",
+  "checkpoint_transcript_start": 926,
+  "transcript_lines_at_start": 926,
+  "compact_transcript_start": 132,
+  "token_usage": {
+    "input_tokens": 14,
+    "cache_creation_tokens": 9195,
+    "cache_read_tokens": 1013357,
+    "output_tokens": 2147,
+    "api_call_count": 7
+  },
+  "session_token_usage": {
+    "input_tokens": 230,
+    "cache_creation_tokens": 411801,
+    "cache_read_tokens": 17882587,
+    "output_tokens": 82810,
+    "api_call_count": 113
+  },
+  "redaction": {
+    "replacements": 2,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 2,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 7
+  }
+}
