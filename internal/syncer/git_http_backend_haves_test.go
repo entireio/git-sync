@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -133,4 +134,121 @@ func packObjectCount(t *testing.T, pack []byte) uint32 {
 		t.Fatalf("not a pack: %q", pack[:min(len(pack), 12)])
 	}
 	return binary.BigEndian.Uint32(pack[8:12])
+}
+
+// Branches the target already holds at the source's hash are not wanted by
+// the planning fetch. Wanting them sent the history of every one whose tip
+// fell past the capped haves, which went over a small object limit before
+// anything was pushed.
+func TestRun_GitHTTPBackendSyncPlanningSkipsUnchangedBranches(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skip("set GITSYNC_E2E_GIT_HTTP_BACKEND=1 to run git-http-backend integration test")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	root := t.TempDir()
+	sourceBare := filepath.Join(root, "source.git")
+	targetBare := filepath.Join(root, "target.git")
+	runGit(t, root, "init", "--bare", sourceBare)
+	runGit(t, root, "init", "--bare", targetBare)
+	runGit(t, targetBare, "config", "http.receivepack", "true")
+	fastImport(t, sourceBare, haveCapSourceStream())
+
+	server := newGitHTTPBackendServer(t, root)
+	defer server.Close()
+	cfg := Config{
+		Source: Endpoint{URL: server.RepoURL("source.git")},
+		Target: Endpoint{URL: server.RepoURL("target.git")},
+	}
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatalf("seed: %v\n%s", err, server.Stderr())
+	}
+
+	fastImport(t, sourceBare, "commit refs/heads/main\n"+fastImportCommitter(5000)+fastImportData("main again")+
+		"from refs/heads/main^0\nM 100644 inline README.md\n"+fastImportData("main again\n")+"\n")
+	cfg.MaterializedMaxObjects = 10
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("sync one new commit on main: %v\n%s", err, server.Stderr())
+	}
+	if result.Pushed != 1 {
+		t.Fatalf("result = %+v, want main pushed", result)
+	}
+	assertGitRefEqual(t, sourceBare, targetBare, "refs/heads/main")
+}
+
+// A merge of a branch the target already holds needs none of that branch's
+// objects. Its tip has to be offered before the source decides what to
+// send, even when its name sorts behind many others, or its history comes
+// along again and the pack goes over the limit.
+func TestRun_GitHTTPBackendSyncMergeOfHeldBranchStaysSmall(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skip("set GITSYNC_E2E_GIT_HTTP_BACKEND=1 to run git-http-backend integration test")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	const maxPack = 1 << 20
+
+	for _, mode := range []string{modeSync, modeReplicate} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			sourceBare := filepath.Join(root, "source.git")
+			targetBare := filepath.Join(root, "target.git")
+			runGit(t, root, "init", "--bare", sourceBare)
+			runGit(t, root, "init", "--bare", targetBare)
+			runGit(t, targetBare, "config", "http.receivepack", "true")
+			fastImport(t, sourceBare, mergeSourceStream(2*maxPack))
+
+			server := newGitHTTPBackendServer(t, root)
+			defer server.Close()
+			cfg := Config{
+				Source: Endpoint{URL: server.RepoURL("source.git")},
+				Target: Endpoint{URL: server.RepoURL("target.git")},
+				Mode:   mode,
+			}
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatalf("seed: %v\n%s", err, server.Stderr())
+			}
+
+			fastImport(t, sourceBare, "commit refs/heads/main\n"+fastImportCommitter(5000)+fastImportData("merge topic")+
+				"from refs/heads/main^0\nmerge refs/heads/zz/topic^0\nM 100644 inline big.bin\n"+fastImportData(mergeTopicBlob(2*maxPack))+"\n")
+			cfg.MaxPackBytes = maxPack
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatalf("sync the merge: %v\n%s", err, server.Stderr())
+			}
+			assertGitRefEqual(t, sourceBare, targetBare, "refs/heads/main")
+			if got := packObjectCount(t, server.LastPack(t, "target.git")); got > 3 {
+				t.Fatalf("pack holds %d objects, want at most 3 for the merge commit", got)
+			}
+		})
+	}
+}
+
+// mergeSourceStream is a fast-import stream for main, twenty branches that
+// sort ahead of zz/topic, and zz/topic itself, which adds an incompressible
+// blob of size bytes on top of main.
+func mergeSourceStream(size int) string {
+	var b strings.Builder
+	b.WriteString("blob\nmark :1\n" + fastImportData("main\n"))
+	b.WriteString("commit refs/heads/main\nmark :2\n" + fastImportCommitter(0) + fastImportData("main") + "M 100644 :1 README.md\n\n")
+	for i := range 20 {
+		fmt.Fprintf(&b, "commit refs/heads/b/%02d\n%s%sfrom :2\n\n", i, fastImportCommitter(i+1), fastImportData(fmt.Sprintf("branch %d", i)))
+	}
+	fmt.Fprintf(&b, "commit refs/heads/zz/topic\n%s%sfrom :2\nM 100644 inline big.bin\n%s\n",
+		fastImportCommitter(100), fastImportData("topic"), fastImportData(mergeTopicBlob(size)))
+	return b.String()
+}
+
+func mergeTopicBlob(size int) string {
+	rng := rand.New(rand.NewPCG(1, 2))
+	buf := make([]byte, size)
+	for i := range buf {
+		buf[i] = byte(rng.Uint32())
+	}
+	return string(buf)
 }
