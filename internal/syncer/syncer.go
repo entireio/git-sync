@@ -73,6 +73,7 @@ type Config struct {
 	BootstrapLogger               *slog.Logger
 	BootstrapFallbackMaxPackBytes int64
 	BootstrapBatchThreshold       int
+	ResumePartialBootstrap        bool
 	Branches                      []string
 	Mappings                      []RefMapping
 	AllRefs                       bool
@@ -1271,22 +1272,11 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 	}
 
 	batchable := s.sourceService.SupportsBootstrapBatch()
-	if batchable && s.cfg.BootstrapBatchThreshold > 0 && s.cfg.TargetMaxPackBytes <= 0 {
-		missing := 0
-		for name := range desiredRefs {
-			if s.target.refMap[name].IsZero() {
-				missing++
-			}
-		}
-		if missing >= s.cfg.BootstrapBatchThreshold || s.hasBootstrapResumeMarker(desiredRefs) {
-			s.cfg.TargetMaxPackBytes = bstrap.DefaultTargetMaxPackBytes
-			if limit := s.cfg.MaxPackBytes; limit > 0 {
-				s.cfg.TargetMaxPackBytes = min(limit, s.cfg.TargetMaxPackBytes)
-			}
-		}
-	}
 	takeBootstrap, bootstrapReason := s.replicateBootstrapRoute(desiredRefs, batchable)
 	if takeBootstrap {
+		if batchable && s.cfg.BootstrapBatchThreshold > 0 && (len(desiredRefs) >= s.cfg.BootstrapBatchThreshold || bootstrapReason == planner.ReasonBootstrapResumeMarker) {
+			s.applyBootstrapBudget()
+		}
 		if s.cfg.DryRun {
 			plans, err := planner.BuildBootstrapPlans(desiredRefs, s.target.refMap)
 			if err != nil {
@@ -1360,11 +1350,47 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 	return result, nil
 }
 
+func (s *syncSession) applyBootstrapBudget() {
+	if s.cfg.TargetMaxPackBytes <= 0 {
+		s.cfg.TargetMaxPackBytes = bstrap.DefaultTargetMaxPackBytes
+		if limit := s.cfg.MaxPackBytes; limit > 0 {
+			s.cfg.TargetMaxPackBytes = min(limit, s.cfg.TargetMaxPackBytes)
+		}
+	}
+}
+
+// Use the existing diff. A steady-state sync must not scan both entire
+// advertisements again, fetch a graph or change the relay's push ordering.
+// A live marker is evidence of a partial seed. Without one, only a caller
+// explicitly handling retries may route a populated target by count.
+func (s *syncSession) batchMissingCreates(plans []BranchPlan) bool {
+	if s.cfg.BootstrapBatchThreshold <= 0 || !s.sourceService.SupportsBootstrapBatch() {
+		return false
+	}
+	creates := 0
+	for _, plan := range plans {
+		if plan.Action != ActionCreate {
+			continue
+		}
+		creates++
+		if s.cfg.ResumePartialBootstrap && creates >= s.cfg.BootstrapBatchThreshold {
+			return true
+		}
+		if plan.Kind == planner.RefKindBranch {
+			marker := planner.BootstrapTempRef(plan.TargetRef)
+			if !s.target.refMap[marker].IsZero() && planner.InTargetScope(marker, planConfig(s.cfg)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // A partial bootstrap can leave both real refs and temporary markers.
 // Prune first, matching replicate's ordering for directory/file replacements.
 func (s *syncSession) replicateWithBatchFallback(ctx context.Context, desired map[plumbing.ReferenceName]planner.DesiredRef, plans []BranchPlan) (Result, error) {
-	if s.cfg.BootstrapBatchThreshold > 0 && s.cfg.TargetMaxPackBytes > 0 && s.sourceService.SupportsBootstrapBatch() &&
-		slices.ContainsFunc(plans, func(p BranchPlan) bool { return p.Action == ActionCreate }) {
+	if s.batchMissingCreates(plans) {
+		s.applyBootstrapBudget()
 		var deletes, writes []BranchPlan
 		for _, plan := range plans {
 			if plan.Action == ActionDelete {
@@ -1555,7 +1581,7 @@ func (s *syncSession) replicateBootstrapRoute(
 // mid-bootstrap) is stale, not resume state: routing on it would relabel an
 // ordinary replicate as a resume and push the marker's prune out by a run,
 // where replicate creates the desired branches and prunes the orphan in the
-// same pass. A marker left over after cutover is stale as well.
+// same pass. The caller has already checked that every desired target ref is absent.
 //
 // The request's scope is honored so a caller that carved the namespace out of
 // its own keeps the routing it asked for (the emptiness heuristic then skips
@@ -1571,7 +1597,7 @@ func (s *syncSession) hasBootstrapResumeMarker(desiredRefs map[plumbing.Referenc
 		if !ok {
 			continue
 		}
-		if _, desired := desiredRefs[branch]; !desired || !s.target.refMap[branch].IsZero() {
+		if _, desired := desiredRefs[branch]; !desired {
 			continue
 		}
 		if !planner.InTargetScope(targetRef, cfg) {

@@ -2822,6 +2822,7 @@ func TestRun_IntegrationReplicateRejectedPackUpdateUsesCreatedRefs(t *testing.T)
 				Mode:                    modeReplicate,
 				Prune:                   true,
 				BootstrapBatchThreshold: tc.threshold,
+				ResumePartialBootstrap:  true,
 				ProtocolMode:            protocolModeAuto,
 			})
 			if err != nil {
