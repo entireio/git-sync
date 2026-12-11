@@ -3228,3 +3228,59 @@ func TestOneShotProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestSubsumedCommands(t *testing.T) {
+	hash := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	batches := make([]plannedBatch, maxGroupRefs+1)
+	for i := range batches {
+		ref := plumbing.NewBranchReferenceName(fmt.Sprintf("side-%d", i))
+		batches[i] = subsumedBatch(planner.DesiredRef{SourceRef: ref, TargetRef: ref, SourceHash: hash, Kind: planner.RefKindBranch})
+	}
+	cmds := subsumedCommands(batches)
+	if len(cmds) != maxGroupRefs || len(subsumedCommands(batches[len(cmds):])) != 1 {
+		t.Fatal("unbounded or incomplete group")
+	}
+	for i, cmd := range cmds {
+		if cmd.Name != batches[i].Plan.TargetRef || cmd.New != hash || !cmd.Old.IsZero() || cmd.Delete {
+			t.Fatalf("invalid create: %+v", cmd)
+		}
+	}
+	batches[2].subsumed = false
+	if n := len(subsumedCommands(batches)); n != 2 {
+		t.Fatalf("crossed pack boundary: %d", n)
+	}
+}
+
+func TestGroupedSubsumedOutcomes(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		refused := plumbing.NewBranchReferenceName("blocked")
+		h := newSubsumedRefusalHarness(t, map[plumbing.ReferenceName]string{refused: "blocked"})
+		alias := h.params.DesiredRefs[h.forkRef]
+		alias.TargetRef, alias.SourceRef, alias.Label = refused, refused, "blocked"
+		h.params.DesiredRefs[refused] = alias
+		events := map[plumbing.ReferenceName]int{}
+		h.params.OnProgress = func(e ProgressEvent) {
+			if e.Kind == ProgressRefCreated {
+				events[e.Ref]++
+			}
+		}
+		pushed := 0
+		broken := errors.New("response interrupted")
+		mock := h.params.TargetPusher.(fakeBootstrapPusher)
+		send := mock.pushCommands
+		mock.pushCommands = func(ctx context.Context, cmds []gitproto.PushCommand) error {
+			if len(cmds) == 2 && !cmds[0].Delete && !cmds[1].Delete {
+				pushed++
+				if fail {
+					return broken
+				}
+			}
+			return send(ctx, cmds)
+		}
+		h.params.TargetPusher = mock
+		_, err := Execute(t.Context(), h.params, "empty target")
+		if (fail && !errors.Is(err, broken)) || (!fail && err != nil) || pushed != 1 || events[h.forkRef] != 1 || events[refused] != 0 {
+			t.Fatalf("fail=%v pushes=%d events=%v err=%v", fail, pushed, events, err)
+		}
+	}
+}

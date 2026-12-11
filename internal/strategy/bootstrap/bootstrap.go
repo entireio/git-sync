@@ -601,36 +601,24 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			continue
 		}
 		if batch.subsumed {
-			cmds := []gitproto.PushCommand{{
-				Name: batch.Plan.TargetRef,
-				Old:  plumbing.ZeroHash,
-				New:  batch.Plan.SourceHash,
-			}}
+			cmds := subsumedCommands(batches[i:])
 			if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
 				p.progressAppliedCreates(cmds)
 				return result, fmt.Errorf("create subsumed branch ref for %s: %w", batch.Plan.TargetRef, err)
 			}
-			// Same rule as the cutover below — only a create the target
-			// confirmed counts as delivered — but settled here rather than
-			// against a ref listing. A subsumed branch has no temp ref to
-			// preserve, since trunk already delivered its objects, so nothing
-			// hinges on the answer except the reported batch count and a have
-			// that trunk's own tip already covers. Neither is worth a round
-			// trip, and under-reporting work this run cannot confirm is the
-			// same direction as everything else here.
-			if confirmed, doubt := p.createConfirmed(batch.Plan.TargetRef); !confirmed {
-				p.log(ctx, "bootstrap batch subsumed branch create unconfirmed; not counted",
-					"branch", batch.Plan.TargetRef.String(),
-					"source_hash", planner.ShortHash(batch.Plan.SourceHash),
-					"reason", doubt)
-				continue
+			// The object closure is already covered by a have. Only report
+			// creates individually acknowledged by the last command push.
+			for _, cmd := range cmds {
+				if confirmed, doubt := p.createConfirmed(cmd.Name); !confirmed {
+					p.log(ctx, "bootstrap batch subsumed branch create unconfirmed; not counted",
+						"branch", cmd.Name.String(), "source_hash", planner.ShortHash(cmd.New), "reason", doubt)
+					continue
+				}
+				completedRefs[cmd.Name] = cmd.New
+				result.BatchCount++
+				p.progress(ProgressRefCreated, cmd.Name, cmd.New)
 			}
-			completedRefs[batch.Plan.TargetRef] = batch.Plan.SourceHash
-			result.BatchCount++
-			p.progress(ProgressRefCreated, batch.Plan.TargetRef, batch.Plan.SourceHash)
-			p.debug(ctx, "bootstrap batch subsumed branch finalized",
-				"branch", batch.Plan.TargetRef.String(),
-				"source_hash", planner.ShortHash(batch.Plan.SourceHash))
+			i += len(cmds) - 1
 			continue
 		}
 		result.PlannedBatchCount += len(batch.Checkpoints)
@@ -1440,6 +1428,21 @@ func newPlannedBatch(p Params, ref planner.DesiredRef, checkpoints, chain []plum
 		},
 		chain: chain,
 	}
+}
+
+// subsumedCommands coalesces adjacent create-only updates whose objects
+// are already reachable. Stop at any dependency on a pack or a marker.
+// The pusher can split the group further to respect MaxRefUpdates.
+func subsumedCommands(batches []plannedBatch) []gitproto.PushCommand {
+	n := 0
+	for n < len(batches) && n < maxGroupRefs && batches[n].subsumed {
+		n++
+	}
+	cmds := make([]gitproto.PushCommand, n)
+	for i, b := range batches[:n] {
+		cmds[i] = gitproto.PushCommand{Name: b.Plan.TargetRef, Old: plumbing.ZeroHash, New: b.Plan.SourceHash}
+	}
+	return cmds
 }
 
 // subsumedBatch builds the batch for a branch whose tip the trunk already
