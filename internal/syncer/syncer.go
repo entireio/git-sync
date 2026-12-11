@@ -72,6 +72,8 @@ type Config struct {
 	HTTPClient                    *http.Client
 	BootstrapLogger               *slog.Logger
 	BootstrapFallbackMaxPackBytes int64
+	BootstrapBatchThreshold       int
+	ResumePartialBootstrap        bool
 	Branches                      []string
 	Mappings                      []RefMapping
 	AllRefs                       bool
@@ -1269,8 +1271,12 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 		return s.resolveEmptyDesiredSet()
 	}
 
-	takeBootstrap, bootstrapReason := s.replicateBootstrapRoute(desiredRefs, s.sourceService.SupportsBootstrapBatch())
+	batchable := s.sourceService.SupportsBootstrapBatch()
+	takeBootstrap, bootstrapReason := s.replicateBootstrapRoute(desiredRefs, batchable)
 	if takeBootstrap {
+		if batchable && s.cfg.BootstrapBatchThreshold > 0 && (len(desiredRefs) >= s.cfg.BootstrapBatchThreshold || bootstrapReason == planner.ReasonBootstrapResumeMarker) {
+			s.applyBootstrapBudget()
+		}
 		if s.cfg.DryRun {
 			plans, err := planner.BuildBootstrapPlans(desiredRefs, s.target.refMap)
 			if err != nil {
@@ -1321,28 +1327,16 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 				return result, fmt.Errorf("replicate requires relay-capable target: %s; use sync instead", reason)
 			}
 		}
-		repResult, err := s.executeReplicate(ctx, desiredRefs, s.target.refMap, pushPlans)
-		// A relay that landed is reported even when a refused delete fails
-		// the run.
+		repResult, err := s.replicateWithBatchFallback(ctx, desiredRefs, pushPlans)
 		result.Relay = repResult.Relay
 		result.RelayMode = repResult.RelayMode
 		result.RelayReason = repResult.RelayReason
-		switch {
-		case err == nil:
-		case s.canBatchRejectedReplicate(pushPlans, err):
-			batched, err := s.replicateBatchedAfterRejection(ctx, desiredRefs, pushPlans, err)
-			result.Relay = batched.Relay
-			result.RelayMode = batched.RelayMode
-			result.RelayReason = batched.RelayReason
-			result.Batching = batched.Batching
-			result.BatchCount = batched.BatchCount
-			result.PlannedBatchCount = batched.PlannedBatchCount
-			result.TempRefs = batched.TempRefs
-			result.Planning = batched.Planning
-			if err != nil {
-				return result, fmt.Errorf("replicate relay failed: %w", err)
-			}
-		default:
+		result.Batching = repResult.Batching
+		result.BatchCount = repResult.BatchCount
+		result.PlannedBatchCount = repResult.PlannedBatchCount
+		result.TempRefs = repResult.TempRefs
+		result.Planning = repResult.Planning
+		if err != nil {
 			return result, fmt.Errorf("replicate relay failed: %w", err)
 		}
 	}
@@ -1356,6 +1350,69 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 	return result, nil
 }
 
+func (s *syncSession) applyBootstrapBudget() {
+	if s.cfg.TargetMaxPackBytes <= 0 {
+		s.cfg.TargetMaxPackBytes = bstrap.DefaultTargetMaxPackBytes
+		if limit := s.cfg.MaxPackBytes; limit > 0 {
+			s.cfg.TargetMaxPackBytes = min(limit, s.cfg.TargetMaxPackBytes)
+		}
+	}
+}
+
+// Use the existing diff. A steady-state sync must not scan both entire
+// advertisements again, fetch a graph or change the relay's push ordering.
+// A live marker is evidence of a partial seed. Without one, only a caller
+// explicitly handling retries may route a populated target by count.
+func (s *syncSession) batchMissingCreates(plans []BranchPlan) bool {
+	if s.cfg.BootstrapBatchThreshold <= 0 || !s.sourceService.SupportsBootstrapBatch() {
+		return false
+	}
+	creates := 0
+	for _, plan := range plans {
+		if plan.Action != ActionCreate {
+			continue
+		}
+		creates++
+		if s.cfg.ResumePartialBootstrap && creates >= s.cfg.BootstrapBatchThreshold {
+			return true
+		}
+		if plan.Kind == planner.RefKindBranch {
+			marker := planner.BootstrapTempRef(plan.TargetRef)
+			if !s.target.refMap[marker].IsZero() && planner.InTargetScope(marker, planConfig(s.cfg)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// A partial bootstrap can leave both real refs and temporary markers.
+// Prune first, matching replicate's ordering for directory/file replacements.
+func (s *syncSession) replicateWithBatchFallback(ctx context.Context, desired map[plumbing.ReferenceName]planner.DesiredRef, plans []BranchPlan) (Result, error) {
+	if s.batchMissingCreates(plans) {
+		s.applyBootstrapBudget()
+		var deletes, writes []BranchPlan
+		for _, plan := range plans {
+			if plan.Action == ActionDelete {
+				deletes = append(deletes, plan)
+			} else {
+				writes = append(writes, plan)
+			}
+		}
+		if len(deletes) > 0 {
+			if _, err := s.executeReplicate(ctx, desired, s.target.refMap, deletes); err != nil {
+				return Result{}, err
+			}
+		}
+		return s.replicateBatched(ctx, desired, writes, nil)
+	}
+	r, err := s.executeReplicate(ctx, desired, s.target.refMap, plans)
+	if err != nil && s.canBatchRejectedReplicate(plans, err) {
+		return s.replicateBatched(ctx, desired, plans, err)
+	}
+	return Result{Relay: r.Relay, RelayMode: r.RelayMode, RelayReason: r.RelayReason}, err
+}
+
 // canBatchRejectedReplicate reports whether a failed replicate push can be
 // retried as batched bootstrap: the target refused the pack for its size or
 // took too long to receive it, the source can serve batched bootstrap, and the
@@ -1367,8 +1424,7 @@ func (s *syncSession) canBatchRejectedReplicate(pushPlans []BranchPlan, err erro
 	return slices.ContainsFunc(pushPlans, func(plan BranchPlan) bool { return plan.Action == ActionCreate })
 }
 
-// replicateBatchedAfterRejection finishes a replicate run whose single pack
-// the target refused. Replicate routes to bootstrap only when every desired
+// replicateBatched handles an explicit batch request or a rejected relay. Replicate routes to bootstrap only when every desired
 // ref is missing, so a bootstrap cut short after the trunk landed leaves the
 // next run here, sending the rest of the repository in one pack the target
 // refuses on every retry. Batched bootstrap creates the missing refs instead,
@@ -1383,7 +1439,7 @@ func (s *syncSession) canBatchRejectedReplicate(pushPlans []BranchPlan, err erro
 // nor overwrites it: the target refuses the create as existing, the run fails
 // with ErrTargetRefMoved, and the next run plans from a fresh listing. Updates
 // and deletes are refused the same way when their ref moved.
-func (s *syncSession) replicateBatchedAfterRejection(
+func (s *syncSession) replicateBatched(
 	ctx context.Context,
 	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
 	pushPlans []BranchPlan,
@@ -1391,9 +1447,18 @@ func (s *syncSession) replicateBatchedAfterRejection(
 ) (Result, error) {
 	// A push that ran into a deadline may have applied refs before the target
 	// gave up, so plan the retry from what the target holds now.
+	// A proactive batch may also have pruned refs. Never negotiate with
+	// haves that just lost their last reference.
 	targetRefs, err := s.targetRefsNow(ctx)
 	if err != nil {
-		return Result{}, fmt.Errorf("re-read target refs after rejected push: %w (push: %w)", err, pushErr)
+		if pushErr != nil {
+			return Result{}, fmt.Errorf("re-read target refs after rejected push: %w (push: %w)", err, pushErr)
+		}
+		return Result{}, fmt.Errorf("re-read target refs before batched creates: %w", err)
+	}
+	reason := planner.ReasonReplicateBatch
+	if pushErr != nil {
+		reason = planner.ReasonReplicatePackRejected
 	}
 	creates := make(map[plumbing.ReferenceName]planner.DesiredRef)
 	rest := make([]BranchPlan, 0, len(pushPlans))
@@ -1413,11 +1478,11 @@ func (s *syncSession) replicateBatchedAfterRejection(
 			rest = append(rest, plan)
 		}
 	}
-	s.notice(fmt.Sprintf("target refused the replicate pack — creating %d missing refs with batched bootstrap", len(creates)))
+	s.notice(fmt.Sprintf("creating %d missing refs with batched bootstrap", len(creates)))
 
-	result := Result{Relay: true, RelayMode: modeReplicate, RelayReason: planner.ReasonReplicatePackRejected}
+	result := Result{Relay: true, RelayMode: modeReplicate, RelayReason: reason}
 	if len(creates) > 0 {
-		bResult, err := bootstrapWithInputs(ctx, s, creates, targetRefs, planner.ReasonReplicatePackRejected, pushErr)
+		bResult, err := bootstrapWithInputs(ctx, s, creates, targetRefs, reason, pushErr)
 		result.RelayMode = bResult.RelayMode
 		result.Batching = bResult.Batching
 		result.BatchCount = bResult.BatchCount
@@ -1516,8 +1581,7 @@ func (s *syncSession) replicateBootstrapRoute(
 // mid-bootstrap) is stale, not resume state: routing on it would relabel an
 // ordinary replicate as a resume and push the marker's prune out by a run,
 // where replicate creates the desired branches and prunes the orphan in the
-// same pass. The route's caller has already established that every desired
-// target ref is absent, so a matching marker is live by definition.
+// same pass. The caller has already checked that every desired target ref is absent.
 //
 // The request's scope is honored so a caller that carved the namespace out of
 // its own keeps the routing it asked for (the emptiness heuristic then skips
@@ -1694,8 +1758,13 @@ func bootstrapWithInputs(
 	relayReason string,
 	rejectedPush error,
 ) (Result, error) {
+	var oneShotLimit int64
+	if s.cfg.BootstrapBatchThreshold > 0 && s.sourceService.SupportsBootstrapBatch() {
+		oneShotLimit = bstrap.DefaultTargetMaxPackBytes
+	}
 	bResult, err := bstrap.Execute(ctx, bstrap.Params{
-		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
+		OneShotLimit: oneShotLimit,
+		SourceConn:   s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
 		SourceObjectFormat: s.sourceService.ObjectFormat(),
 		DesiredRefs:        desiredRefs, TargetRefs: targetRefs,
 		SourceHeadTarget: s.sourceService.HeadTarget,

@@ -209,9 +209,9 @@ func TestGitHubPreflightAuthenticatesPrivateRepoLookup(t *testing.T) {
 	verboseOut := withVerboseLog(&p)
 
 	limit, ok := githubBatchLimit(context.Background(), p)
-	if !ok || limit != defaultTargetMaxPackBytes {
+	if !ok || limit != DefaultTargetMaxPackBytes {
 		t.Fatalf("githubBatchLimit = (%d, %v), want (%d, true): a private repo over the threshold must bootstrap batched",
-			limit, ok, int64(defaultTargetMaxPackBytes))
+			limit, ok, int64(DefaultTargetMaxPackBytes))
 	}
 	event := preflightEvent(t, &out)
 	assertFields(t, event, map[string]any{
@@ -222,7 +222,7 @@ func TestGitHubPreflightAuthenticatesPrivateRepoLookup(t *testing.T) {
 		"size_kb":               float64(largeRepoKB),
 		"threshold_kb":          float64(githubLargeRepoThresholdKB),
 		"mode":                  "batched",
-		"target_max_pack_bytes": float64(defaultTargetMaxPackBytes),
+		"target_max_pack_bytes": float64(DefaultTargetMaxPackBytes),
 	})
 	if _, ok := event["refused_auth_status"]; ok {
 		t.Fatalf("an accepted token logged a refusal: %v", event["refused_auth_status"])

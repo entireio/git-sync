@@ -1501,8 +1501,8 @@ func TestAutoTargetMaxPackBytesTimeoutTriggersBatching(t *testing.T) {
 	if !ok {
 		t.Fatal("autoTargetMaxPackBytes(408) = not ok, want batched fallback")
 	}
-	if limit != defaultTargetMaxPackBytes {
-		t.Fatalf("limit = %d, want default %d", limit, int64(defaultTargetMaxPackBytes))
+	if limit != DefaultTargetMaxPackBytes {
+		t.Fatalf("limit = %d, want default %d", limit, int64(DefaultTargetMaxPackBytes))
 	}
 }
 
@@ -2881,7 +2881,7 @@ func TestExecuteBatchedPreFlightDoesNotResplitAnIndivisibleSpan(t *testing.T) {
 	body := append(makePackHeader(200), bytes.Repeat([]byte("x"), 4096)...)
 	fetches, pushes := 0, 0
 
-	// The outcome is irrelevant here; the fetch count is the assertion.
+	// Count fetches as well as successful pushes.
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
 			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
@@ -2905,11 +2905,10 @@ func TestExecuteBatchedPreFlightDoesNotResplitAnIndivisibleSpan(t *testing.T) {
 		TargetMaxPack: 81_920,
 	}, "empty target")
 
-	_ = err
-	// Re-planning an indivisible span costs a fetch without a push, so the
-	// fetch count is what moves; pushes stay put either way.
-	if fetches != 9 {
-		t.Fatalf("expected 9 source fetches; an indivisible span was re-planned before pushing, got %d (pushes=%d)", fetches, pushes)
+	// The first indivisible pack establishes a small measured size, so
+	// the remaining four commits fit in one push. Neither needs a refetch.
+	if err != nil || fetches != 2 || pushes != 2 {
+		t.Fatalf("want two pushes without refetch, got fetches=%d pushes=%d err=%v", fetches, pushes, err)
 	}
 }
 
@@ -3160,5 +3159,131 @@ func TestCustomPusherCloseFailureDoesNotAdvanceCheckpoint(t *testing.T) {
 				t.Fatalf("source closed %d times", src.closes)
 			}
 		})
+	}
+}
+
+func TestPlanNextSpan(t *testing.T) {
+	chain := make([]plumbing.Hash, 1000)
+	for i := range chain {
+		chain[i] = plumbing.NewHash(fmt.Sprintf("%040d", i+1))
+	}
+	for _, tc := range []struct {
+		name string
+		sent int64
+		want int
+	}{
+		{"two commits per pack", 300, 11},
+		{"cap growth after tiny pack", 1, 25},
+		{"one heavy commit", 1000, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := planNextSpan(chain, []plumbing.Hash{chain[9], chain[999]}, 0, chain[7], tc.sent, 400)
+			if len(plan) != 3 || plan[0] != chain[9] || plan[1] != chain[tc.want] || plan[2] != chain[999] {
+				t.Fatalf("unexpected next span %v", plan)
+			}
+		})
+	}
+}
+
+func TestOneShotProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		budget, hard int64
+		batch, fail  bool
+	}{
+		{"disabled", 0, 0, false, false},
+		{"exact fit", 4, 0, false, false},
+		{"switch", 3, 0, true, true},
+		{"explicit source ceiling", 3, 2, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main := plumbing.NewBranchReferenceName("main")
+			hash := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+			stopped := errors.New("stop at planning")
+			res, err := Execute(t.Context(), Params{
+				OneShotLimit: tc.budget, MaxPackBytes: tc.hard,
+				SourceService: fakeBootstrapSource{
+					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+						return io.NopCloser(strings.NewReader("PACK")), nil
+					},
+					fetchCommitParents: func(context.Context, gitproto.Conn, []plumbing.Hash, []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+						return nil, stopped
+					},
+				},
+				TargetPusher: fakeBootstrapPusher{pushPack: func(_ context.Context, _ []gitproto.PushCommand, pack io.ReadCloser) error {
+					data, readErr := io.ReadAll(pack)
+					if tc.batch && len(data) >= 4 {
+						t.Fatal("forwarded complete over-budget pack")
+					}
+					if readErr != nil {
+						return errors.New("connection closed")
+					}
+					return nil
+				}},
+				DesiredRefs: map[plumbing.ReferenceName]planner.DesiredRef{main: {SourceRef: main, TargetRef: main, SourceHash: hash, Kind: planner.RefKindBranch}},
+			}, "empty target")
+			if res.Batching != tc.batch || (err != nil) != tc.fail || tc.batch && !errors.Is(err, stopped) {
+				t.Fatalf("batching=%v err=%v", res.Batching, err)
+			}
+		})
+	}
+}
+
+func TestSubsumedCommands(t *testing.T) {
+	hash := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	batches := make([]plannedBatch, maxGroupRefs+1)
+	for i := range batches {
+		ref := plumbing.NewBranchReferenceName(fmt.Sprintf("side-%d", i))
+		batches[i] = subsumedBatch(planner.DesiredRef{SourceRef: ref, TargetRef: ref, SourceHash: hash, Kind: planner.RefKindBranch})
+	}
+	cmds := subsumedCommands(batches)
+	if len(cmds) != maxGroupRefs || len(subsumedCommands(batches[len(cmds):])) != 1 {
+		t.Fatal("unbounded or incomplete group")
+	}
+	for i, cmd := range cmds {
+		if cmd.Name != batches[i].Plan.TargetRef || cmd.New != hash || !cmd.Old.IsZero() || cmd.Delete {
+			t.Fatalf("invalid create: %+v", cmd)
+		}
+	}
+	batches[2].subsumed = false
+	if n := len(subsumedCommands(batches)); n != 2 {
+		t.Fatalf("crossed pack boundary: %d", n)
+	}
+}
+
+func TestGroupedSubsumedOutcomes(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		refused := plumbing.NewBranchReferenceName("blocked")
+		h := newSubsumedRefusalHarness(t, map[plumbing.ReferenceName]string{refused: "blocked"})
+		alias := h.params.DesiredRefs[h.forkRef]
+		alias.TargetRef, alias.SourceRef, alias.Label = refused, refused, "blocked"
+		h.params.DesiredRefs[refused] = alias
+		events := map[plumbing.ReferenceName]int{}
+		h.params.OnProgress = func(e ProgressEvent) {
+			if e.Kind == ProgressRefCreated {
+				events[e.Ref]++
+			}
+		}
+		pushed := 0
+		broken := errors.New("response interrupted")
+		mock, ok := h.params.TargetPusher.(fakeBootstrapPusher)
+		if !ok {
+			t.Fatal("unexpected pusher type")
+		}
+		send := mock.pushCommands
+		mock.pushCommands = func(ctx context.Context, cmds []gitproto.PushCommand) error {
+			if len(cmds) == 2 && !cmds[0].Delete && !cmds[1].Delete {
+				pushed++
+				if fail {
+					return broken
+				}
+			}
+			return send(ctx, cmds)
+		}
+		h.params.TargetPusher = mock
+		_, err := Execute(t.Context(), h.params, "empty target")
+		if (fail && !errors.Is(err, broken)) || (!fail && err != nil) || pushed != 1 || events[h.forkRef] != 1 || events[refused] != 0 {
+			t.Fatalf("fail=%v pushes=%d events=%v err=%v", fail, pushed, events, err)
+		}
 	}
 }

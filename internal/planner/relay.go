@@ -48,6 +48,7 @@ func SupportsReplicateRelay(target RelayTargetPolicy) (bool, string) {
 const (
 	ReasonEmptyTargetManagedRefs = "empty-target-managed-refs"
 	ReasonBootstrapResumeMarker  = "bootstrap-resume-marker"
+	ReasonReplicateBatch         = "replicate-batch"
 	ReasonReplicatePackRejected  = "replicate-pack-rejected"
 )
 

@@ -49,7 +49,7 @@ func githubBatchLimit(ctx context.Context, p Params) (int64, bool) {
 	}
 	var limit int64
 	if lookup.err == nil && lookup.sizeKB >= githubLargeRepoThresholdKB {
-		limit = defaultTargetMaxPackBytes
+		limit = DefaultTargetMaxPackBytes
 		if p.MaxPackBytes > 0 && p.MaxPackBytes < limit {
 			limit = p.MaxPackBytes
 		}
