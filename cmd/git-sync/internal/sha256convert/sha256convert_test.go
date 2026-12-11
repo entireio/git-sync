@@ -30,6 +30,7 @@ import (
 
 	"entire.io/entire/git-sync/internal/gitproto"
 	"entire.io/entire/git-sync/internal/planner"
+	"entire.io/entire/git-sync/internal/syncertest"
 	"entire.io/entire/git-sync/internal/translate"
 )
 
@@ -736,7 +737,7 @@ func TestRun_GitHTTPBackend(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -884,7 +885,7 @@ func TestRun_GitHTTPBackend_KeepsTargetOnPostConversionFailure(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -952,11 +953,11 @@ func TestRun_GitHTTPBackend_Sign(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 	sshKeygenBin, err := exec.LookPath("ssh-keygen")
 	if err != nil {
-		t.Skipf("ssh-keygen not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "ssh-keygen not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -1024,7 +1025,7 @@ func TestRun_GitHTTPBackend_PullRefs(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -1915,7 +1916,7 @@ func TestRun_RemoteHelper(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()

@@ -15,6 +15,7 @@ import (
 
 	gitsync "entire.io/entire/git-sync"
 	"entire.io/entire/git-sync/internal/gitproto"
+	"entire.io/entire/git-sync/internal/syncertest"
 )
 
 // TestRun_PushToRemote converts a SHA1 repository straight into a remote
@@ -28,10 +29,10 @@ func TestRun_PushToRemote(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skipf("ssh-keygen not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "ssh-keygen not available: %v", err)
 	}
 	requireCompatGit(t)
 
@@ -330,7 +331,7 @@ func copyIntoCompatRepo(t *testing.T, root, repo string) string {
 }
 
 // requireCompatGit skips the test when git cannot compute the SHA1 form of
-// the objects in a SHA256 repository.
+// the objects in a SHA256 repository. It fails the test in CI.
 func requireCompatGit(t *testing.T) {
 	t.Helper()
 	dir := t.TempDir()
@@ -340,7 +341,7 @@ func requireCompatGit(t *testing.T) {
 	gitAt(t, dir, "", "commit", "-q", "--allow-empty", "-m", "probe")
 	out, err := exec.CommandContext(t.Context(), "git", "-C", dir, "rev-parse", "--output-object-format=sha1", "HEAD").CombinedOutput()
 	if err != nil || len(strings.TrimSpace(string(out))) != 40 {
-		t.Skipf("git does not support extensions.compatObjectFormat: %v\n%s", err, out)
+		syncertest.SkipOrFailInCI(t, "git does not support extensions.compatObjectFormat: %v\n%s", err, out)
 	}
 }
 
@@ -423,7 +424,7 @@ func TestRun_PushThroughRemoteHelper(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -481,11 +482,11 @@ func TestRun_PushSignedRerun(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 	sshKeygenBin, err := exec.LookPath("ssh-keygen")
 	if err != nil {
-		t.Skipf("ssh-keygen not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "ssh-keygen not available: %v", err)
 	}
 
 	root := t.TempDir()
