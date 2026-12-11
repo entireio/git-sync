@@ -1,0 +1,13 @@
+the go-git changes have merged, bump to latest from main
+
+---
+
+go ahead
+
+---
+
+The regression we found while testing this, that led to a very large pack to be generated, add a test to cover that scenario so that in the future we don't regress it.
+
+---
+
+two new commits, one for the bump other for the test
