@@ -13,7 +13,9 @@ import (
 	"testing"
 
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
+	"github.com/go-git/go-git/v6/storage/memory"
 )
 
 // uploadPackConn answers each upload-pack request with what respond returns
@@ -259,5 +261,53 @@ func TestBuildV1UploadPackBodyCapsHavesInOrder(t *testing.T) {
 	}
 	if !bytes.Contains(body, []byte("done")) {
 		t.Fatal("v1 request lacks done")
+	}
+}
+
+// trailingConn answers an upload-pack request with response, through a body
+// that fails Close if any of it is left unread. The body hands out one byte
+// per read, like a pipe whose writer has not written the rest yet.
+type trailingConn struct {
+	uploadPackConn
+
+	response string
+}
+
+func (c *trailingConn) PostRPCStreamBody(context.Context, string, io.Reader, bool, string) (io.ReadCloser, error) {
+	return oneByteBody{trailingBody{strings.NewReader(c.response)}}, nil
+}
+
+type oneByteBody struct {
+	trailingBody
+}
+
+func (b oneByteBody) Read(p []byte) (int, error) {
+	return b.trailingBody.Read(p[:min(len(p), 1)])
+}
+
+// A remote helper writes its response-end packet after the sideband flush
+// that ends the pack. Closing its stdout before that write fails the fetch
+// on EPIPE, though every object was stored.
+func TestFetchToStoreV2DrainsResponseEndAfterPack(t *testing.T) {
+	t.Parallel()
+
+	src := memory.NewStorage()
+	blob := writeBlob(t, src, "hello")
+	var pack bytes.Buffer
+	if _, err := packfile.NewEncoder(&pack, src, false).Encode([]plumbing.Hash{blob}, 10); err != nil {
+		t.Fatalf("encode pack: %v", err)
+	}
+	response := pkt("packfile\n") + pkt("\x01"+pack.String()) + "0000" + "0002"
+
+	conn := &trailingConn{uploadPackConn: uploadPackConn{t: t}, response: response}
+	dst := memory.NewStorage()
+	desired := map[plumbing.ReferenceName]DesiredRef{
+		refsHeadsMain: {SourceHash: blob},
+	}
+	if err := fetchToStoreV2(t.Context(), dst, conn, testV2Caps, desired, nil, false); err != nil {
+		t.Fatalf("fetchToStoreV2: %v", err)
+	}
+	if _, err := dst.EncodedObject(plumbing.BlobObject, blob); err != nil {
+		t.Fatalf("stored blob: %v", err)
 	}
 }

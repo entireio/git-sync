@@ -183,7 +183,7 @@ func fetchToStoreV2(
 
 	// No thin pack. The pack is decoded into store, so it must be
 	// self-contained.
-	pack, err := fetchV2(ctx, conn, caps, v2FetchRequest{
+	pack, resp, err := fetchV2Response(ctx, conn, caps, v2FetchRequest{
 		wants:   wants,
 		haves:   haves,
 		verbose: verbose,
@@ -191,7 +191,7 @@ func fetchToStoreV2(
 	if err != nil {
 		return err
 	}
-	defer closeJoin(pack, &err)
+	defer closeJoin(resp, &err)
 	if err := packfile.UpdateObjectStorage(store, pack); err != nil {
 		return fmt.Errorf("update object storage: %w", err)
 	}

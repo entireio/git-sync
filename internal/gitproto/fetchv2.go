@@ -67,6 +67,18 @@ type v2FetchRequest struct {
 // in no such order, so a tip the new history merged in may not be offered
 // yet, and the source would send its history again.
 func fetchV2(ctx context.Context, conn Conn, caps *V2Capabilities, req v2FetchRequest) (io.ReadCloser, error) {
+	pack, resp, err := fetchV2Response(ctx, conn, caps, req)
+	if err != nil {
+		return nil, err
+	}
+	return &wrappedRC{Reader: pack, Closer: resp}, nil
+}
+
+// fetchV2Response is fetchV2 that also returns the response the pack is read
+// from. The pack stops at the flush that ends it. What the transport sends
+// after that, such as a remote helper's response-end packet, is left in
+// resp, so a caller that closes on success drains resp rather than the pack.
+func fetchV2Response(ctx context.Context, conn Conn, caps *V2Capabilities, req v2FetchRequest) (pack io.Reader, resp io.ReadCloser, err error) {
 	body, err := encodeV2Command("fetch", caps, &packp.FetchArgs{
 		Wants:      req.wants,
 		Haves:      LimitHaves(req.haves),
@@ -78,33 +90,33 @@ func fetchV2(ctx context.Context, conn Conn, caps *V2Capabilities, req v2FetchRe
 		Filter:     req.filter,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rc, err := PostRPCStream(ctx, conn, transport.UploadPackService, body, true, "upload-pack fetch")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	br := bufio.NewReaderSize(rc, 64<<10)
-	resp := &bufferedReadCloser{Reader: br, Closer: rc}
+	buffered := &bufferedReadCloser{Reader: br, Closer: rc}
 	// Decode takes a response without a single byte for the answer to a
 	// fetch without wants. This one had wants, so it was cut short.
 	if _, err := br.Peek(1); errors.Is(err, io.EOF) {
-		_ = resp.Close()
-		return nil, fetchResponseError(io.ErrUnexpectedEOF)
+		_ = buffered.Close()
+		return nil, nil, fetchResponseError(io.ErrUnexpectedEOF)
 	}
 	var out packp.FetchOutput
-	if err := out.Decode(resp); err != nil {
-		_ = resp.Close()
-		return nil, fetchResponseError(err)
+	if err := out.Decode(buffered); err != nil {
+		_ = buffered.Close()
+		return nil, nil, fetchResponseError(err)
 	}
 	if !out.Packfile {
-		_ = resp.Close()
-		return nil, errors.New("protocol v2 fetch response ended without packfile after done")
+		_ = buffered.Close()
+		return nil, nil, errors.New("protocol v2 fetch response ended without packfile after done")
 	}
 
-	demux := sideband.NewDemuxer(sideband.Sideband64k, resp)
+	demux := sideband.NewDemuxer(sideband.Sideband64k, buffered)
 	demux.Progress = progressSink(req.verbose, "source: ", conn.ProgressWriter())
-	return &wrappedRC{Reader: demux, Closer: resp}, nil
+	return demux, buffered, nil
 }
 
 // fetchResponseError maps an error from FetchOutput.Decode. An ERR line
