@@ -44,6 +44,40 @@
       "shell_stdin": 0
     }
   },
+  "skill_events_version": 1,
+  "skill_events": [
+    {
+      "id": "claude-skill-toolu_01L4dXoKhL9JDRrAfccyi1fb",
+      "event_type": "tool_invocation",
+      "skill": {
+        "name": "git-conformance"
+      },
+      "source": {
+        "agent": "claude-code",
+        "signal": "skill_tool_use",
+        "confidence": "explicit"
+      },
+      "turn_id": "b4439be03a10",
+      "transcript_anchor": {
+        "unit": "line",
+        "start": 145,
+        "end": 146,
+        "entry_ids": [
+          "6cdd97b9-56dc-4886-9e88-94edba89626f"
+        ],
+        "tool_use_id": "toolu_01L4dXoKhL9JDRrAfccyi1fb"
+      },
+      "native": {
+        "tool_name": "Skill",
+        "tool_use_id": "toolu_01L4dXoKhL9JDRrAfccyi1fb"
+      },
+      "collapse": {
+        "target": "tool_pair",
+        "label": "Skill: git-conformance",
+        "default_collapsed": true
+      }
+    }
+  ],
   "session_metrics": {
     "turn_count": 1
   }
