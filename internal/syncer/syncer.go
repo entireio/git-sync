@@ -1186,7 +1186,7 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 		if closureFetched {
 			return nil
 		}
-		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap))); err != nil {
+		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap), planner.DefaultBranchTargetRef(desiredRefs, s.sourceService.HeadTarget))); err != nil {
 			if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 				return fmt.Errorf("fetch to store: %w", err)
 			}
@@ -1688,7 +1688,7 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	}
 
 	gpDesired := convert.DesiredRefs(desiredRefs)
-	haves := planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap))
+	haves := planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap), planner.DefaultBranchTargetRef(desiredRefs, s.sourceService.HeadTarget))
 	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, haves); err != nil {
 		if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 			return FetchResult{}, fmt.Errorf("fetch to store: %w", err)
@@ -1779,7 +1779,8 @@ func (s *syncSession) executeIncremental(
 	incResult, incErr := incremental.Execute(ctx, incremental.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
 		DesiredRefs: desiredRefs, TargetRefs: haves,
-		PushPlans: pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		SourceHeadTarget: s.sourceService.HeadTarget,
+		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
 		ForceBlind: s.cfg.ForceBlind,
 		CanRelay: func(force, prune, dryRun bool, plans []planner.BranchPlan) (bool, string) {
 			return planner.CanIncrementalRelay(force, prune, dryRun, plans, s.target.policy)
@@ -1819,7 +1820,8 @@ func (s *syncSession) executeReplicate(
 	repResult, repErr := repstrat.Execute(ctx, repstrat.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
 		DesiredRefs: desiredRefs, TargetRefs: haves,
-		PushPlans: pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		SourceHeadTarget: s.sourceService.HeadTarget,
+		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
 	})
 	if repErr != nil {
 		return repResult, fmt.Errorf("replicate execute: %w", repErr)

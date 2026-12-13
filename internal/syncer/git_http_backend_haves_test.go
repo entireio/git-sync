@@ -252,3 +252,69 @@ func mergeTopicBlob(size int) string {
 	}
 	return string(buf)
 }
+
+// A new branch builds on the source's default branch, whatever its name.
+// With more branches sorting ahead of that branch than a fetch offers as
+// haves, its tip has to be offered anyway, or the source sends its history
+// again and the pack goes over the limit.
+func TestRun_GitHTTPBackendSyncBranchOffDefaultPastHaveCap(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skip("set GITSYNC_E2E_GIT_HTTP_BACKEND=1 to run git-http-backend integration test")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skipf("git not available: %v", err)
+	}
+	const maxPack = 1 << 20
+
+	for _, mode := range []string{modeSync, modeReplicate} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			sourceBare := filepath.Join(root, "source.git")
+			targetBare := filepath.Join(root, "target.git")
+			runGit(t, root, "init", "--bare", sourceBare)
+			runGit(t, root, "init", "--bare", targetBare)
+			runGit(t, targetBare, "config", "http.receivepack", "true")
+			fastImport(t, sourceBare, defaultBranchSourceStream(2*maxPack))
+			runGit(t, sourceBare, "symbolic-ref", "HEAD", "refs/heads/develop")
+
+			server := newGitHTTPBackendServer(t, root)
+			defer server.Close()
+			cfg := Config{
+				Source: Endpoint{URL: server.RepoURL("source.git")},
+				Target: Endpoint{URL: server.RepoURL("target.git")},
+				Mode:   mode,
+			}
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatalf("seed: %v\n%s", err, server.Stderr())
+			}
+
+			fastImport(t, sourceBare, "commit refs/heads/feature\n"+fastImportCommitter(5000)+fastImportData("feature")+
+				"from refs/heads/develop^0\nM 100644 inline feature.txt\n"+fastImportData("feature\n")+"\n")
+			cfg.MaxPackBytes = maxPack
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatalf("sync the new branch: %v\n%s", err, server.Stderr())
+			}
+			assertGitRefEqual(t, sourceBare, targetBare, "refs/heads/feature")
+			if got := packObjectCount(t, server.LastPack(t, "target.git")); got > 3 {
+				t.Fatalf("pack holds %d objects, want at most 3 for the new commit", got)
+			}
+		})
+	}
+}
+
+// defaultBranchSourceStream is a fast-import stream with no main or master.
+// More branches than gitproto.MaxHaves sort ahead of develop, each at a small
+// commit of its own, and develop adds an incompressible blob of size bytes.
+func defaultBranchSourceStream(size int) string {
+	var b strings.Builder
+	b.WriteString("blob\nmark :1\n" + fastImportData("root\n"))
+	b.WriteString("commit refs/heads/a/root\nmark :2\n" + fastImportCommitter(0) + fastImportData("root") + "M 100644 :1 README.md\n\n")
+	for i := range gitproto.MaxHaves + 44 {
+		fmt.Fprintf(&b, "commit refs/heads/a/%03d\n%s%sfrom :2\n\n", i, fastImportCommitter(i+1), fastImportData(fmt.Sprintf("branch %d", i)))
+	}
+	fmt.Fprintf(&b, "commit refs/heads/develop\n%s%sfrom :2\nM 100644 inline big.bin\n%s\n",
+		fastImportCommitter(1000), fastImportData("develop"), fastImportData(mergeTopicBlob(size)))
+	return b.String()
+}

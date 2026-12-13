@@ -25,14 +25,16 @@ type Params struct {
 	TargetPusher interface {
 		PushPack(ctx context.Context, cmds []gitproto.PushCommand, pack io.ReadCloser) error
 	}
-	DesiredRefs  map[plumbing.ReferenceName]planner.DesiredRef
-	TargetRefs   map[plumbing.ReferenceName]plumbing.Hash
-	PushPlans    []planner.BranchPlan
-	MaxPackBytes int64
-	Verbose      bool
-	ForceBlind   bool
-	CanRelay     func(bool, bool, bool, []planner.BranchPlan) (bool, string)
-	CanTagRelay  func([]planner.BranchPlan) (bool, string)
+	DesiredRefs map[plumbing.ReferenceName]planner.DesiredRef
+	// SourceHeadTarget is the source ref that HEAD points to, when advertised.
+	SourceHeadTarget plumbing.ReferenceName
+	TargetRefs       map[plumbing.ReferenceName]plumbing.Hash
+	PushPlans        []planner.BranchPlan
+	MaxPackBytes     int64
+	Verbose          bool
+	ForceBlind       bool
+	CanRelay         func(bool, bool, bool, []planner.BranchPlan) (bool, string)
+	CanTagRelay      func([]planner.BranchPlan) (bool, string)
 }
 
 // Result holds the outcome of an incremental relay.
@@ -56,7 +58,7 @@ func Execute(ctx context.Context, p Params, cfg planner.PlanConfig) (Result, err
 	cmds := convert.PlansToPushCommands(p.PushPlans, p.ForceBlind)
 	if ok, reason := canRelay(cfg.Force, cfg.Prune, false, p.PushPlans); ok {
 		desired := convert.DesiredRefsForPlans(p.DesiredRefs, p.PushPlans)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(p.PushPlans)))
+		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(p.PushPlans), planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)))
 		if err != nil {
 			return Result{}, fmt.Errorf("fetch source pack: %w", err)
 		}

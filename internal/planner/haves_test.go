@@ -101,7 +101,7 @@ func TestOrderedHaves(t *testing.T) {
 		"refs/heads/main":            hash("5"),
 		"refs/heads/gone":            plumbing.ZeroHash,
 	}
-	got := OrderedHaves(refs, nil)
+	got := OrderedHaves(refs, nil, "")
 	want := []plumbing.Hash{hash("5"), hash("4"), hash("3"), hash("2"), hash("1")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("OrderedHaves = %v, want %v", got, want)
@@ -124,10 +124,53 @@ func TestOrderedHavesPutsFirstRefsAhead(t *testing.T) {
 		"refs/gitsync/bootstrap/heads/zz",
 		"refs/heads/entire/checkpoints/v1",
 	}
-	got := OrderedHaves(refs, first)
+	got := OrderedHaves(refs, first, "")
 	want := []plumbing.Hash{hash("3"), hash("4"), hash("1"), hash("2")}
 	if !slices.Equal(got, want) {
 		t.Fatalf("OrderedHaves = %v, want %v", got, want)
+	}
+}
+
+// The branch the source's HEAD maps to goes ahead of main and every other
+// branch, however late its name sorts, but after the refs the run changes.
+func TestOrderedHavesPutsDefaultBranchAheadOfMain(t *testing.T) {
+	t.Parallel()
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main":    hash("1"),
+		"refs/heads/alpha":   hash("2"),
+		"refs/heads/develop": hash("3"),
+		"refs/heads/feature": hash("4"),
+		"refs/tags/v1":       hash("5"),
+	}
+	got := OrderedHaves(refs, []plumbing.ReferenceName{"refs/heads/feature"}, "refs/heads/develop")
+	want := []plumbing.Hash{hash("4"), hash("3"), hash("1"), hash("2"), hash("5")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OrderedHaves = %v, want %v", got, want)
+	}
+}
+
+func TestDefaultBranchTargetRef(t *testing.T) {
+	t.Parallel()
+	desired := map[plumbing.ReferenceName]DesiredRef{
+		"refs/heads/mirror/develop": {SourceRef: "refs/heads/develop", TargetRef: "refs/heads/mirror/develop"},
+		"refs/heads/mirror/main":    {SourceRef: "refs/heads/main", TargetRef: "refs/heads/mirror/main"},
+	}
+	tests := []struct {
+		name       string
+		sourceHead plumbing.ReferenceName
+		want       plumbing.ReferenceName
+	}{
+		{name: "mapped", sourceHead: "refs/heads/develop", want: "refs/heads/mirror/develop"},
+		{name: "not desired", sourceHead: "refs/heads/trunk", want: ""},
+		{name: "not advertised", sourceHead: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := DefaultBranchTargetRef(desired, tt.sourceHead); got != tt.want {
+				t.Fatalf("DefaultBranchTargetRef(%q) = %q, want %q", tt.sourceHead, got, tt.want)
+			}
+		})
 	}
 }
 

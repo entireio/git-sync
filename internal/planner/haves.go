@@ -53,10 +53,16 @@ func FetchHaves(
 // shares nothing with main, so a pack for it is only small when its own old
 // tip is offered. Names in first that refs lacks are skipped.
 //
-// Then come main and master, as most history builds on them, then the other
-// branches, then tags, then every other ref. Within each group refs are
-// ordered by name, so the list is the same from run to run.
-func OrderedHaves(refs map[plumbing.ReferenceName]plumbing.Hash, first []plumbing.ReferenceName) []plumbing.Hash {
+// Then comes defaultBranch, the target ref the source's HEAD maps to, as new
+// branches most often fork from it. It may be empty. Then come main and
+// master, then the other branches, then tags, then every other ref. Within
+// each group refs are ordered by name, so the list is the same from run to
+// run.
+func OrderedHaves(
+	refs map[plumbing.ReferenceName]plumbing.Hash,
+	first []plumbing.ReferenceName,
+	defaultBranch plumbing.ReferenceName,
+) []plumbing.Hash {
 	placed := make(map[plumbing.ReferenceName]struct{}, len(first))
 	haves := make([]plumbing.Hash, 0, len(refs))
 	for _, name := range first {
@@ -75,7 +81,7 @@ func OrderedHaves(refs map[plumbing.ReferenceName]plumbing.Hash, first []plumbin
 		}
 	}
 	slices.SortFunc(names, func(a, b plumbing.ReferenceName) int {
-		if c := cmp.Compare(haveRank(a), haveRank(b)); c != 0 {
+		if c := cmp.Compare(haveRank(a, defaultBranch), haveRank(b, defaultBranch)); c != 0 {
 			return c
 		}
 		return cmp.Compare(a, b)
@@ -111,15 +117,32 @@ func ChangedHaveRefs(desired map[plumbing.ReferenceName]DesiredRef, refs map[plu
 	return names
 }
 
-func haveRank(name plumbing.ReferenceName) int {
+// DefaultBranchTargetRef returns the target ref that sourceHead, the branch
+// the source's HEAD points to, syncs to. It is empty when sourceHead is empty
+// or not among desired.
+func DefaultBranchTargetRef(desired map[plumbing.ReferenceName]DesiredRef, sourceHead plumbing.ReferenceName) plumbing.ReferenceName {
+	if sourceHead == "" {
+		return ""
+	}
+	for _, ref := range desired {
+		if ref.SourceRef == sourceHead {
+			return ref.TargetRef
+		}
+	}
+	return ""
+}
+
+func haveRank(name, defaultBranch plumbing.ReferenceName) int {
 	switch {
-	case name == "refs/heads/main" || name == "refs/heads/master":
+	case name == defaultBranch:
 		return 0
-	case name.IsBranch():
+	case name == "refs/heads/main" || name == "refs/heads/master":
 		return 1
-	case name.IsTag():
+	case name.IsBranch():
 		return 2
-	default:
+	case name.IsTag():
 		return 3
+	default:
+		return 4
 	}
 }

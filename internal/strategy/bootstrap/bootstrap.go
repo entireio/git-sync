@@ -338,7 +338,7 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	// Prune is the cleaner instead: isLiveBootstrapMarker classifies the
 	// marker as stale exactly when the branch really is present, so the cost
 	// of being right is one extra run.
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, gpDesired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(plans)))
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, gpDesired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(plans), p.defaultBranch()))
 	if err != nil {
 		return result, fmt.Errorf("fetch source pack: %w", err)
 	}
@@ -1200,7 +1200,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		// whose creates were confirmed, and the temp refs still anchoring the
 		// ones that were not. Re-deriving from the plans here would claim the
 		// creates the cutover deliberately withheld.
-		tailHaves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(tailPlans))
+		tailHaves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(tailPlans), p.defaultBranch())
 		cmds := convert.PlansToPushCommands(tailPlans, false)
 		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, tailDesired, tailHaves)
 		if err != nil {
@@ -2015,11 +2015,12 @@ func evenCheckpoints(chain []plumbing.Hash, numBatches int) []plumbing.Hash {
 // to genuinely-new content instead of re-sending side-branch ancestry we
 // already pushed.
 //
-// The fetch offers the haves in rounds from the front and stops once the
-// source is ready, which the newest checkpoint usually makes it.
+// The fetch offers only the haves at the front of the list, up to
+// gitproto.MaxHaves of them.
 func buildCheckpointHaves(
 	pushedCheckpoints []plumbing.Hash,
 	completedRefs map[plumbing.ReferenceName]plumbing.Hash,
+	defaultBranch plumbing.ReferenceName,
 ) []plumbing.Hash {
 	haves := make([]plumbing.Hash, 0, len(pushedCheckpoints)+len(completedRefs))
 	for _, h := range slices.Backward(pushedCheckpoints) {
@@ -2027,7 +2028,7 @@ func buildCheckpointHaves(
 			haves = append(haves, h)
 		}
 	}
-	return append(haves, planner.OrderedHaves(completedRefs, nil)...)
+	return append(haves, planner.OrderedHaves(completedRefs, nil, defaultBranch)...)
 }
 
 func packReaderForCheckpoint(
@@ -2040,7 +2041,7 @@ func packReaderForCheckpoint(
 	batchLimit int64,
 ) (io.ReadCloser, error) {
 	desired := singleGP(batch.Plan.SourceRef, batch.TempRef, checkpoint)
-	haves := buildCheckpointHaves(pushedCheckpoints, completedRefs)
+	haves := buildCheckpointHaves(pushedCheckpoints, completedRefs, p.defaultBranch())
 	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, haves)
 	if err != nil {
 		return nil, fmt.Errorf("fetch checkpoint pack: %w", err)
@@ -2222,4 +2223,9 @@ func pushSetbackLevel(pushErr error, recoverable bool) slog.Level {
 // through "bootstrap batch planned remaining branches".
 func (p Params) debug(ctx context.Context, msg string, args ...any) {
 	p.logAt(ctx, slog.LevelDebug, msg, args...)
+}
+
+// defaultBranch is the target ref the source's HEAD syncs to, or empty.
+func (p Params) defaultBranch() plumbing.ReferenceName {
+	return planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)
 }

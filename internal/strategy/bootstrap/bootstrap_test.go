@@ -1110,7 +1110,7 @@ func TestBuildCheckpointHaves(t *testing.T) {
 	t.Run("empty pushed list copies completed refs only", func(t *testing.T) {
 		t.Parallel()
 		completed := map[plumbing.ReferenceName]plumbing.Hash{completedBranch: completedTrunk}
-		got := buildCheckpointHaves(nil, completed)
+		got := buildCheckpointHaves(nil, completed, "")
 		if !slices.Equal(got, []plumbing.Hash{completedTrunk}) {
 			t.Fatalf("expected only completed ref, got %v", got)
 		}
@@ -1125,8 +1125,21 @@ func TestBuildCheckpointHaves(t *testing.T) {
 		sideTip := plumbing.NewHash("2222222222222222222222222222222222222222")
 		trunkTip := plumbing.NewHash("3333333333333333333333333333333333333333")
 		completed := map[plumbing.ReferenceName]plumbing.Hash{completedBranch: completedTrunk}
-		got := buildCheckpointHaves([]plumbing.Hash{sideTip, trunkTip}, completed)
+		got := buildCheckpointHaves([]plumbing.Hash{sideTip, trunkTip}, completed, "")
 		if want := []plumbing.Hash{trunkTip, sideTip, completedTrunk}; !slices.Equal(got, want) {
+			t.Fatalf("haves = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("default branch leads the completed refs", func(t *testing.T) {
+		t.Parallel()
+		developTip := plumbing.NewHash("5555555555555555555555555555555555555555")
+		completed := map[plumbing.ReferenceName]plumbing.Hash{
+			completedBranch:      completedTrunk,
+			"refs/heads/develop": developTip,
+		}
+		got := buildCheckpointHaves(nil, completed, "refs/heads/develop")
+		if want := []plumbing.Hash{developTip, completedTrunk}; !slices.Equal(got, want) {
 			t.Fatalf("haves = %v, want %v", got, want)
 		}
 	})
@@ -1134,7 +1147,7 @@ func TestBuildCheckpointHaves(t *testing.T) {
 	t.Run("zero hashes are skipped", func(t *testing.T) {
 		t.Parallel()
 		realHash := plumbing.NewHash("4444444444444444444444444444444444444444")
-		got := buildCheckpointHaves([]plumbing.Hash{plumbing.ZeroHash, realHash}, nil)
+		got := buildCheckpointHaves([]plumbing.Hash{plumbing.ZeroHash, realHash}, nil, "")
 		if !slices.Equal(got, []plumbing.Hash{realHash}) {
 			t.Fatalf("zero hash should be skipped; got %v", got)
 		}

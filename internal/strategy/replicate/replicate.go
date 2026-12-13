@@ -24,10 +24,12 @@ type Params struct {
 		PushPack(ctx context.Context, cmds []gitproto.PushCommand, pack io.ReadCloser) error
 		PushCommands(ctx context.Context, cmds []gitproto.PushCommand) error
 	}
-	DesiredRefs  map[plumbing.ReferenceName]planner.DesiredRef
-	TargetRefs   map[plumbing.ReferenceName]plumbing.Hash
-	PushPlans    []planner.BranchPlan
-	MaxPackBytes int64
+	DesiredRefs map[plumbing.ReferenceName]planner.DesiredRef
+	TargetRefs  map[plumbing.ReferenceName]plumbing.Hash
+	// SourceHeadTarget is the source ref that HEAD points to, when advertised.
+	SourceHeadTarget plumbing.ReferenceName
+	PushPlans        []planner.BranchPlan
+	MaxPackBytes     int64
 }
 
 // Result holds the outcome of a replication relay.
@@ -88,7 +90,7 @@ func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan
 		return nil
 	}
 	desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(updatePlans)))
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(updatePlans), planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)))
 	if err != nil {
 		return fmt.Errorf("fetch source pack: %w", err)
 	}
