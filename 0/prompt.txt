@@ -1,0 +1,11 @@
+<pasted_content id="a286">
+### Medium finding
+
+**Location:** `internal/gitproto/fetch.go:194`
+
+Draining `pack` now stops at the sideband flush instead of consuming the underlying RPC tail. If a remote helper writes its final `0002` after that flush (`internal/gitproto/helper.go:385-395`), closing stdout before that write (`internal/gitproto/helper.go:419-426`) can produce EPIPE and report failure despite having stored the complete pack. Preserve the previous success-path drain of the underlying RPC stream before closing it.
+</pasted_content id="a286">
+
+---
+
+go ahead. then do another /git-conformance check.
