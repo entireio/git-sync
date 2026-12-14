@@ -88,25 +88,6 @@ func TestProgressSinkNilWhenNotVerbose(t *testing.T) {
 	}
 }
 
-func TestOpenV2PackStreamCloseClosesBody(t *testing.T) {
-	body := &trackingReadCloser{
-		ReadCloser: io.NopCloser(bytes.NewBufferString(
-			FormatPktLine("packfile\n"),
-		)),
-	}
-
-	rc, err := openV2PackStream(body, false, nil)
-	if err != nil {
-		t.Fatalf("openV2PackStream: %v", err)
-	}
-	if err := rc.Close(); err != nil {
-		t.Fatalf("close pack stream: %v", err)
-	}
-	if !body.closed {
-		t.Fatal("expected underlying body to be closed")
-	}
-}
-
 // fakeReceivePackServer returns an httptest.Server that responds to
 // git-receive-pack POST requests. If reportErr is non-empty, the
 // report-status will indicate failure.

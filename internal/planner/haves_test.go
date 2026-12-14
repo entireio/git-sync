@@ -90,3 +90,126 @@ func TestFetchHavesLeavesInputUntouched(t *testing.T) {
 		t.Fatalf("FetchHaves modified its input: %v", target)
 	}
 }
+
+func TestOrderedHaves(t *testing.T) {
+	t.Parallel()
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/entire/checkpoints/v1": hash("1"),
+		"refs/tags/v1":               hash("2"),
+		"refs/heads/zeta":            hash("3"),
+		"refs/heads/alpha":           hash("4"),
+		"refs/heads/main":            hash("5"),
+		"refs/heads/gone":            plumbing.ZeroHash,
+	}
+	got := OrderedHaves(refs, nil, "")
+	want := []plumbing.Hash{hash("5"), hash("4"), hash("3"), hash("2"), hash("1")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OrderedHaves = %v, want %v", got, want)
+	}
+}
+
+// A ref the run changes goes ahead of main, however late its name sorts, so
+// a capped have list cannot drop the base its new history builds on.
+func TestOrderedHavesPutsFirstRefsAhead(t *testing.T) {
+	t.Parallel()
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main":                  hash("1"),
+		"refs/heads/alpha":                 hash("2"),
+		"refs/heads/entire/checkpoints/v1": hash("3"),
+		"refs/gitsync/bootstrap/heads/zz":  hash("4"),
+	}
+	first := []plumbing.ReferenceName{
+		"refs/heads/entire/checkpoints/v1",
+		"refs/heads/absent",
+		"refs/gitsync/bootstrap/heads/zz",
+		"refs/heads/entire/checkpoints/v1",
+	}
+	got := OrderedHaves(refs, first, "")
+	want := []plumbing.Hash{hash("3"), hash("4"), hash("1"), hash("2")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OrderedHaves = %v, want %v", got, want)
+	}
+}
+
+// The branch the source's HEAD maps to goes ahead of main and every other
+// branch, however late its name sorts, but after the refs the run changes.
+func TestOrderedHavesPutsDefaultBranchAheadOfMain(t *testing.T) {
+	t.Parallel()
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main":    hash("1"),
+		"refs/heads/alpha":   hash("2"),
+		"refs/heads/develop": hash("3"),
+		"refs/heads/feature": hash("4"),
+		"refs/tags/v1":       hash("5"),
+	}
+	got := OrderedHaves(refs, []plumbing.ReferenceName{"refs/heads/feature"}, "refs/heads/develop")
+	want := []plumbing.Hash{hash("4"), hash("3"), hash("1"), hash("2"), hash("5")}
+	if !slices.Equal(got, want) {
+		t.Fatalf("OrderedHaves = %v, want %v", got, want)
+	}
+}
+
+func TestDefaultBranchTargetRef(t *testing.T) {
+	t.Parallel()
+	desired := map[plumbing.ReferenceName]DesiredRef{
+		"refs/heads/mirror/develop": {SourceRef: "refs/heads/develop", TargetRef: "refs/heads/mirror/develop"},
+		"refs/heads/mirror/main":    {SourceRef: "refs/heads/main", TargetRef: "refs/heads/mirror/main"},
+	}
+	tests := []struct {
+		name       string
+		sourceHead plumbing.ReferenceName
+		want       plumbing.ReferenceName
+	}{
+		{name: "mapped", sourceHead: "refs/heads/develop", want: "refs/heads/mirror/develop"},
+		{name: "not desired", sourceHead: "refs/heads/trunk", want: ""},
+		{name: "not advertised", sourceHead: "", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := DefaultBranchTargetRef(desired, tt.sourceHead); got != tt.want {
+				t.Fatalf("DefaultBranchTargetRef(%q) = %q, want %q", tt.sourceHead, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPlannedHaveRefs(t *testing.T) {
+	t.Parallel()
+	plans := []BranchPlan{
+		{TargetRef: "refs/heads/feature", Action: ActionUpdate},
+		{TargetRef: "refs/tags/v1", Action: ActionCreate},
+	}
+	got := PlannedHaveRefs(plans)
+	want := []plumbing.ReferenceName{
+		"refs/heads/feature",
+		BootstrapTempRef("refs/heads/feature"),
+		"refs/tags/v1",
+		BootstrapTempRef("refs/tags/v1"),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("PlannedHaveRefs = %v, want %v", got, want)
+	}
+}
+
+// Only a target ref that holds a value other than the source's is about to
+// change. An unchanged ref or one the target lacks is left to the usual order.
+func TestChangedHaveRefs(t *testing.T) {
+	t.Parallel()
+	desired := map[plumbing.ReferenceName]DesiredRef{
+		"refs/heads/zeta":  {TargetRef: "refs/heads/zeta", SourceHash: hash("9")},
+		"refs/heads/alpha": {TargetRef: "refs/heads/alpha", SourceHash: hash("8")},
+		"refs/heads/same":  {TargetRef: "refs/heads/same", SourceHash: hash("3")},
+		"refs/heads/new":   {TargetRef: "refs/heads/new", SourceHash: hash("4")},
+	}
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/zeta":  hash("1"),
+		"refs/heads/alpha": hash("2"),
+		"refs/heads/same":  hash("3"),
+	}
+	got := ChangedHaveRefs(desired, refs)
+	want := []plumbing.ReferenceName{"refs/heads/alpha", "refs/heads/zeta"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ChangedHaveRefs = %v, want %v", got, want)
+	}
+}

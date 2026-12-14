@@ -824,6 +824,23 @@ func needsLocalSourceClosure(
 	return false
 }
 
+// refsTargetLacks returns the desired refs the target does not hold at the
+// source's hash. Planning skips the others and needs none of their objects.
+// Wanting them anyway would bring objects along whenever their hash is not
+// among the capped haves.
+func refsTargetLacks(
+	desired map[plumbing.ReferenceName]planner.DesiredRef,
+	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+) map[plumbing.ReferenceName]planner.DesiredRef {
+	out := make(map[plumbing.ReferenceName]planner.DesiredRef, len(desired))
+	for targetRef, want := range desired {
+		if targetRefs[targetRef] != want.SourceHash {
+			out[targetRef] = want
+		}
+	}
+	return out
+}
+
 func sshStatsWarning(cfg Config, sourceConn, targetConn gitproto.Conn) string {
 	if !cfg.Progress && !cfg.ShowStats {
 		return ""
@@ -1163,13 +1180,13 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 	if err != nil {
 		return Result{}, fmt.Errorf("init in-memory repository: %w", err)
 	}
-	gpDesired := convert.DesiredRefs(desiredRefs)
+	gpDesired := convert.DesiredRefs(refsTargetLacks(desiredRefs, targetRefMap))
 	closureFetched := false
 	fetchClosure := func() error {
 		if closureFetched {
 			return nil
 		}
-		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, targetRefMap); err != nil {
+		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap), planner.DefaultBranchTargetRef(desiredRefs, s.sourceService.HeadTarget))); err != nil {
 			if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 				return fmt.Errorf("fetch to store: %w", err)
 			}
@@ -1671,7 +1688,8 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	}
 
 	gpDesired := convert.DesiredRefs(desiredRefs)
-	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, targetRefMap); err != nil {
+	haves := planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap), planner.DefaultBranchTargetRef(desiredRefs, s.sourceService.HeadTarget))
+	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, haves); err != nil {
 		if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 			return FetchResult{}, fmt.Errorf("fetch to store: %w", err)
 		}
@@ -1681,7 +1699,7 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("count fetched objects: %w", err)
 	}
-	return s.newFetchResult(objectCount, desiredRefs, targetRefMap), nil
+	return s.newFetchResult(objectCount, desiredRefs, haves), nil
 }
 
 // --- Bootstrap implementation ---
@@ -1761,7 +1779,8 @@ func (s *syncSession) executeIncremental(
 	incResult, incErr := incremental.Execute(ctx, incremental.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
 		DesiredRefs: desiredRefs, TargetRefs: haves,
-		PushPlans: pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		SourceHeadTarget: s.sourceService.HeadTarget,
+		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
 		ForceBlind: s.cfg.ForceBlind,
 		CanRelay: func(force, prune, dryRun bool, plans []planner.BranchPlan) (bool, string) {
 			return planner.CanIncrementalRelay(force, prune, dryRun, plans, s.target.policy)
@@ -1801,7 +1820,8 @@ func (s *syncSession) executeReplicate(
 	repResult, repErr := repstrat.Execute(ctx, repstrat.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
 		DesiredRefs: desiredRefs, TargetRefs: haves,
-		PushPlans: pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		SourceHeadTarget: s.sourceService.HeadTarget,
+		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
 	})
 	if repErr != nil {
 		return repResult, fmt.Errorf("replicate execute: %w", repErr)
@@ -1874,7 +1894,7 @@ func (s *syncSession) newProbeResult() ProbeResult {
 func (s *syncSession) newFetchResult(
 	objectCount int,
 	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
-	targetRefMap map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) FetchResult {
 	wants := make([]RefInfo, 0, len(desiredRefs))
 	for _, ref := range desiredRefs {
@@ -1882,19 +1902,13 @@ func (s *syncSession) newFetchResult(
 	}
 	sort.Slice(wants, func(i, j int) bool { return wants[i].Name < wants[j].Name })
 
-	haveValues := make([]plumbing.Hash, 0, len(targetRefMap))
-	for _, h := range targetRefMap {
-		if !h.IsZero() {
-			haveValues = append(haveValues, h)
-		}
-	}
-
+	// The fetch offered only the capped haves, so report those.
 	return FetchResult{
 		SourceURL:      redact.URL(s.cfg.Source.URL),
 		RequestedMode:  s.cfg.ProtocolMode,
 		Protocol:       s.sourceService.Protocol,
 		Wants:          wants,
-		Haves:          gitproto.SortedUniqueHashes(haveValues),
+		Haves:          gitproto.SortedUniqueHashes(gitproto.LimitHaves(haves)),
 		FetchedObjects: objectCount,
 		Stats:          s.stats.snapshot(),
 		Measurement:    s.measurementDone(),

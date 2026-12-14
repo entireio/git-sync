@@ -6012,3 +6012,32 @@ func branchTip(t *testing.T, repo *git.Repository, branch string) plumbing.Hash 
 	}
 	return ref.Hash()
 }
+
+// Fetch reports the haves it offered, which the cap keeps to MaxHaves
+// however many it was given.
+func TestFetch_IntegrationReportsOfferedHaves(t *testing.T) {
+	t.Parallel()
+	sourceRepo, sourceFS := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+	sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+	defer sourceServer.Close()
+
+	given := make([]plumbing.Hash, gitproto.MaxHaves+45)
+	for i := range given {
+		given[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
+	}
+	result, err := Fetch(context.Background(), Config{
+		Source:       Endpoint{URL: sourceServer.RepoURL()},
+		ProtocolMode: protocolModeV2,
+		Branches:     []string{testBranch},
+	}, nil, given)
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(result.Haves) != gitproto.MaxHaves {
+		t.Fatalf("reported %d haves, want %d", len(result.Haves), gitproto.MaxHaves)
+	}
+	if got := sourceServer.Haves(serviceUploadPack, metricPack); got != gitproto.MaxHaves {
+		t.Fatalf("source received %d haves, want %d", got, gitproto.MaxHaves)
+	}
+}

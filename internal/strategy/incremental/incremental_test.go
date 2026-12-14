@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 
@@ -15,16 +16,16 @@ import (
 )
 
 type fakeSourceService struct {
-	fetchPack func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
+	fetchPack func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error)
 }
 
 func (f fakeSourceService) FetchPack(
 	ctx context.Context,
 	conn gitproto.Conn,
 	desired map[plumbing.ReferenceName]gitproto.DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) (io.ReadCloser, error) {
-	return f.fetchPack(ctx, conn, desired, targetRefs)
+	return f.fetchPack(ctx, conn, desired, haves)
 }
 
 type fakeTargetPusher struct {
@@ -76,14 +77,14 @@ func TestExecuteIncrementalRelayUsesTargetRefsAsHaves(t *testing.T) {
 	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
 
 	var gotDesired map[plumbing.ReferenceName]gitproto.DesiredRef
-	var gotHaves map[plumbing.ReferenceName]plumbing.Hash
+	var gotHaves []plumbing.Hash
 	var pushed []gitproto.PushCommand
 
 	params := Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, targetRefs map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
 				gotDesired = desired
-				gotHaves = targetRefs
+				gotHaves = haves
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -128,8 +129,8 @@ func TestExecuteIncrementalRelayUsesTargetRefsAsHaves(t *testing.T) {
 	if gotDesired[mainRef].SourceHash != newHash {
 		t.Fatalf("desired source hash = %s, want %s", gotDesired[mainRef].SourceHash, newHash)
 	}
-	if gotHaves[mainRef] != oldHash {
-		t.Fatalf("have hash = %s, want %s", gotHaves[mainRef], oldHash)
+	if len(gotHaves) != 1 || gotHaves[0] != oldHash {
+		t.Fatalf("haves = %v, want [%s]", gotHaves, oldHash)
 	}
 	if len(pushed) != 1 || pushed[0].Name != mainRef || pushed[0].New != newHash || pushed[0].Old != oldHash {
 		t.Fatalf("unexpected pushed commands: %+v", pushed)
@@ -140,12 +141,12 @@ func TestExecuteFullTagCreateRelayOmitsHaves(t *testing.T) {
 	tagRef := plumbing.NewTagReferenceName("v1.0.0")
 	tagHash := plumbing.NewHash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
-	var gotHaves map[plumbing.ReferenceName]plumbing.Hash
+	var gotHaves []plumbing.Hash
 
 	params := Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, targetRefs map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
-				gotHaves = targetRefs
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
+				gotHaves = haves
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -199,7 +200,7 @@ func TestExecuteIncrementalRelayClosesPackOnPushError(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -246,7 +247,7 @@ func TestExecuteIncrementalRelayClosesPackOnReadInterruption(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeSourceService{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -377,5 +378,50 @@ func TestToGP(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The updated ref's old tip goes first even when hundreds of refs sort ahead
+// of it, so the cap on haves never drops the base of its new history.
+func TestExecuteIncrementalOffersUpdatedRefFirst(t *testing.T) {
+	t.Parallel()
+	ckpt := plumbing.NewBranchReferenceName("entire/checkpoints/v1")
+	oldHash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	newHash := plumbing.NewHash("2222222222222222222222222222222222222222")
+	targetRefs := map[plumbing.ReferenceName]plumbing.Hash{ckpt: oldHash}
+	for i := range 300 {
+		targetRefs[plumbing.NewBranchReferenceName(fmt.Sprintf("a/%03d", i))] = plumbing.NewHash(fmt.Sprintf("%040x", i+16))
+	}
+
+	var gotHaves []plumbing.Hash
+	_, err := Execute(context.Background(), Params{
+		SourceService: fakeSourceService{
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
+				gotHaves = haves
+				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
+			},
+		},
+		TargetPusher: fakeTargetPusher{
+			pushPack: func(_ context.Context, _ []gitproto.PushCommand, pack io.ReadCloser) error {
+				return pack.Close()
+			},
+		},
+		DesiredRefs: map[plumbing.ReferenceName]planner.DesiredRef{
+			ckpt: {SourceRef: ckpt, TargetRef: ckpt, SourceHash: newHash, Kind: planner.RefKindBranch},
+		},
+		TargetRefs: targetRefs,
+		PushPlans: []planner.BranchPlan{{
+			SourceRef: ckpt, TargetRef: ckpt, SourceHash: newHash, TargetHash: oldHash,
+			Kind: planner.RefKindBranch, Action: planner.ActionUpdate,
+		}},
+		CanRelay: func(bool, bool, bool, []planner.BranchPlan) (bool, string) {
+			return true, testReasonFastForward
+		},
+	}, planner.PlanConfig{})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if len(gotHaves) == 0 || gotHaves[0] != oldHash {
+		t.Fatalf("first have = %v, want %s", gotHaves[:min(len(gotHaves), 1)], oldHash)
 	}
 }

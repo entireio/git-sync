@@ -98,7 +98,7 @@ func newGroupHarness(t *testing.T, forks int) *groupHarness {
 				h.graphWants = append(h.graphWants, slices.Clone(wants))
 				return reachableParents(parents, wants...), nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return packWithObjects(h.objectsFor(desired)), nil
 			},
 		},
@@ -488,7 +488,7 @@ func TestPushBranchGroupsSplitsOnSourceFetchLimit(t *testing.T) {
 	if !ok {
 		t.Fatalf("harness source is %T", h.params.SourceService)
 	}
-	src.fetchPack = func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+	src.fetchPack = func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 		header := packWithObjects(1)
 		if len(desired) == 1 {
 			return header, nil

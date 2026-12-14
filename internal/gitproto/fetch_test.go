@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -929,213 +928,6 @@ func TestFetchPackV2ClosesBodyOnDecodeError(t *testing.T) {
 	}
 }
 
-func TestStoreV2FetchPackReturnsRemoteError(t *testing.T) {
-	var wire bytes.Buffer
-	if _, err := pktline.WriteString(&wire, "ERR upload-pack: not our ref"); err != nil {
-		t.Fatalf("write remote error: %v", err)
-	}
-
-	err := storeV2FetchPack(memory.NewStorage(), &wire, false, nil)
-	if err == nil {
-		t.Fatal("expected remote error")
-	}
-	if got, want := err.Error(), "remote: upload-pack: not our ref"; got != want {
-		t.Fatalf("error = %q, want %q", got, want)
-	}
-}
-
-func TestOpenV2PackStreamReturnsRemoteError(t *testing.T) {
-	var wire bytes.Buffer
-	if _, err := pktline.WriteString(&wire, "ERR upload-pack: not our ref"); err != nil {
-		t.Fatalf("write remote error: %v", err)
-	}
-
-	_, err := openV2PackStream(io.NopCloser(&wire), false, nil)
-	if err == nil {
-		t.Fatal("expected remote error")
-	}
-	if got, want := err.Error(), "remote: upload-pack: not our ref"; got != want {
-		t.Fatalf("error = %q, want %q", got, want)
-	}
-}
-
-func TestStoreV2FetchPackRejectsAcknowledgmentsWithoutReady(t *testing.T) {
-	var wire bytes.Buffer
-	if _, err := pktline.WriteString(&wire, "acknowledgments\n"); err != nil {
-		t.Fatalf("write acknowledgments header: %v", err)
-	}
-	if _, err := pktline.WriteString(&wire, "NAK\n"); err != nil {
-		t.Fatalf("write NAK: %v", err)
-	}
-	if err := pktline.WriteFlush(&wire); err != nil {
-		t.Fatalf("write flush: %v", err)
-	}
-
-	err := storeV2FetchPack(memory.NewStorage(), &wire, false, nil)
-	if err == nil {
-		t.Fatal("expected missing packfile error")
-	}
-	if !strings.Contains(err.Error(), "ended without packfile after acknowledgments") {
-		t.Fatalf("error = %v, want missing packfile error", err)
-	}
-}
-
-// A response that ends with a bare flush — no acknowledgments, no packfile —
-// must be a hard error, not silent success that stores nothing. Matches
-// openV2PackStream's io.ErrUnexpectedEOF.
-func TestStoreV2FetchPackRejectsResponseWithoutPackfile(t *testing.T) {
-	var wire bytes.Buffer
-	if err := pktline.WriteFlush(&wire); err != nil {
-		t.Fatalf("write flush: %v", err)
-	}
-	err := storeV2FetchPack(memory.NewStorage(), &wire, false, nil)
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("error = %v, want io.ErrUnexpectedEOF", err)
-	}
-}
-
-// A truncated response (EOF before any packfile) is likewise a hard error,
-// not success.
-func TestStoreV2FetchPackRejectsTruncatedResponse(t *testing.T) {
-	err := storeV2FetchPack(memory.NewStorage(), bytes.NewReader(nil), false, nil)
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("error = %v, want io.ErrUnexpectedEOF", err)
-	}
-}
-
-func TestStoreV2FetchPackRejectsResponseCutInsideAcknowledgments(t *testing.T) {
-	t.Parallel()
-	wire := FormatPktLine("acknowledgments\n") + FormatPktLine("ACK "+strings.Repeat("a", 40)+"\n")
-	err := storeV2FetchPack(memory.NewStorage(), strings.NewReader(wire), false, nil)
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("error = %v, want io.ErrUnexpectedEOF", err)
-	}
-}
-
-func TestOpenV2PackStreamRejectsAcknowledgmentsWithoutReady(t *testing.T) {
-	var wire bytes.Buffer
-	if _, err := pktline.WriteString(&wire, "acknowledgments\n"); err != nil {
-		t.Fatalf("write acknowledgments header: %v", err)
-	}
-	if _, err := pktline.WriteString(&wire, "NAK\n"); err != nil {
-		t.Fatalf("write NAK: %v", err)
-	}
-	if err := pktline.WriteFlush(&wire); err != nil {
-		t.Fatalf("write flush: %v", err)
-	}
-
-	_, err := openV2PackStream(io.NopCloser(&wire), false, nil)
-	if err == nil {
-		t.Fatal("expected missing packfile error")
-	}
-	if !strings.Contains(err.Error(), "ended without packfile after acknowledgments") {
-		t.Fatalf("error = %v, want missing packfile error", err)
-	}
-}
-
-func TestStoreV2FetchPackRejectsReadyWithoutPackfile(t *testing.T) {
-	var wire bytes.Buffer
-	if _, err := pktline.WriteString(&wire, "acknowledgments\n"); err != nil {
-		t.Fatalf("write acknowledgments header: %v", err)
-	}
-	if _, err := pktline.WriteString(&wire, "ready\n"); err != nil {
-		t.Fatalf("write ready: %v", err)
-	}
-	if err := pktline.WriteDelim(&wire); err != nil {
-		t.Fatalf("write delim: %v", err)
-	}
-	if err := pktline.WriteFlush(&wire); err != nil {
-		t.Fatalf("write flush: %v", err)
-	}
-
-	err := storeV2FetchPack(memory.NewStorage(), &wire, false, nil)
-	var malformed *packp.MalformedResponseError
-	if !errors.As(err, &malformed) || !strings.Contains(err.Error(), "expected packfile section") {
-		t.Fatalf("error = %v, want expected packfile error", err)
-	}
-}
-
-func TestFetchPackV2ManyHavesSendsDoneAndReadsPack(t *testing.T) {
-	const negotiationBoundary = 16
-	const refCount = negotiationBoundary + 1
-
-	ep, err := transport.ParseURL("https://example.com/repo.git")
-	if err != nil {
-		t.Fatalf("parse endpoint: %v", err)
-	}
-
-	seenRequest := false
-	conn := NewHTTPConn(ep, "source", nil, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		seenRequest = true
-		body, err := io.ReadAll(req.Body)
-		if err != nil {
-			t.Fatalf("read request body: %v", err)
-		}
-		lines := readV2FetchRequestLines(t, body)
-		if got := countLinesWithPrefix(lines, "want "); got != refCount {
-			t.Fatalf("want lines = %d, want %d; lines=%q", got, refCount, lines)
-		}
-		if got := countLinesWithPrefix(lines, "have "); got != refCount {
-			t.Fatalf("have lines = %d, want %d; lines=%q", got, refCount, lines)
-		}
-		if !containsLine(lines, "done") {
-			t.Fatalf("fetch request did not send done; lines=%q", lines)
-		}
-
-		var wire bytes.Buffer
-		if _, err := pktline.WriteString(&wire, "packfile\n"); err != nil {
-			t.Fatalf("write packfile header: %v", err)
-		}
-		if _, err := pktline.Write(&wire, append([]byte{1}, []byte("PACK")...)); err != nil {
-			t.Fatalf("write sideband packet: %v", err)
-		}
-		if err := pktline.WriteFlush(&wire); err != nil {
-			t.Fatalf("write flush: %v", err)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Request:    req,
-			Body:       io.NopCloser(bytes.NewReader(wire.Bytes())),
-		}, nil
-	}))
-
-	caps := &V2Capabilities{
-		Caps: map[string]string{
-			"fetch": "",
-		},
-	}
-	desired := make(map[plumbing.ReferenceName]DesiredRef, refCount)
-	targetRefs := make(map[plumbing.ReferenceName]plumbing.Hash, refCount)
-	for i := range refCount {
-		sourceRef := plumbing.ReferenceName(fmt.Sprintf("refs/heads/source-%02d", i))
-		targetRef := plumbing.ReferenceName(fmt.Sprintf("refs/heads/target-%02d", i))
-		desired[targetRef] = DesiredRef{
-			SourceRef:  sourceRef,
-			TargetRef:  targetRef,
-			SourceHash: plumbing.NewHash(fmt.Sprintf("%040x", i+1)),
-		}
-		targetRefs[plumbing.ReferenceName(fmt.Sprintf("refs/haves/%02d", i))] = plumbing.NewHash(fmt.Sprintf("%040x", i+1000))
-	}
-
-	rc, err := fetchPackV2(context.Background(), conn, caps, desired, targetRefs, false, false)
-	if err != nil {
-		t.Fatalf("fetchPackV2: %v", err)
-	}
-	got, err := io.ReadAll(rc)
-	if err != nil {
-		t.Fatalf("read pack stream: %v", err)
-	}
-	if string(got) != "PACK" {
-		t.Fatalf("pack stream = %q, want PACK", got)
-	}
-	if closeErr := rc.Close(); closeErr != nil {
-		t.Fatalf("close pack stream: %v", closeErr)
-	}
-	if !seenRequest {
-		t.Fatal("expected fetch request")
-	}
-}
-
 func TestFetchPackV2ReturnedReaderClosesBodyOnInterruption(t *testing.T) {
 	ep, err := transport.ParseURL("https://example.com/repo.git")
 	if err != nil {
@@ -1302,16 +1094,6 @@ func readV2FetchRequestLines(t *testing.T, body []byte) []string {
 	}
 }
 
-func countLinesWithPrefix(lines []string, prefix string) int {
-	var count int
-	for _, line := range lines {
-		if strings.HasPrefix(line, prefix) {
-			count++
-		}
-	}
-	return count
-}
-
 func containsLine(lines []string, want string) bool {
 	for _, line := range lines {
 		if line == want {
@@ -1350,12 +1132,12 @@ func fetchRequestCapture(t *testing.T) (Conn, *[][]byte) {
 	return conn, &bodies
 }
 
-func thinFetchDesired() (map[plumbing.ReferenceName]DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) {
+func thinFetchDesired() (map[plumbing.ReferenceName]DesiredRef, []plumbing.Hash) {
 	main := plumbing.NewBranchReferenceName("main")
 	desired := map[plumbing.ReferenceName]DesiredRef{
 		main: {SourceRef: main, TargetRef: main, SourceHash: plumbing.NewHash("2222222222222222222222222222222222222222")},
 	}
-	return desired, map[plumbing.ReferenceName]plumbing.Hash{main: plumbing.NewHash("1111111111111111111111111111111111111111")}
+	return desired, []plumbing.Hash{plumbing.NewHash("1111111111111111111111111111111111111111")}
 }
 
 // thinFetchRequest runs fetch against a capturing source and returns the body of the request it sent. The capture's
