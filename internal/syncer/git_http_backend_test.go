@@ -770,6 +770,9 @@ type gitHTTPBackendServer struct {
 	// uploadPackFetches counts upload-pack requests that fetch objects, so a
 	// test can tell a run that failed before fetching anything.
 	uploadPackFetches atomic.Int64
+	// fetchBodies holds the body of every upload-pack request that fetches,
+	// in order.
+	fetchBodies [][]byte
 }
 
 func newGitHTTPBackendServer(t *testing.T, root string) *gitHTTPBackendServer {
@@ -807,6 +810,9 @@ func newGitHTTPBackendServer(t *testing.T, root string) *gitHTTPBackendServer {
 			r.TransferEncoding = nil
 			if !bytes.Contains(body, []byte("command=ls-refs")) {
 				s.uploadPackFetches.Add(1)
+				s.mu.Lock()
+				s.fetchBodies = append(s.fetchBodies, body)
+				s.mu.Unlock()
 			}
 		}
 		// net/http/cgi refuses chunked request bodies, and git-sync streams

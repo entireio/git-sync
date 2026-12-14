@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -92,19 +94,31 @@ func haveCapSourceStream() string {
 	return b.String()
 }
 
-// haveCapCheckpointStream adds count checkpoint commits numbered from first.
-// Each has a metadata file and a transcript under 0/, both unique. The first
-// commit builds on from, or starts the history when from is empty.
+// haveCapCheckpointStream adds count commits numbered from first to the
+// checkpoint ref, as checkpointStream does.
 func haveCapCheckpointStream(first, count int, from string) string {
+	return checkpointStream(haveCapCheckpointRef, first, count, from, 0)
+}
+
+// checkpointStream adds count checkpoint commits numbered from first to ref.
+// Each has a metadata file and a transcript under 0/, both unique to ref and
+// commit, and pad bytes of incompressible data under 0/ when pad is positive.
+// The first commit builds on from, or starts a history of its own when from
+// is empty.
+func checkpointStream(ref string, first, count int, from string, pad int) string {
 	var b strings.Builder
 	for i := first; i < first+count; i++ {
-		transcript := strings.Repeat(fmt.Sprintf("checkpoint %d line\n", i), 64)
-		fmt.Fprintf(&b, "commit %s\n%s%s", haveCapCheckpointRef, fastImportCommitter(1000+i), fastImportData(fmt.Sprintf("checkpoint %d", i)))
+		transcript := strings.Repeat(fmt.Sprintf("%s checkpoint %d line\n", ref, i), 64)
+		fmt.Fprintf(&b, "commit %s\n%s%s", ref, fastImportCommitter(1000+i), fastImportData(fmt.Sprintf("%s checkpoint %d", ref, i)))
 		if i == first && from != "" {
 			fmt.Fprintf(&b, "from %s\n", from)
 		}
-		b.WriteString("M 100644 inline metadata.json\n" + fastImportData(fmt.Sprintf(`{"checkpoint":%d}`, i)))
-		b.WriteString("M 100644 inline 0/full.jsonl\n" + fastImportData(transcript) + "\n")
+		b.WriteString("M 100644 inline metadata.json\n" + fastImportData(fmt.Sprintf(`{"ref":%q,"checkpoint":%d}`, ref, i)))
+		b.WriteString("M 100644 inline 0/full.jsonl\n" + fastImportData(transcript))
+		if pad > 0 {
+			b.WriteString("M 100644 inline 0/attachment.bin\n" + fastImportData(seededBlob(ref+strconv.Itoa(i), pad)))
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
 }
@@ -245,7 +259,14 @@ func mergeSourceStream(size int) string {
 }
 
 func mergeTopicBlob(size int) string {
-	rng := rand.New(rand.NewPCG(1, 2))
+	return seededBlob("", size)
+}
+
+// seededBlob is size bytes of incompressible data that differ for each seed.
+func seededBlob(seed string, size int) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seed))
+	rng := rand.New(rand.NewPCG(1, 2^h.Sum64()))
 	buf := make([]byte, size)
 	for i := range buf {
 		buf[i] = byte(rng.Uint32())

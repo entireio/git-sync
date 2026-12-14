@@ -656,6 +656,88 @@ func testPlansAgainstRefsAlreadyOnTarget(t *testing.T, strategy string) {
 	}
 }
 
+// A resumed bootstrap plans the remaining branches against the target's refs.
+// When the target holds more refs than a fetch offers as haves, most of them
+// tips of histories of their own such as checkpoints, the trunk must still be
+// offered. Otherwise the source resends the trunk's history and every branch
+// plans commits the target already holds.
+func TestExecuteBatchedPlansAgainstTargetPastHaveCap(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		trunkRef plumbing.ReferenceName
+		isolated func(i int) plumbing.ReferenceName
+	}{
+		{
+			name:     "checkpoint refs",
+			trunkRef: plumbing.NewBranchReferenceName("main"),
+			isolated: func(i int) plumbing.ReferenceName {
+				return plumbing.ReferenceName(fmt.Sprintf("refs/entire/checkpoints/%03d", i))
+			},
+		},
+		{
+			name:     "branches named ahead of a develop trunk",
+			trunkRef: plumbing.NewBranchReferenceName("develop"),
+			isolated: func(i int) plumbing.ReferenceName {
+				return plumbing.NewBranchReferenceName(fmt.Sprintf("a/%03d", i))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			h := newGroupHarness(t, 3)
+			delete(h.params.DesiredRefs, h.trunkRef)
+			h.params.SourceHeadTarget = tt.trunkRef
+			h.params.TargetRefs = map[plumbing.ReferenceName]plumbing.Hash{tt.trunkRef: h.trunkTip}
+			for i := range gitproto.MaxHaves + 44 {
+				// Each tip is a root commit of its own, with a hash below
+				// any the trunk could have.
+				h.params.TargetRefs[tt.isolated(i)] = plumbing.NewHash(fmt.Sprintf("00%038x", i+1))
+			}
+
+			var offered [][]plumbing.Hash
+			var sent []map[plumbing.Hash][]plumbing.Hash
+			source, ok := h.params.SourceService.(fakeBootstrapSource)
+			if !ok {
+				t.Fatalf("unexpected source service %T", h.params.SourceService)
+			}
+			source.fetchCommitParents = func(_ context.Context, _ gitproto.Conn, wants, haves []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+				haves = gitproto.LimitHaves(haves)
+				offered = append(offered, haves)
+				onTarget := reachableParents(h.parents, haves...)
+				out := map[plumbing.Hash][]plumbing.Hash{}
+				for hash, ps := range reachableParents(h.parents, wants...) {
+					if _, have := onTarget[hash]; !have {
+						out[hash] = ps
+					}
+				}
+				sent = append(sent, out)
+				return out, nil
+			}
+			h.params.SourceService = source
+
+			if _, err := Execute(context.Background(), h.params, planner.ReasonReplicatePackRejected); err != nil {
+				t.Fatalf("Execute: %v", err)
+			}
+			if len(offered) != 1 {
+				t.Fatalf("commit-graph fetches = %d, want 1", len(offered))
+			}
+			if !slices.Contains(offered[0], h.trunkTip) {
+				t.Errorf("the trunk on the target was not among the %d haves offered", len(offered[0]))
+			}
+			if got := len(sent[0]); got != len(h.forkRefs) {
+				t.Errorf("source sent %d commits, want only the %d fork tips", got, len(h.forkRefs))
+			}
+			for _, ref := range h.forkRefs {
+				if !h.pushedCreate(ref) {
+					t.Errorf("%s was not created by the group push: %v", ref, h.packPushes)
+				}
+			}
+		})
+	}
+}
+
 // A refused single-pack push handed in by the caller starts Execute in batched
 // mode, so the pack the target already refused is not sent again.
 func TestExecuteRejectedPushStartsBatched(t *testing.T) {
@@ -689,20 +771,46 @@ func TestExecuteRejectedPushNotBatchable(t *testing.T) {
 	}
 }
 
+// The trunk leads, though it is not among the desired refs, then main and the
+// other branches, then tags and everything else. Hashes come in the opposite
+// order, so sorting by hash would reverse the list.
+func TestTargetHavesOrdersByLikelyShare(t *testing.T) {
+	t.Parallel()
+	develop := plumbing.NewBranchReferenceName("develop")
+	checkpoint := plumbing.NewHash("1111111111111111111111111111111111111111")
+	tag := plumbing.NewHash("2222222222222222222222222222222222222222")
+	branch := plumbing.NewHash("3333333333333333333333333333333333333333")
+	main := plumbing.NewHash("4444444444444444444444444444444444444444")
+	trunk := plumbing.NewHash("5555555555555555555555555555555555555555")
+	got := targetHaves(Params{
+		SourceHeadTarget: develop,
+		TargetRefs: map[plumbing.ReferenceName]plumbing.Hash{
+			"refs/entire/checkpoints/aa":             checkpoint,
+			plumbing.NewTagReferenceName("v1"):       tag,
+			plumbing.NewBranchReferenceName("a/one"): branch,
+			plumbing.NewBranchReferenceName("main"):  main,
+			develop:                                  trunk,
+		},
+	})
+	if want := []plumbing.Hash{trunk, main, branch, tag, checkpoint}; !slices.Equal(got, want) {
+		t.Fatalf("targetHaves = %v, want %v", got, want)
+	}
+}
+
 func TestTargetHavesSkipsResumeMarkers(t *testing.T) {
 	t.Parallel()
 	main := plumbing.NewBranchReferenceName("main")
 	feature := plumbing.NewBranchReferenceName("feature")
 	a := plumbing.NewHash("1111111111111111111111111111111111111111")
 	b := plumbing.NewHash("2222222222222222222222222222222222222222")
-	got := targetHaves(map[plumbing.ReferenceName]plumbing.Hash{
+	got := targetHaves(Params{TargetRefs: map[plumbing.ReferenceName]plumbing.Hash{
 		main:                                    b,
 		plumbing.NewTagReferenceName("v1"):      a,
 		plumbing.NewBranchReferenceName("same"): b,
 		planner.BootstrapTempRef(feature):       plumbing.NewHash("3333333333333333333333333333333333333333"),
 		plumbing.NewBranchReferenceName("gone"): plumbing.ZeroHash,
-	})
-	if want := []plumbing.Hash{a, b}; !slices.Equal(got, want) {
+	}})
+	if want := []plumbing.Hash{b, a}; !slices.Equal(got, want) {
 		t.Fatalf("targetHaves = %v, want %v", got, want)
 	}
 }

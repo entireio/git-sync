@@ -1386,7 +1386,7 @@ func planBatches(ctx context.Context, p Params, desired []planner.DesiredRef, st
 	if trunkIdx < 0 {
 		// A replicate run that follows an interrupted bootstrap lands here: the
 		// trunk is on the target already, so it is not in the desired set.
-		if haves := targetHaves(p.TargetRefs); len(haves) > 0 {
+		if haves := targetHaves(p); len(haves) > 0 {
 			p.log(ctx, "bootstrap batch planning against refs already on target", "have_count", len(haves))
 			return nil, &deferredBranches{refs: ordered, haves: haves}, nil
 		}
@@ -1451,28 +1451,33 @@ func subsumedBatch(ref planner.DesiredRef) plannedBatch {
 	}
 }
 
-// targetHaves returns the distinct hashes the target's refs point at, sorted
-// so the request is the same on every run. Resume markers are left out: a
-// marker's commit has to stay inside its branch's planned chain, or the resume
-// reads the marker as stale and starts the branch over.
-func targetHaves(targetRefs map[plumbing.ReferenceName]plumbing.Hash) []plumbing.Hash {
-	seen := make(map[plumbing.Hash]struct{}, len(targetRefs))
-	haves := make([]plumbing.Hash, 0, len(targetRefs))
-	for name, hash := range targetRefs {
-		if hash.IsZero() {
-			continue
+// targetHaves returns the distinct hashes the target's refs point at, the
+// ones the remaining branches most likely build on first. A fetch offers only
+// the front of the list, and a target can hold far more refs than that.
+//
+// The trunk comes first. On this path it is already on the target, so it is
+// not among DesiredRefs and defaultBranch cannot name it. The source's HEAD
+// branch is looked up under its own name instead, which is the trunk's target
+// ref unless a mapping renames it. Then come main and master and the other
+// branches, as planner.OrderedHaves orders them.
+//
+// Resume markers are left out: a marker's commit has to stay inside its
+// branch's planned chain, or the resume reads the marker as stale and starts
+// the branch over.
+func targetHaves(p Params) []plumbing.Hash {
+	refs := make(map[plumbing.ReferenceName]plumbing.Hash, len(p.TargetRefs))
+	for name, hash := range p.TargetRefs {
+		if _, marker := planner.BootstrapTempRefTarget(name); !marker {
+			refs[name] = hash
 		}
-		if _, marker := planner.BootstrapTempRefTarget(name); marker {
-			continue
-		}
-		if _, dup := seen[hash]; dup {
-			continue
-		}
-		seen[hash] = struct{}{}
-		haves = append(haves, hash)
 	}
-	slices.SortFunc(haves, func(a, b plumbing.Hash) int { return a.Compare(b.Bytes()) })
-	return haves
+	ordered := planner.OrderedHaves(refs, []plumbing.ReferenceName{p.SourceHeadTarget}, p.defaultBranch())
+	seen := make(map[plumbing.Hash]struct{}, len(ordered))
+	return slices.DeleteFunc(ordered, func(h plumbing.Hash) bool {
+		_, dup := seen[h]
+		seen[h] = struct{}{}
+		return dup
+	})
 }
 
 // orderTrunkFirst returns desired reordered so the branch matching
