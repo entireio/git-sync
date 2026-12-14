@@ -147,6 +147,33 @@ func TestFetchV2OffersCappedHavesInOneRequest(t *testing.T) {
 	}
 }
 
+// A commit-graph fetch keeps the caller's have order. Sorting them, as it
+// once did, would offer the lowest hashes instead of the likeliest ones.
+func TestFetchCommitParentsOffersCappedHavesInCallerOrder(t *testing.T) {
+	t.Parallel()
+	var pack bytes.Buffer
+	if _, err := packfile.NewEncoder(&pack, memory.NewStorage(), false).Encode(nil, 10); err != nil {
+		t.Fatalf("encode pack: %v", err)
+	}
+	conn := &uploadPackConn{t: t, respond: func(int, []string) string {
+		return pkt("packfile\n") + pkt("\x01"+pack.String()) + "0000"
+	}}
+	haves := testHashes(MaxHaves+40, 100)
+	slices.Reverse(haves)
+	caps := &V2Capabilities{Caps: map[string]string{"fetch": "filter"}}
+	rs := &RefService{Protocol: "v2", V2Caps: caps}
+
+	if _, err := rs.FetchCommitParents(t.Context(), conn, testHashes(1, 0), haves); err != nil {
+		t.Fatalf("FetchCommitParents: %v", err)
+	}
+	if len(conn.requests) != 1 {
+		t.Fatalf("requests = %d, want 1", len(conn.requests))
+	}
+	if got := havesOf(conn.requests[0]); !slices.Equal(got, haves[:MaxHaves]) {
+		t.Errorf("offered %d haves, want the first %d in the caller's order", len(got), MaxHaves)
+	}
+}
+
 func TestFetchV2SetsRequestedArguments(t *testing.T) {
 	t.Parallel()
 	conn := &uploadPackConn{t: t, respond: func(int, []string) string { return packResponse() }}
