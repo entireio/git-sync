@@ -1,0 +1,43 @@
+I've just received the feedback below on the last merged change:
+
+
+<pasted_content id="7780">
+a bootstrap resume can lose its main-branch have past the cap
+
+Before this PR, FetchCommitParents sent every have it was given. It now goes through fetchV2 → LimitHaves, so only the first 256 are offered. One caller still sorts its haves by hash rather than by priority: targetHaves (internal/strategy/bootstrap/bootstrap.go:1458). It feeds deferredBranches.haves, which branch_group.go:68 passes to FetchCommitParents.
+
+- When it happens: a replicate or bootstrap run resumes after an interrupted bootstrap. The trunk is already on the target, so it isn't in the desired set (trunkIdx < 0), and the target holds more than 256 refs. That is likely on repos the size of entire-api (about 9k refs).
+- What goes wrong: the 256 lowest hashes get offered, so main is usually dropped. The source then sends commits from main's recent history that the target already has. boundaryCommits(parents) puts the boundary deeper, so the remaining branches' chains include commits already on the target. That means more checkpoints and batch pushes than needed.
+- What it isn't: a correctness bug. The checkpoint pack fetches use OrderedHaves, so each pack stays small. The cost is extra planning and extra push round trips. Other branch tips among the 256 cover part of main's history, which limits the damage.
+- Fix (a few lines): build the filtered map in targetHaves (still dropping resume markers), then return planner.OrderedHaves(filtered, nil, p.defaultBranch()). The trunk isn't in DesiredRefs on this path, so defaultBranch() returns empty and main/master still come first. Add a test with more than 256 target refs.
+</pasted_content id="7780">
+
+
+
+Assess the existing test coverage and find any gaps. While at it, confirm the finding.
+
+---
+
+Start with the tests. Do we have coverage for a large amount of refs that have isolated DAGs (e.g. checkpoints)?
+
+---
+
+Some refs such as refs/entire/checkpoints can have a very large amount of isolated histories. Let's add some tests to cover scenarios around them.
+
+---
+
+Note that initially https://entire.com/gh/entireio/git-sync/-/trails/3173/changes/25 tried to implement rounds, but through some findings/feedback it ended up steering away from it.
+
+For such cases, I still think rounds is an effective way of handling this. Review the sessions on that Trail, and gauge where is there any blocker for pivoting to rounds again?
+
+---
+
+Why can't we just pipe the input from the source with the target, so that we fix this while still not holding state locally? This way the rounds go straight from source to target.
+
+---
+
+Write the receive-pack <-> upload-pack as a spike in linear. Then let's go back to the current issue at hand.
+
+---
+
+a, then we go ahead and fix them too
