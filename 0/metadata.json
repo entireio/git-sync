@@ -1,0 +1,48 @@
+{
+  "cli_version": "0.13.7-nightly.202612050615.a1966955a.0.20261207235829-a1a0aeee4a4c",
+  "checkpoint_id": "01M9VFXMCHEPWKV9GP3DAE08H9",
+  "session_id": "697f6b10-523b-4e9f-b82a-ed5b2f825b4b",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-14T23:59:05.729069167Z",
+  "branch": "haves-follow-up",
+  "checkpoints_count": 6,
+  "save_step_count": 5,
+  "files_touched": [
+    "internal/gitproto/fetchv2_test.go"
+  ],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "5dd9039a8763",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 200,
+    "cache_creation_tokens": 233796,
+    "cache_read_tokens": 15866982,
+    "output_tokens": 78787,
+    "api_call_count": 98
+  },
+  "session_token_usage": {
+    "input_tokens": 200,
+    "cache_creation_tokens": 233796,
+    "cache_read_tokens": 15866982,
+    "output_tokens": 78787,
+    "api_call_count": 98
+  },
+  "redaction": {
+    "replacements": 8,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 8,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 6
+  }
+}
