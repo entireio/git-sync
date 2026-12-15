@@ -1,0 +1,18 @@
+pr title/desc
+
+---
+
+<pasted_content id="7780">
+Mapped trunk dropped from resume haves
+Medium Severity
+
+targetHaves puts p.SourceHeadTarget first, but that value is the source HEAD ref, while refs is keyed by target names. A mapping that renames the trunk makes that lookup miss, and defaultBranch cannot recover it because the landed trunk is absent from DesiredRefs. On a target with many refs ranked ahead of the mapped name, the trunk can still fall past the have cap.
+</pasted_content id="7780">
+
+---
+
+go ahead
+
+---
+
+retry
