@@ -1,0 +1,90 @@
+{
+  "cli_version": "0.13.7-nightly.202612050615.a1966955a.0.20261207235829-a1a0aeee4a4c",
+  "checkpoint_id": "01M9WX6GZA53AK45JKT64BCBSS",
+  "session_id": "4533c046-491c-42e3-8437-df242e25d57a",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T13:10:27.91474456Z",
+  "branch": "sha256-follow-ups",
+  "checkpoints_count": 3,
+  "save_step_count": 1,
+  "files_touched": [
+    "cmd/git-sync/internal/sha256convert/backsync_forged_e2e_test.go",
+    "docs/convert-sha256.md",
+    "internal/syncer/translated.go",
+    "internal/syncer/translated_test.go",
+    "internal/translate/headerorder_test.go",
+    "internal/translate/translate.go",
+    "internal/translate/translate_test.go"
+  ],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "dbdcbaf122df",
+  "checkpoint_transcript_start": 549,
+  "transcript_lines_at_start": 549,
+  "compact_transcript_start": 91,
+  "token_usage": {
+    "input_tokens": 82,
+    "cache_creation_tokens": 79433,
+    "cache_read_tokens": 8868808,
+    "output_tokens": 48918,
+    "api_call_count": 41
+  },
+  "session_token_usage": {
+    "input_tokens": 230,
+    "cache_creation_tokens": 233044,
+    "cache_read_tokens": 17056800,
+    "output_tokens": 87584,
+    "api_call_count": 114
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "skill_events_version": 1,
+  "skill_events": [
+    {
+      "id": "claude-skill-toolu_01XLYUizv3NMtpYW3RRTCrrW",
+      "event_type": "tool_invocation",
+      "skill": {
+        "name": "git-conformance"
+      },
+      "source": {
+        "agent": "claude-code",
+        "signal": "skill_tool_use",
+        "confidence": "explicit"
+      },
+      "turn_id": "637d9a58f825",
+      "transcript_anchor": {
+        "unit": "line",
+        "start": 290,
+        "end": 291,
+        "entry_ids": [
+          "40e3c725-0d26-45bb-92b2-570b3ed06588"
+        ],
+        "tool_use_id": "toolu_01XLYUizv3NMtpYW3RRTCrrW"
+      },
+      "native": {
+        "tool_name": "Skill",
+        "tool_use_id": "toolu_01XLYUizv3NMtpYW3RRTCrrW"
+      },
+      "collapse": {
+        "target": "tool_pair",
+        "label": "Skill: git-conformance",
+        "default_collapsed": true
+      }
+    }
+  ],
+  "session_metrics": {
+    "turn_count": 7
+  }
+}

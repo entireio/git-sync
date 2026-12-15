@@ -1,0 +1,17 @@
+rebase it
+
+---
+
+mapGitlink accepts any known mapping, and origin notes populate known. SeedsUsed omits gitlinks, so checkSeeds never converts those mappings forward. A forged note can therefore choose the SHA1 submodule pointer written for a new commit, bypassing both gitlink refusal and note verification.
+
+translateRefs builds reverse from every seed, including notes that translation never used, and planTranslatedRef uses that map to decide whether the target tip is a fast-forward. checkSeeds runs only afterward and only inspects seeds that translation used. An unused forged note can alias the current target commit, so a legitimate update is reported as blocked, and a non-dry-run returns before that note is reconsidered.
+
+checkSeeds only checks tr.SeedsUsed(), but translateRefs builds reverse from every seed (line 312), and planTranslatedRef uses it to decide whether the target tip is a translation of a source ancestor. Someone who can write refs/notes/sha1-origin can note an old converted ancestor (one the walk never reaches because a newer seed stops it) as the target's divergent tip T. The plan then becomes ActionUpdate instead of ActionBlock, and the push overwrites T with a non-fast-forward update, dropping the commits written to the SHA1 target. To fix this, check the seed that reverse[targetHash] resolves to (or build reverse only from checked seeds) before trusting it.
+
+---
+
+go ahead
+
+---
+
+go ahead with a new commit
