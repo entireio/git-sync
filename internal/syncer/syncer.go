@@ -1164,7 +1164,7 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 				SourceHEAD: s.sourceService.HeadTarget,
 			}, nil
 		}
-		return bootstrapWithInputs(ctx, s, desiredRefs, targetRefMap, reason, nil)
+		return bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, targetRefMap, reason, nil)
 	}
 
 	// Normal sync: allocate in-memory repo. The source closure is fetched
@@ -1305,7 +1305,7 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 				SourceHEAD:         s.sourceService.HeadTarget,
 			}, nil
 		}
-		return bootstrapWithInputs(ctx, s, desiredRefs, s.target.refMap, bootstrapReason, nil)
+		return bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, s.target.refMap, bootstrapReason, nil)
 	}
 
 	plans, err := planner.BuildReplicationPlans(desiredRefs, s.target.refMap, managedTargets, planConfig(s.cfg))
@@ -1434,7 +1434,7 @@ func (s *syncSession) replicateBatchedAfterRejection(
 
 	result := Result{Relay: true, RelayMode: modeReplicate, RelayReason: planner.ReasonReplicatePackRejected}
 	if len(creates) > 0 {
-		bResult, err := bootstrapWithInputs(ctx, s, creates, targetRefs, planner.ReasonReplicatePackRejected, pushErr)
+		bResult, err := bootstrapWithInputs(ctx, s, creates, desiredRefs, targetRefs, planner.ReasonReplicatePackRejected, pushErr)
 		result.RelayMode = bResult.RelayMode
 		result.Batching = bResult.Batching
 		result.BatchCount = bResult.BatchCount
@@ -1637,7 +1637,7 @@ func Bootstrap(ctx context.Context, cfg Config) (Result, error) {
 	}
 
 	_, reason := planner.CanBootstrapRelay(cfg.ForceAny(), cfg.Prune, desiredRefs, s.target.refMap)
-	result, err := bootstrapWithInputs(ctx, s, desiredRefs, s.target.refMap, reason, nil)
+	result, err := bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, s.target.refMap, reason, nil)
 	result.Measurement = s.measurementDone()
 	return result, err
 }
@@ -1704,10 +1704,13 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 
 // --- Bootstrap implementation ---
 
+// bootstrapWithInputs creates desiredRefs on the target. allDesired is the
+// run's whole desired set, of which desiredRefs may be only the refs the
+// target lacks. It names the trunk's target ref when the trunk already landed.
 func bootstrapWithInputs(
 	ctx context.Context,
 	s *syncSession,
-	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
+	desiredRefs, allDesired map[plumbing.ReferenceName]planner.DesiredRef,
 	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
 	relayReason string,
 	rejectedPush error,
@@ -1717,6 +1720,7 @@ func bootstrapWithInputs(
 		SourceObjectFormat: s.sourceService.ObjectFormat(),
 		DesiredRefs:        desiredRefs, TargetRefs: targetRefs,
 		SourceHeadTarget: s.sourceService.HeadTarget,
+		TrunkTargetRef:   planner.DefaultBranchTargetRef(allDesired, s.sourceService.HeadTarget),
 		MaxPackBytes:     s.cfg.MaxPackBytes, TargetMaxPack: s.cfg.TargetMaxPackBytes,
 		Verbose: s.cfg.Verbose, Logger: s.logger,
 		PushLogger:           s.cfg.BootstrapLogger,

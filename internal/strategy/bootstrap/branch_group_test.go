@@ -737,24 +737,34 @@ func testPlansAgainstRefsAlreadyOnTarget(t *testing.T, strategy string) {
 // plans commits the target already holds.
 func TestExecuteBatchedPlansAgainstTargetPastHaveCap(t *testing.T) {
 	t.Parallel()
+	aheadOfTrunk := func(i int) plumbing.ReferenceName {
+		return plumbing.NewBranchReferenceName(fmt.Sprintf("a/%03d", i))
+	}
 	tests := []struct {
-		name     string
-		trunkRef plumbing.ReferenceName
-		isolated func(i int) plumbing.ReferenceName
+		name       string
+		sourceHead plumbing.ReferenceName
+		trunkRef   plumbing.ReferenceName
+		isolated   func(i int) plumbing.ReferenceName
 	}{
 		{
-			name:     "checkpoint refs",
-			trunkRef: plumbing.NewBranchReferenceName("main"),
+			name:       "checkpoint refs",
+			sourceHead: plumbing.NewBranchReferenceName("main"),
+			trunkRef:   plumbing.NewBranchReferenceName("main"),
 			isolated: func(i int) plumbing.ReferenceName {
 				return plumbing.ReferenceName(fmt.Sprintf("refs/entire/checkpoints/%03d", i))
 			},
 		},
 		{
-			name:     "branches named ahead of a develop trunk",
-			trunkRef: plumbing.NewBranchReferenceName("develop"),
-			isolated: func(i int) plumbing.ReferenceName {
-				return plumbing.NewBranchReferenceName(fmt.Sprintf("a/%03d", i))
-			},
+			name:       "branches named ahead of a develop trunk",
+			sourceHead: plumbing.NewBranchReferenceName("develop"),
+			trunkRef:   plumbing.NewBranchReferenceName("develop"),
+			isolated:   aheadOfTrunk,
+		},
+		{
+			name:       "branches named ahead of a mapped trunk",
+			sourceHead: plumbing.NewBranchReferenceName("main"),
+			trunkRef:   plumbing.NewBranchReferenceName("mirror/main"),
+			isolated:   aheadOfTrunk,
 		},
 	}
 	for _, tt := range tests {
@@ -762,7 +772,8 @@ func TestExecuteBatchedPlansAgainstTargetPastHaveCap(t *testing.T) {
 			t.Parallel()
 			h := newGroupHarness(t, 3)
 			delete(h.params.DesiredRefs, h.trunkRef)
-			h.params.SourceHeadTarget = tt.trunkRef
+			h.params.SourceHeadTarget = tt.sourceHead
+			h.params.TrunkTargetRef = tt.trunkRef
 			h.params.TargetRefs = map[plumbing.ReferenceName]plumbing.Hash{tt.trunkRef: h.trunkTip}
 			for i := range gitproto.MaxHaves + 44 {
 				// Each tip is a root commit of its own, with a hash below
@@ -858,6 +869,7 @@ func TestTargetHavesOrdersByLikelyShare(t *testing.T) {
 	trunk := plumbing.NewHash("5555555555555555555555555555555555555555")
 	got := targetHaves(Params{
 		SourceHeadTarget: develop,
+		TrunkTargetRef:   develop,
 		TargetRefs: map[plumbing.ReferenceName]plumbing.Hash{
 			"refs/entire/checkpoints/aa":             checkpoint,
 			plumbing.NewTagReferenceName("v1"):       tag,

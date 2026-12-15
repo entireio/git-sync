@@ -53,9 +53,14 @@ type Params struct {
 	// Empty if unknown. When set, batched bootstrap plans this branch first and
 	// uses its commit-graph reachability as a cutoff for subsequent branches.
 	SourceHeadTarget plumbing.ReferenceName
-	MaxPackBytes     int64
-	TargetMaxPack    int64
-	Verbose          bool
+	// TrunkTargetRef is the target ref SourceHeadTarget syncs to, taken from
+	// the run's whole desired set. It is set even when that ref is already on
+	// the target and so missing from DesiredRefs, as on a resumed bootstrap.
+	// It is empty when the source's HEAD branch is not synced.
+	TrunkTargetRef plumbing.ReferenceName
+	MaxPackBytes   int64
+	TargetMaxPack  int64
+	Verbose        bool
 	// Logger is the -v log: the CLI's human-readable stderr stream. Nil when
 	// verbose is off.
 	Logger *slog.Logger
@@ -1495,10 +1500,8 @@ func subsumedBatch(ref planner.DesiredRef) plannedBatch {
 // the front of the list, and a target can hold far more refs than that.
 //
 // The trunk comes first. On this path it is already on the target, so it is
-// not among DesiredRefs and defaultBranch cannot name it. The source's HEAD
-// branch is looked up under its own name instead, which is the trunk's target
-// ref unless a mapping renames it. Then come main and master and the other
-// branches, as planner.OrderedHaves orders them.
+// not among DesiredRefs, and only TrunkTargetRef names it. Then come main and
+// master and the other branches, as planner.OrderedHaves orders them.
 //
 // Resume markers are left out: a marker's commit has to stay inside its
 // branch's planned chain, or the resume reads the marker as stale and starts
@@ -1510,7 +1513,7 @@ func targetHaves(p Params) []plumbing.Hash {
 			refs[name] = hash
 		}
 	}
-	ordered := planner.OrderedHaves(refs, []plumbing.ReferenceName{p.SourceHeadTarget}, p.defaultBranch())
+	ordered := planner.OrderedHaves(refs, nil, p.defaultBranch())
 	seen := make(map[plumbing.Hash]struct{}, len(ordered))
 	return slices.DeleteFunc(ordered, func(h plumbing.Hash) bool {
 		_, dup := seen[h]
@@ -2270,6 +2273,11 @@ func (p Params) debug(ctx context.Context, msg string, args ...any) {
 }
 
 // defaultBranch is the target ref the source's HEAD syncs to, or empty.
+// TrunkTargetRef names it when the caller set it. Otherwise it is looked up in
+// DesiredRefs, which lack it once the trunk is on the target.
 func (p Params) defaultBranch() plumbing.ReferenceName {
+	if p.TrunkTargetRef != "" {
+		return p.TrunkTargetRef
+	}
 	return planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)
 }

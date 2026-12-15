@@ -264,6 +264,70 @@ func TestReplicate_GitHTTPBackendResumePastCheckpointRefs(t *testing.T) {
 	}
 }
 
+// A mapping that renames the trunk, on a target with more branches named
+// ahead of the renamed trunk than a fetch offers as haves. The resumed
+// bootstrap only knows the trunk by its source name, so it has to be told the
+// target name to offer it first.
+func TestReplicate_GitHTTPBackendResumeMappedTrunk(t *testing.T) {
+	t.Parallel()
+	skipWithoutGitHTTPBackend(t)
+	const (
+		trunkCommits = 20
+		forks        = 3
+		forkBlob     = 400_000
+		pushLimit    = 1_000_000
+		mirroredMain = "refs/heads/mirror/main"
+	)
+	aheadRef := func(i int) string { return fmt.Sprintf("refs/heads/a/%03d", i) }
+
+	var b strings.Builder
+	for i := range trunkCommits {
+		fmt.Fprintf(&b, "commit refs/heads/main\n%s%sM 100644 inline README.md\n%s\n",
+			fastImportCommitter(i), fastImportData(fmt.Sprintf("trunk %d", i)), fastImportData(fmt.Sprintf("trunk %d\n", i)))
+	}
+	for i := range manyCheckpointRefs {
+		b.WriteString(checkpointStream(aheadRef(i), 0, 1, "", 0))
+	}
+	mappings := []RefMapping{{Source: "refs/heads/main", Target: mirroredMain}}
+	for i := range forks {
+		ref := fmt.Sprintf("refs/heads/feature-%d", i)
+		fmt.Fprintf(&b, "commit %s\n%s%sfrom refs/heads/main\nM 100644 inline feature.bin\n%s\n",
+			ref, fastImportCommitter(5000+i), fastImportData(fmt.Sprintf("feature %d", i)), fastImportData(seededBlob(strconv.Itoa(i), forkBlob)))
+		mappings = append(mappings, RefMapping{Source: ref, Target: ref})
+	}
+	r := newCheckpointRepos(t, b.String())
+	runGit(t, r.sourceBare, "push", "-q", r.targetBare, "refs/heads/main:"+mirroredMain, "refs/heads/a/*:refs/heads/a/*")
+	r.server.maxPushBody.Store(pushLimit)
+	trunk := plumbing.NewHash(strings.TrimSpace(runGit(t, r.sourceBare, "rev-parse", "refs/heads/main")))
+
+	cfg := r.config(modeReplicate)
+	cfg.AllRefs = false
+	cfg.Mappings = mappings
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("replicate: %v\n%s", err, r.server.Stderr())
+	}
+	if result.RelayMode != relayModeBootstrapBatch || result.RelayReason != planner.ReasonReplicatePackRejected {
+		t.Fatalf("relay = %q (%q), want %q (%q)", result.RelayMode, result.RelayReason, relayModeBootstrapBatch, planner.ReasonReplicatePackRejected)
+	}
+	for _, m := range mappings {
+		source := runGit(t, r.sourceBare, "rev-parse", m.Source)
+		if target := runGit(t, r.targetBare, "rev-parse", m.Target); target != source {
+			t.Errorf("%s = %s, want %s", m.Target, strings.TrimSpace(target), strings.TrimSpace(source))
+		}
+	}
+
+	planning := r.server.commitGraphFetchHaves(t)
+	if len(planning) == 0 {
+		t.Fatal("no commit-graph fetch ran")
+	}
+	for i, haves := range planning {
+		if !slices.Contains(haves, trunk) {
+			t.Errorf("commit-graph fetch %d offered %d haves without the trunk", i+1, len(haves))
+		}
+	}
+}
+
 // commitGraphFetchHaves returns the haves of each tree:0 fetch, the fetches a
 // batched bootstrap plans with, in order.
 func (s *gitHTTPBackendServer) commitGraphFetchHaves(t *testing.T) [][]plumbing.Hash {
