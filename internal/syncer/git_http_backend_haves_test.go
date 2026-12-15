@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"hash/fnv"
 	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -48,9 +50,10 @@ func TestRun_GitHTTPBackendSyncIndependentHistoryPastHaveCap(t *testing.T) {
 			server := newGitHTTPBackendServer(t, root)
 			defer server.Close()
 			cfg := Config{
-				Source: Endpoint{URL: server.RepoURL("source.git")},
-				Target: Endpoint{URL: server.RepoURL("target.git")},
-				Mode:   mode,
+				MaxHaves: gitproto.RecommendedMaxHaves,
+				Source:   Endpoint{URL: server.RepoURL("source.git")},
+				Target:   Endpoint{URL: server.RepoURL("target.git")},
+				Mode:     mode,
 			}
 			if _, err := Run(context.Background(), cfg); err != nil {
 				t.Fatalf("seed: %v\n%s", err, server.Stderr())
@@ -78,33 +81,45 @@ func TestRun_GitHTTPBackendSyncIndependentHistoryPastHaveCap(t *testing.T) {
 }
 
 // haveCapSourceStream is a fast-import stream for a main branch, more
-// branches than gitproto.MaxHaves whose names sort ahead of the checkpoint
+// branches than gitproto.RecommendedMaxHaves whose names sort ahead of the checkpoint
 // ref, each at a commit of its own, and a checkpoint history that shares
 // nothing with main.
 func haveCapSourceStream() string {
 	var b strings.Builder
 	b.WriteString("blob\nmark :1\n" + fastImportData("main\n"))
 	b.WriteString("commit refs/heads/main\nmark :2\n" + fastImportCommitter(0) + fastImportData("main") + "M 100644 :1 README.md\n\n")
-	for i := range gitproto.MaxHaves + 44 {
+	for i := range gitproto.RecommendedMaxHaves + 44 {
 		fmt.Fprintf(&b, "commit refs/heads/a/%03d\n%s%sfrom :2\n\n", i, fastImportCommitter(i+1), fastImportData(fmt.Sprintf("branch %d", i)))
 	}
 	b.WriteString(haveCapCheckpointStream(0, haveCapCheckpointCommits, ""))
 	return b.String()
 }
 
-// haveCapCheckpointStream adds count checkpoint commits numbered from first.
-// Each has a metadata file and a transcript under 0/, both unique. The first
-// commit builds on from, or starts the history when from is empty.
+// haveCapCheckpointStream adds count commits numbered from first to the
+// checkpoint ref, as checkpointStream does.
 func haveCapCheckpointStream(first, count int, from string) string {
+	return checkpointStream(haveCapCheckpointRef, first, count, from, 0)
+}
+
+// checkpointStream adds count checkpoint commits numbered from first to ref.
+// Each has a metadata file and a transcript under 0/, both unique to ref and
+// commit, and pad bytes of incompressible data under 0/ when pad is positive.
+// The first commit builds on from, or starts a history of its own when from
+// is empty.
+func checkpointStream(ref string, first, count int, from string, pad int) string {
 	var b strings.Builder
 	for i := first; i < first+count; i++ {
-		transcript := strings.Repeat(fmt.Sprintf("checkpoint %d line\n", i), 64)
-		fmt.Fprintf(&b, "commit %s\n%s%s", haveCapCheckpointRef, fastImportCommitter(1000+i), fastImportData(fmt.Sprintf("checkpoint %d", i)))
+		transcript := strings.Repeat(fmt.Sprintf("%s checkpoint %d line\n", ref, i), 64)
+		fmt.Fprintf(&b, "commit %s\n%s%s", ref, fastImportCommitter(1000+i), fastImportData(fmt.Sprintf("%s checkpoint %d", ref, i)))
 		if i == first && from != "" {
 			fmt.Fprintf(&b, "from %s\n", from)
 		}
-		b.WriteString("M 100644 inline metadata.json\n" + fastImportData(fmt.Sprintf(`{"checkpoint":%d}`, i)))
-		b.WriteString("M 100644 inline 0/full.jsonl\n" + fastImportData(transcript) + "\n")
+		b.WriteString("M 100644 inline metadata.json\n" + fastImportData(fmt.Sprintf(`{"ref":%q,"checkpoint":%d}`, ref, i)))
+		b.WriteString("M 100644 inline 0/full.jsonl\n" + fastImportData(transcript))
+		if pad > 0 {
+			b.WriteString("M 100644 inline 0/attachment.bin\n" + fastImportData(seededBlob(ref+strconv.Itoa(i), pad)))
+		}
+		b.WriteString("\n")
 	}
 	return b.String()
 }
@@ -159,8 +174,9 @@ func TestRun_GitHTTPBackendSyncPlanningSkipsUnchangedBranches(t *testing.T) {
 	server := newGitHTTPBackendServer(t, root)
 	defer server.Close()
 	cfg := Config{
-		Source: Endpoint{URL: server.RepoURL("source.git")},
-		Target: Endpoint{URL: server.RepoURL("target.git")},
+		MaxHaves: gitproto.RecommendedMaxHaves,
+		Source:   Endpoint{URL: server.RepoURL("source.git")},
+		Target:   Endpoint{URL: server.RepoURL("target.git")},
 	}
 	if _, err := Run(context.Background(), cfg); err != nil {
 		t.Fatalf("seed: %v\n%s", err, server.Stderr())
@@ -207,9 +223,10 @@ func TestRun_GitHTTPBackendSyncMergeOfHeldBranchStaysSmall(t *testing.T) {
 			server := newGitHTTPBackendServer(t, root)
 			defer server.Close()
 			cfg := Config{
-				Source: Endpoint{URL: server.RepoURL("source.git")},
-				Target: Endpoint{URL: server.RepoURL("target.git")},
-				Mode:   mode,
+				MaxHaves: gitproto.RecommendedMaxHaves,
+				Source:   Endpoint{URL: server.RepoURL("source.git")},
+				Target:   Endpoint{URL: server.RepoURL("target.git")},
+				Mode:     mode,
 			}
 			if _, err := Run(context.Background(), cfg); err != nil {
 				t.Fatalf("seed: %v\n%s", err, server.Stderr())
@@ -245,7 +262,14 @@ func mergeSourceStream(size int) string {
 }
 
 func mergeTopicBlob(size int) string {
-	rng := rand.New(rand.NewPCG(1, 2))
+	return seededBlob("", size)
+}
+
+// seededBlob is size bytes of incompressible data that differ for each seed.
+func seededBlob(seed string, size int) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(seed))
+	rng := rand.New(rand.NewPCG(1, 2^h.Sum64()))
 	buf := make([]byte, size)
 	for i := range buf {
 		buf[i] = byte(rng.Uint32())
@@ -282,9 +306,10 @@ func TestRun_GitHTTPBackendSyncBranchOffDefaultPastHaveCap(t *testing.T) {
 			server := newGitHTTPBackendServer(t, root)
 			defer server.Close()
 			cfg := Config{
-				Source: Endpoint{URL: server.RepoURL("source.git")},
-				Target: Endpoint{URL: server.RepoURL("target.git")},
-				Mode:   mode,
+				MaxHaves: gitproto.RecommendedMaxHaves,
+				Source:   Endpoint{URL: server.RepoURL("source.git")},
+				Target:   Endpoint{URL: server.RepoURL("target.git")},
+				Mode:     mode,
 			}
 			if _, err := Run(context.Background(), cfg); err != nil {
 				t.Fatalf("seed: %v\n%s", err, server.Stderr())
@@ -305,13 +330,13 @@ func TestRun_GitHTTPBackendSyncBranchOffDefaultPastHaveCap(t *testing.T) {
 }
 
 // defaultBranchSourceStream is a fast-import stream with no main or master.
-// More branches than gitproto.MaxHaves sort ahead of develop, each at a small
+// More branches than gitproto.RecommendedMaxHaves sort ahead of develop, each at a small
 // commit of its own, and develop adds an incompressible blob of size bytes.
 func defaultBranchSourceStream(size int) string {
 	var b strings.Builder
 	b.WriteString("blob\nmark :1\n" + fastImportData("root\n"))
 	b.WriteString("commit refs/heads/a/root\nmark :2\n" + fastImportCommitter(0) + fastImportData("root") + "M 100644 :1 README.md\n\n")
-	for i := range gitproto.MaxHaves + 44 {
+	for i := range gitproto.RecommendedMaxHaves + 44 {
 		fmt.Fprintf(&b, "commit refs/heads/a/%03d\n%s%sfrom :2\n\n", i, fastImportCommitter(i+1), fastImportData(fmt.Sprintf("branch %d", i)))
 	}
 	fmt.Fprintf(&b, "commit refs/heads/develop\n%s%sfrom :2\nM 100644 inline big.bin\n%s\n",

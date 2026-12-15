@@ -43,6 +43,11 @@ type RefService struct {
 	// git's receive-pack completes such a pack from its own objects.
 	// FetchToStore decodes its pack locally and ignores it.
 	ThinPack bool
+	// MaxHaves caps the haves a fetch offers the source. Zero or less means
+	// no cap: every have the caller lists is offered. With a cap, only the
+	// first MaxHaves of the list are, so the caller's order decides which
+	// (planner.OrderedHaves). See RecommendedMaxHaves for the trade.
+	MaxHaves int
 	// HeadUnborn is true when the source reported HEAD as unborn — its
 	// symref target does not exist. That is ALL it means. It is emphatically
 	// NOT a statement that the repository is empty: git emits the unborn line

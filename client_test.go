@@ -522,3 +522,20 @@ func TestBuildProbeConfigThreadsCollectStats(t *testing.T) {
 		t.Error("ProbeRequest.CollectStats = true was dropped by buildProbeConfig")
 	}
 }
+
+func TestBuildSyncConfigCarriesMaxHaves(t *testing.T) {
+	t.Parallel()
+	for _, maxHaves := range []int{0, RecommendedMaxHaves} {
+		cfg, err := New(Options{}).buildSyncConfig(context.Background(), SyncRequest{
+			Source: Endpoint{URL: "https://source.example/repo.git"},
+			Target: Endpoint{URL: "https://target.example/repo.git"},
+			Policy: SyncPolicy{MaxHaves: maxHaves},
+		}, false)
+		if err != nil {
+			t.Fatalf("buildSyncConfig: %v", err)
+		}
+		if cfg.MaxHaves != maxHaves {
+			t.Errorf("MaxHaves = %d, want %d", cfg.MaxHaves, maxHaves)
+		}
+	}
+}

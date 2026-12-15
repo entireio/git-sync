@@ -204,7 +204,7 @@ Capabilities are appended to the first `want` line, separated from the hash by a
 
 Response: a pkt-line stream that begins with NAK / ACK negotiation packets and transitions into pack data on sideband channel `0x01`. Channel `0x02` carries progress text; channel `0x03` is fatal.
 
-A v1 fetch sends every have in this one request, capped at `gitproto.MaxHaves` (256), in the order the caller gives them.
+A v1 fetch sends every have in this one request, in the order the caller gives them. A cap, when set, applies as it does for v2 (see [Haves](#haves)).
 
 ### v2
 
@@ -228,9 +228,13 @@ Response: pkt-line sections delimited by `0001`. The interesting section is `pac
 
 A v2 fetch, like a v1 one, sends all its haves in one request that ends in `done` (`fetchV2` in `internal/gitproto/fetchv2.go`). It does not negotiate in rounds as `git fetch` does. A source in a round says `ready` once every want reaches a have it acknowledged, and then sends a pack that leaves out only what those haves cover. `git fetch` offers its own commits newest first, so the recent ones are in by then. `git-sync` offers ref tips, often without any local objects to order them by, so a tip that the new history merged in may not be offered yet when the source says `ready`, and its history would be sent again.
 
-The haves are offered in the order the caller gives them, and at most `gitproto.MaxHaves` (256) of them, however many refs the target holds. `planner.OrderedHaves` puts first the current values of the refs the run changes, and the batched-bootstrap temp refs that hold their resume points. A ref with a history of its own, such as `refs/heads/entire/checkpoints/v1`, shares nothing with `main`, so its pack is small only when its own old tip is offered. Then comes the target ref that the source's `HEAD` branch syncs to, since new branches most often fork from it, then `main` and `master`, then the other branches, tags and every other ref. A batched bootstrap offers the checkpoints it pushed newest first.
+By default a fetch offers the tip of every ref the target holds, so the source leaves out everything the target already has. On a target with thousands of refs that costs the source a lookup per have before it sends the first pack byte.
 
-The planning fetch of a sync wants only the refs the target does not already hold at the source's hash. A want the target holds would otherwise bring its history along whenever its tip is past the cap.
+`--max-haves` (`SyncPolicy.MaxHaves`, or `AdvancedOptions.MaxHaves` in the unstable API) caps the haves of each fetch. `RecommendedMaxHaves` (256) is the limit `git fetch` uses. The cap is off by default because it is a trade: the source resends whatever only a tip past the cap would have covered, such as the history of a new ref that builds on a branch outside the offered ones.
+
+With a cap, the haves are offered in the order the caller gives them, and only the first of them up to the cap. `planner.OrderedHaves` puts first the current values of the refs the run changes, and the batched-bootstrap temp refs that hold their resume points. A ref with a history of its own, such as `refs/heads/entire/checkpoints/v1`, shares nothing with `main`, so its pack is small only when its own old tip is offered. Then comes the target ref that the source's `HEAD` branch syncs to, since new branches most often fork from it, then `main` and `master`, then the other branches, tags and every other ref. A batched bootstrap offers the checkpoints it pushed newest first. When a capped replicate run changes more refs than half the cap has room for, it relays them in groups, each its own fetch and push, so every fetch offers the old values of all the refs it wants. A group that fails stops the ones after it, and the groups before it stay on the target.
+
+The planning fetch of a sync wants only the refs the target does not already hold at the source's hash. Under a cap, a want the target holds would otherwise bring its history along whenever its tip is past the cap.
 
 ### Demux
 

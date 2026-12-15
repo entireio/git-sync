@@ -288,8 +288,8 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 
 // Without wait-for-done, HasCommits wants the commits it checks and offers
 // them as haves. A want missing from the haves would bring its history
-// along, so every request offers all its wants and stays within MaxHaves.
-func TestHasCommits_WantFallbackBatchesWithinMaxHaves(t *testing.T) {
+// along, so every request offers all its wants and stays within RecommendedMaxHaves.
+func TestHasCommits_WantFallbackBatchesWithinRecommendedMaxHaves(t *testing.T) {
 	t.Parallel()
 	header := []byte("PACK\x00\x00\x00\x02\x00\x00\x00\x00")
 	sum := sha1.Sum(header)
@@ -298,7 +298,7 @@ func TestHasCommits_WantFallbackBatchesWithinMaxHaves(t *testing.T) {
 		return pkt("packfile\n") + pkt("\x01"+emptyPack) + "0000"
 	}}
 	service := &RefService{Protocol: "v2", V2Caps: testV2Caps}
-	commits := testHashes(2*MaxHaves+88, 0)
+	commits := testHashes(2*RecommendedMaxHaves+88, 0)
 
 	got, err := service.HasCommits(t.Context(), conn, testHashes(1, 10000), commits)
 	if err != nil {
@@ -317,8 +317,8 @@ func TestHasCommits_WantFallbackBatchesWithinMaxHaves(t *testing.T) {
 			}
 		}
 		haves := havesOf(lines)
-		if len(haves) > MaxHaves {
-			t.Errorf("request %d offers %d haves, want at most %d", i+1, len(haves), MaxHaves)
+		if len(haves) > RecommendedMaxHaves {
+			t.Errorf("request %d offers %d haves, want at most %d", i+1, len(haves), RecommendedMaxHaves)
 		}
 		if !slices.Equal(SortedUniqueHashes(wants), SortedUniqueHashes(haves)) {
 			t.Errorf("request %d wants %d commits but offers %d of them as haves", i+1, len(wants), len(haves))

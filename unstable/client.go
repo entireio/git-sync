@@ -1,6 +1,7 @@
 package unstable
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,11 @@ import (
 )
 
 const DefaultMaterializedMaxObjects = syncer.DefaultMaterializedMaxObjects
+
+// RecommendedMaxHaves is the cap to give AdvancedOptions.MaxHaves or
+// gitsync.SyncPolicy.MaxHaves when one is wanted. It is the limit git fetch
+// uses.
+const RecommendedMaxHaves = syncer.RecommendedMaxHaves
 
 type (
 	Result      = syncer.Result
@@ -67,6 +73,10 @@ type AdvancedOptions struct {
 	TargetMaxRefUpdates           int    `json:"targetMaxRefUpdates"`
 	MaterializedMaxObjects        int    `json:"materializedMaxObjects"`
 	BootstrapStrategy             string `json:"bootstrapStrategy,omitempty"`
+	// MaxHaves caps the haves each fetch offers the source. Zero, the
+	// default, offers every target tip. See gitsync.SyncPolicy.MaxHaves for
+	// the trade. A sync request that leaves it zero uses its Policy.MaxHaves.
+	MaxHaves int `json:"maxHaves,omitempty"`
 }
 
 // BootstrapStrategy values accepted by AdvancedOptions.BootstrapStrategy.
@@ -323,6 +333,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest) (syncer.C
 		TargetMaxRefUpdates:           req.Options.TargetMaxRefUpdates,
 		MaterializedMaxObjects:        maxObjects,
 		ProtocolMode:                  string(req.Policy.Protocol),
+		MaxHaves:                      cmp.Or(req.Options.MaxHaves, req.Policy.MaxHaves),
 		Verbose:                       req.Options.Verbose,
 		BootstrapStrategy:             req.Options.BootstrapStrategy,
 	}, nil
@@ -360,6 +371,7 @@ func (c *Client) buildBootstrapConfig(ctx context.Context, req BootstrapRequest)
 		OnProgress:                    c.onProgress,
 		TargetMaxRefUpdates:           req.Options.TargetMaxRefUpdates,
 		ProtocolMode:                  string(req.Protocol),
+		MaxHaves:                      req.Options.MaxHaves,
 		Verbose:                       req.Options.Verbose,
 		BootstrapStrategy:             req.Options.BootstrapStrategy,
 	}, nil
@@ -385,6 +397,7 @@ func (c *Client) buildFetchConfig(ctx context.Context, req FetchRequest) (syncer
 		MeasureMemory:                 req.Options.MeasureMemory,
 		Progress:                      req.Options.Progress,
 		ProtocolMode:                  string(req.Protocol),
+		MaxHaves:                      req.Options.MaxHaves,
 		Verbose:                       req.Options.Verbose,
 		// Was silently dropped: AdvancedOptions carries the field, so a caller
 		// setting it had no way to tell it was being ignored. It is the only

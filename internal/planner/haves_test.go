@@ -192,6 +192,47 @@ func TestPlannedHaveRefs(t *testing.T) {
 	}
 }
 
+// A group closes before the plan whose own haves would take it past the
+// budget. A create costs nothing, and a resumed create costs its temp ref too.
+func TestHaveGroups(t *testing.T) {
+	t.Parallel()
+	refs := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/a":                       hash("1"),
+		"refs/heads/b":                       hash("2"),
+		"refs/heads/c":                       hash("3"),
+		BootstrapTempRef("refs/heads/fresh"): hash("4"),
+		"refs/heads/d":                       hash("5"),
+	}
+	plans := []BranchPlan{
+		{TargetRef: "refs/heads/a", Action: ActionUpdate},
+		{TargetRef: "refs/heads/new", Action: ActionCreate},
+		{TargetRef: "refs/heads/b", Action: ActionUpdate},
+		{TargetRef: "refs/heads/c", Action: ActionUpdate},
+		{TargetRef: "refs/heads/fresh", Action: ActionCreate},
+		{TargetRef: "refs/heads/d", Action: ActionUpdate},
+	}
+	got := HaveGroups(plans, refs, 2)
+	want := [][]BranchPlan{plans[0:3], plans[3:5], plans[5:]}
+	if !slices.EqualFunc(got, want, slices.Equal) {
+		t.Fatalf("HaveGroups = %v, want %v", got, want)
+	}
+}
+
+func TestHaveGroupsWithinBudgetIsOneGroup(t *testing.T) {
+	t.Parallel()
+	plans := []BranchPlan{
+		{TargetRef: "refs/heads/main", Action: ActionUpdate},
+		{TargetRef: "refs/tags/v1", Action: ActionCreate},
+	}
+	got := HaveGroups(plans, haveTargetRefs(), 2)
+	if len(got) != 1 || !slices.Equal(got[0], plans) {
+		t.Fatalf("HaveGroups = %v, want the plans as one group", got)
+	}
+	if got := HaveGroups(nil, haveTargetRefs(), 2); len(got) != 0 {
+		t.Fatalf("HaveGroups of no plans = %v, want none", got)
+	}
+}
+
 // Only a target ref that holds a value other than the source's is about to
 // change. An unchanged ref or one the target lacks is left to the usual order.
 func TestChangedHaveRefs(t *testing.T) {

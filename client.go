@@ -11,6 +11,10 @@ import (
 	"entire.io/entire/git-sync/internal/validation"
 )
 
+// RecommendedMaxHaves is the cap to give SyncPolicy.MaxHaves when one is
+// wanted. It is the limit git fetch uses.
+const RecommendedMaxHaves = syncer.RecommendedMaxHaves
+
 // Options configures a Client. It is intentionally small in the first public cut.
 type Options struct {
 	HTTPClient *http.Client
@@ -236,6 +240,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest, dryRun bo
 		SourceAssertedEmpty:           req.Policy.SourceAssertedEmpty,
 		TargetAssertedEmpty:           req.Policy.TargetAssertedEmpty,
 		ProtocolMode:                  string(req.Policy.Protocol),
+		MaxHaves:                      req.Policy.MaxHaves,
 		MaterializedMaxObjects:        syncer.DefaultMaterializedMaxObjects,
 	}, nil
 }

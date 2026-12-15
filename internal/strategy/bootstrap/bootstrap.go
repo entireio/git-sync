@@ -53,9 +53,14 @@ type Params struct {
 	// Empty if unknown. When set, batched bootstrap plans this branch first and
 	// uses its commit-graph reachability as a cutoff for subsequent branches.
 	SourceHeadTarget plumbing.ReferenceName
-	MaxPackBytes     int64
-	TargetMaxPack    int64
-	Verbose          bool
+	// TrunkTargetRef is the target ref SourceHeadTarget syncs to, taken from
+	// the run's whole desired set. It is set even when that ref is already on
+	// the target and so missing from DesiredRefs, as on a resumed bootstrap.
+	// It is empty when the source's HEAD branch is not synced.
+	TrunkTargetRef plumbing.ReferenceName
+	MaxPackBytes   int64
+	TargetMaxPack  int64
+	Verbose        bool
 	// Logger is the -v log: the CLI's human-readable stderr stream. Nil when
 	// verbose is off.
 	Logger *slog.Logger
@@ -491,7 +496,6 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		}
 		planRefs = append(planRefs, p.DesiredRefs[plan.TargetRef])
 	}
-	tailDesired := convert.DesiredRefsForPlans(p.DesiredRefs, tailPlans)
 
 	var (
 		batches []plannedBatch
@@ -1189,41 +1193,45 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 	// in which another run can pick the marker up and start resuming from it.
 	resolvePendingMarkers(ctx, p, pending)
 
-	// Tail phase: tags and other-kind refs (issue #1)
+	// Tail phase: tags and other-kind refs (issue #1). They go out in groups
+	// that fit the target, as grouped branches do: a target can hold more
+	// refs of their own history, such as checkpoints, than one push carries.
 	if len(tailPlans) > 0 {
 		p.log(ctx, "bootstrap batch pushing tail refs after branch batches", "tail_count", len(tailPlans))
-		if p.OnPhase != nil {
-			p.OnPhase(tailPhaseLabel(tailPlans))
+		members := make([]plannedBatch, len(tailPlans))
+		for i, plan := range tailPlans {
+			members[i] = plannedBatch{BootstrapBatch: planner.BootstrapBatch{Plan: plan}}
 		}
 		// completedRefs, not a fresh pass over `batches`: it is the map this
 		// run maintains as what the target demonstrably holds — branch tips
 		// whose creates were confirmed, and the temp refs still anchoring the
 		// ones that were not. Re-deriving from the plans here would claim the
 		// creates the cutover deliberately withheld.
-		tailHaves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(tailPlans), p.defaultBranch())
-		cmds := convert.PlansToPushCommands(tailPlans, false)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, tailDesired, tailHaves)
-		if err != nil {
-			if errors.Is(err, git.NoErrAlreadyUpToDate) {
-				if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
-					p.progressAppliedCreates(cmds)
-					return result, fmt.Errorf("create tail refs after bootstrap: %w", err)
-				}
-			} else {
-				return result, fmt.Errorf("fetch bootstrap tail pack: %w", err)
-			}
-		} else {
-			packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
-			packReader = gitproto.CloseOnce(packReader)
-			if err := p.TargetPusher.PushPack(ctx, cmds, packReader); err != nil {
-				_ = packReader.Close()
-				p.progressAppliedCreates(cmds)
-				return result, fmt.Errorf("push bootstrap tail refs: %w", err)
-			}
-			_ = packReader.Close()
+		st := groupPushState{
+			completedRefs:   completedRefs,
+			budget:          &selfImposedBudget,
+			fromObservation: &budgetFromObservation,
+			bytesPerObject:  &calibratedBytesPerObject,
+			announced:       &p.AnnouncedTargetLimit,
+			fetchLimit:      fetchLimit,
 		}
-		for _, cmd := range cmds {
-			p.progressCreated(cmd.Name, cmd.New)
+		queue := []plannedBatch{{group: members}}
+		for len(queue) > 0 {
+			batch := queue[0]
+			queue = queue[1:]
+			if len(batch.group) == 0 {
+				// A ref too big to share a pack. It has no checkpoints to
+				// split along, so it goes in a pack of its own.
+				if err := pushTailRefs(ctx, p, []planner.BranchPlan{batch.Plan}, completedRefs); err != nil {
+					return result, err
+				}
+				continue
+			}
+			next, err := pushBranchGroups(ctx, p, batch.group, st, &result)
+			if err != nil {
+				return result, err
+			}
+			queue = append(next, queue...)
 		}
 	}
 
@@ -1325,6 +1333,42 @@ func keepMarker(ctx context.Context, p Params, marker pendingMarker, why string)
 		why, marker.doubt, marker.tempRef, planner.ShortHash(marker.resumeHash)))
 }
 
+// pushTailRefs pushes the tail refs in plans in one pack, with no size
+// checks: the target decides.
+func pushTailRefs(ctx context.Context, p Params, plans []planner.BranchPlan, completedRefs map[plumbing.ReferenceName]plumbing.Hash) error {
+	if p.OnPhase != nil {
+		p.OnPhase(tailPhaseLabel(plans))
+	}
+	haves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(plans), p.defaultBranch())
+	cmds := convert.PlansToPushCommands(plans, false)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, convert.DesiredRefsForPlans(p.DesiredRefs, plans), haves)
+	switch {
+	case errors.Is(err, git.NoErrAlreadyUpToDate):
+		if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
+			p.progressAppliedCreates(cmds)
+			return fmt.Errorf("create tail refs after bootstrap: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("fetch bootstrap tail pack: %w", err)
+	default:
+		packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
+		packReader = gitproto.CloseOnce(packReader)
+		if err := p.TargetPusher.PushPack(ctx, cmds, packReader); err != nil {
+			_ = packReader.Close()
+			p.progressAppliedCreates(cmds)
+			return fmt.Errorf("push bootstrap tail refs: %w", err)
+		}
+		_ = packReader.Close()
+	}
+	for _, cmd := range cmds {
+		p.progressCreated(cmd.Name, cmd.New)
+		if confirmed, _ := p.createConfirmed(cmd.Name); confirmed {
+			completedRefs[cmd.Name] = cmd.New
+		}
+	}
+	return nil
+}
+
 // tailPhaseLabel returns a phase label matching what's in plans.
 func tailPhaseLabel(plans []planner.BranchPlan) string {
 	hasTag, hasOther := false, false
@@ -1386,7 +1430,7 @@ func planBatches(ctx context.Context, p Params, desired []planner.DesiredRef, st
 	if trunkIdx < 0 {
 		// A replicate run that follows an interrupted bootstrap lands here: the
 		// trunk is on the target already, so it is not in the desired set.
-		if haves := targetHaves(p.TargetRefs); len(haves) > 0 {
+		if haves := targetHaves(p); len(haves) > 0 {
 			p.log(ctx, "bootstrap batch planning against refs already on target", "have_count", len(haves))
 			return nil, &deferredBranches{refs: ordered, haves: haves}, nil
 		}
@@ -1451,28 +1495,31 @@ func subsumedBatch(ref planner.DesiredRef) plannedBatch {
 	}
 }
 
-// targetHaves returns the distinct hashes the target's refs point at, sorted
-// so the request is the same on every run. Resume markers are left out: a
-// marker's commit has to stay inside its branch's planned chain, or the resume
-// reads the marker as stale and starts the branch over.
-func targetHaves(targetRefs map[plumbing.ReferenceName]plumbing.Hash) []plumbing.Hash {
-	seen := make(map[plumbing.Hash]struct{}, len(targetRefs))
-	haves := make([]plumbing.Hash, 0, len(targetRefs))
-	for name, hash := range targetRefs {
-		if hash.IsZero() {
-			continue
+// targetHaves returns the distinct hashes the target's refs point at, the
+// ones the remaining branches most likely build on first. A fetch offers only
+// the front of the list, and a target can hold far more refs than that.
+//
+// The trunk comes first. On this path it is already on the target, so it is
+// not among DesiredRefs, and only TrunkTargetRef names it. Then come main and
+// master and the other branches, as planner.OrderedHaves orders them.
+//
+// Resume markers are left out: a marker's commit has to stay inside its
+// branch's planned chain, or the resume reads the marker as stale and starts
+// the branch over.
+func targetHaves(p Params) []plumbing.Hash {
+	refs := make(map[plumbing.ReferenceName]plumbing.Hash, len(p.TargetRefs))
+	for name, hash := range p.TargetRefs {
+		if _, marker := planner.BootstrapTempRefTarget(name); !marker {
+			refs[name] = hash
 		}
-		if _, marker := planner.BootstrapTempRefTarget(name); marker {
-			continue
-		}
-		if _, dup := seen[hash]; dup {
-			continue
-		}
-		seen[hash] = struct{}{}
-		haves = append(haves, hash)
 	}
-	slices.SortFunc(haves, func(a, b plumbing.Hash) int { return a.Compare(b.Bytes()) })
-	return haves
+	ordered := planner.OrderedHaves(refs, nil, p.defaultBranch())
+	seen := make(map[plumbing.Hash]struct{}, len(ordered))
+	return slices.DeleteFunc(ordered, func(h plumbing.Hash) bool {
+		_, dup := seen[h]
+		seen[h] = struct{}{}
+		return dup
+	})
 }
 
 // orderTrunkFirst returns desired reordered so the branch matching
@@ -2015,8 +2062,8 @@ func evenCheckpoints(chain []plumbing.Hash, numBatches int) []plumbing.Hash {
 // to genuinely-new content instead of re-sending side-branch ancestry we
 // already pushed.
 //
-// The fetch offers only the haves at the front of the list, up to
-// gitproto.MaxHaves of them.
+// When the haves are capped (gitproto.RefService.MaxHaves), the fetch offers
+// only the ones at the front of the list.
 func buildCheckpointHaves(
 	pushedCheckpoints []plumbing.Hash,
 	completedRefs map[plumbing.ReferenceName]plumbing.Hash,
@@ -2226,6 +2273,11 @@ func (p Params) debug(ctx context.Context, msg string, args ...any) {
 }
 
 // defaultBranch is the target ref the source's HEAD syncs to, or empty.
+// TrunkTargetRef names it when the caller set it. Otherwise it is looked up in
+// DesiredRefs, which lack it once the trunk is on the target.
 func (p Params) defaultBranch() plumbing.ReferenceName {
+	if p.TrunkTargetRef != "" {
+		return p.TrunkTargetRef
+	}
 	return planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)
 }

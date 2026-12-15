@@ -767,9 +767,15 @@ type gitHTTPBackendServer struct {
 	// lastPack holds the pack of the last push that carried one, per
 	// repository.
 	lastPack map[string][]byte
+	// packs holds the pack of every push that carried one, in order, per
+	// repository.
+	packs map[string][][]byte
 	// uploadPackFetches counts upload-pack requests that fetch objects, so a
 	// test can tell a run that failed before fetching anything.
 	uploadPackFetches atomic.Int64
+	// fetchBodies holds the body of every upload-pack request that fetches,
+	// in order.
+	fetchBodies [][]byte
 }
 
 func newGitHTTPBackendServer(t *testing.T, root string) *gitHTTPBackendServer {
@@ -791,6 +797,7 @@ func newGitHTTPBackendServer(t *testing.T, root string) *gitHTTPBackendServer {
 	s := &gitHTTPBackendServer{
 		root:     root,
 		lastPack: map[string][]byte{},
+		packs:    map[string][][]byte{},
 	}
 	handler.Stderr = &lockedBuffer{server: s}
 	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -807,6 +814,9 @@ func newGitHTTPBackendServer(t *testing.T, root string) *gitHTTPBackendServer {
 			r.TransferEncoding = nil
 			if !bytes.Contains(body, []byte("command=ls-refs")) {
 				s.uploadPackFetches.Add(1)
+				s.mu.Lock()
+				s.fetchBodies = append(s.fetchBodies, body)
+				s.mu.Unlock()
 			}
 		}
 		// net/http/cgi refuses chunked request bodies, and git-sync streams
@@ -825,6 +835,7 @@ func newGitHTTPBackendServer(t *testing.T, root string) *gitHTTPBackendServer {
 				repo, _, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 				s.mu.Lock()
 				s.lastPack[repo] = pack
+				s.packs[repo] = append(s.packs[repo], pack)
 				s.mu.Unlock()
 			}
 		}
@@ -847,6 +858,13 @@ func (s *gitHTTPBackendServer) LastPack(t *testing.T, repo string) []byte {
 		t.Fatalf("no pack pushed into %s", repo)
 	}
 	return pack
+}
+
+// Packs returns the packs of the pushes into repo that carried one, in order.
+func (s *gitHTTPBackendServer) Packs(repo string) [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.packs[repo])
 }
 
 func (s *gitHTTPBackendServer) Close() {

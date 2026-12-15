@@ -30,6 +30,9 @@ type Params struct {
 	SourceHeadTarget plumbing.ReferenceName
 	PushPlans        []planner.BranchPlan
 	MaxPackBytes     int64
+	// MaxHaves is the cap SourceService puts on the haves of a fetch, or
+	// zero when it offers them all.
+	MaxHaves int
 }
 
 // Result holds the outcome of a replication relay.
@@ -84,20 +87,48 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, deleteErr
 }
 
-// pushUpdates relays the source pack for the create and update plans.
+// pushUpdates relays the source pack for the create and update plans, in one
+// fetch and one push unless the haves are capped.
+//
+// With a cap (Params.MaxHaves), more refs can change than one fetch can offer
+// the old values of. The plans are then relayed in groups, each its own
+// fetch and push. Half the cap goes to the old values of the refs a group
+// updates. The rest stays free for the default branch and the other tips,
+// which the creates in the same fetch build on. A group that fails stops the
+// rest, and the groups before it stay on the target.
+//
+// A later group does not offer what an earlier one pushed. The push may have
+// refused some of its refs, and a have the target lacks would leave the pack
+// short of objects.
 func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan) error {
 	if len(updatePlans) == 0 {
 		return nil
 	}
-	desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(updatePlans), planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)))
+	groups := [][]planner.BranchPlan{updatePlans}
+	if p.MaxHaves > 0 {
+		groups = planner.HaveGroups(updatePlans, p.TargetRefs, p.MaxHaves/2)
+	}
+	for i, group := range groups {
+		if err := pushGroup(ctx, p, group); err != nil {
+			if len(groups) > 1 {
+				return fmt.Errorf("relay group %d of %d: %w", i+1, len(groups), err)
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func pushGroup(ctx context.Context, p Params, plans []planner.BranchPlan) error {
+	desired := convert.DesiredRefsForPlans(p.DesiredRefs, plans)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(plans), planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)))
 	if err != nil {
 		return fmt.Errorf("fetch source pack: %w", err)
 	}
 	packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
 	packReader = gitproto.CloseOnce(packReader)
 	defer packReader.Close()
-	if err := p.TargetPusher.PushPack(ctx, convert.PlansToPushCommands(updatePlans, false), packReader); err != nil {
+	if err := p.TargetPusher.PushPack(ctx, convert.PlansToPushCommands(plans, false), packReader); err != nil {
 		return fmt.Errorf("push target refs: %w", err)
 	}
 	return nil

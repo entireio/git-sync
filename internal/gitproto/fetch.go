@@ -59,6 +59,7 @@ func (s *RefService) FetchToStore(
 	if b, ok := store.(ObjectBudget); ok {
 		b.ResetObjectBudget()
 	}
+	haves = LimitHaves(haves, s.MaxHaves)
 	var err error
 	switch s.Protocol {
 	case "v2":
@@ -90,6 +91,7 @@ func (s *RefService) FetchPack(
 	desired map[plumbing.ReferenceName]DesiredRef,
 	haves []plumbing.Hash,
 ) (io.ReadCloser, error) {
+	haves = LimitHaves(haves, s.MaxHaves)
 	switch s.Protocol {
 	case "v2":
 		return fetchPackV2(ctx, conn, s.V2Caps, desired, haves, s.Verbose, s.ThinPack)
@@ -130,7 +132,7 @@ func (s *RefService) FetchCommitParents(
 
 	pack, err := fetchV2(ctx, conn, s.V2Caps, v2FetchRequest{
 		wants:  sortedWants,
-		haves:  haves,
+		haves:  LimitHaves(haves, s.MaxHaves),
 		filter: packp.FilterTreeDepth(0),
 	})
 	if err != nil {
@@ -288,10 +290,8 @@ func buildV1UploadPackBody(
 	if err := req.Encode(&buf); err != nil {
 		return nil, nil, fmt.Errorf("encode upload-request: %w", err)
 	}
-	// As with v2, the haves go in one request with "done". The cap and the
-	// caller's order keep the source's work before the first pack byte
-	// bounded.
-	uphav := &packp.UploadHaves{Haves: LimitHaves(haves), Done: true}
+	// As with v2, the haves go in one request with "done".
+	uphav := &packp.UploadHaves{Haves: LimitHaves(haves, 0), Done: true}
 	if err := uphav.Encode(&buf); err != nil {
 		return nil, nil, fmt.Errorf("encode upload-haves: %w", err)
 	}

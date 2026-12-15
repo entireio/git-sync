@@ -47,6 +47,9 @@ const (
 
 const DefaultMaterializedMaxObjects = materialized.DefaultMaxMaterializedObjects
 
+// RecommendedMaxHaves is the cap to give Config.MaxHaves when one is wanted.
+const RecommendedMaxHaves = gitproto.RecommendedMaxHaves
+
 // Endpoint holds the connection configuration for a remote.
 type Endpoint struct {
 	URL           string
@@ -82,23 +85,26 @@ type Config struct {
 	// history with any other ref. Relay fetches leave their unchanged tips out
 	// of the haves (planner.FetchHaves); it changes nothing else.
 	IndependentHistoryRefPrefixes []string
-	IncludeTags                   bool
-	DryRun                        bool
-	Verbose                       bool
-	ShowStats                     bool
-	MeasureMemory                 bool
-	Progress                      bool
-	Mode                          string
-	ForceWithLease                bool
-	ForceBlind                    bool
-	Prune                         bool
-	BestEffort                    bool
-	MaxPackBytes                  int64
-	TargetMaxPackBytes            int64
-	TargetMaxRefUpdates           int
-	MaterializedMaxObjects        int
-	ProtocolMode                  string
-	BootstrapStrategy             string // "" | "first-parent" | "topo"
+	// MaxHaves caps the haves each fetch offers the source. Zero or less
+	// offers every target tip. See gitproto.RefService.MaxHaves.
+	MaxHaves               int
+	IncludeTags            bool
+	DryRun                 bool
+	Verbose                bool
+	ShowStats              bool
+	MeasureMemory          bool
+	Progress               bool
+	Mode                   string
+	ForceWithLease         bool
+	ForceBlind             bool
+	Prune                  bool
+	BestEffort             bool
+	MaxPackBytes           int64
+	TargetMaxPackBytes     int64
+	TargetMaxRefUpdates    int
+	MaterializedMaxObjects int
+	ProtocolMode           string
+	BootstrapStrategy      string // "" | "first-parent" | "topo"
 	// SourceAssertedEmpty is the caller's authoritative statement that the
 	// source repository holds no refs at all, obtained from something that
 	// sees the repository's real state rather than its advertisement — git
@@ -1017,6 +1023,7 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 		return nil, fmt.Errorf("list source refs: %w", err)
 	}
 	sourceService.Verbose = cfg.Verbose
+	sourceService.MaxHaves = cfg.MaxHaves
 	s.sourceService = sourceService
 	s.sourceRefMap = gitproto.RefHashMap(sourceRefs)
 
@@ -1164,7 +1171,7 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 				SourceHEAD: s.sourceService.HeadTarget,
 			}, nil
 		}
-		return bootstrapWithInputs(ctx, s, desiredRefs, targetRefMap, reason, nil)
+		return bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, targetRefMap, reason, nil)
 	}
 
 	// Normal sync: allocate in-memory repo. The source closure is fetched
@@ -1305,7 +1312,7 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 				SourceHEAD:         s.sourceService.HeadTarget,
 			}, nil
 		}
-		return bootstrapWithInputs(ctx, s, desiredRefs, s.target.refMap, bootstrapReason, nil)
+		return bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, s.target.refMap, bootstrapReason, nil)
 	}
 
 	plans, err := planner.BuildReplicationPlans(desiredRefs, s.target.refMap, managedTargets, planConfig(s.cfg))
@@ -1434,7 +1441,7 @@ func (s *syncSession) replicateBatchedAfterRejection(
 
 	result := Result{Relay: true, RelayMode: modeReplicate, RelayReason: planner.ReasonReplicatePackRejected}
 	if len(creates) > 0 {
-		bResult, err := bootstrapWithInputs(ctx, s, creates, targetRefs, planner.ReasonReplicatePackRejected, pushErr)
+		bResult, err := bootstrapWithInputs(ctx, s, creates, desiredRefs, targetRefs, planner.ReasonReplicatePackRejected, pushErr)
 		result.RelayMode = bResult.RelayMode
 		result.Batching = bResult.Batching
 		result.BatchCount = bResult.BatchCount
@@ -1637,7 +1644,7 @@ func Bootstrap(ctx context.Context, cfg Config) (Result, error) {
 	}
 
 	_, reason := planner.CanBootstrapRelay(cfg.ForceAny(), cfg.Prune, desiredRefs, s.target.refMap)
-	result, err := bootstrapWithInputs(ctx, s, desiredRefs, s.target.refMap, reason, nil)
+	result, err := bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, s.target.refMap, reason, nil)
 	result.Measurement = s.measurementDone()
 	return result, err
 }
@@ -1704,10 +1711,13 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 
 // --- Bootstrap implementation ---
 
+// bootstrapWithInputs creates desiredRefs on the target. allDesired is the
+// run's whole desired set, of which desiredRefs may be only the refs the
+// target lacks. It names the trunk's target ref when the trunk already landed.
 func bootstrapWithInputs(
 	ctx context.Context,
 	s *syncSession,
-	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
+	desiredRefs, allDesired map[plumbing.ReferenceName]planner.DesiredRef,
 	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
 	relayReason string,
 	rejectedPush error,
@@ -1717,6 +1727,7 @@ func bootstrapWithInputs(
 		SourceObjectFormat: s.sourceService.ObjectFormat(),
 		DesiredRefs:        desiredRefs, TargetRefs: targetRefs,
 		SourceHeadTarget: s.sourceService.HeadTarget,
+		TrunkTargetRef:   planner.DefaultBranchTargetRef(allDesired, s.sourceService.HeadTarget),
 		MaxPackBytes:     s.cfg.MaxPackBytes, TargetMaxPack: s.cfg.TargetMaxPackBytes,
 		Verbose: s.cfg.Verbose, Logger: s.logger,
 		PushLogger:           s.cfg.BootstrapLogger,
@@ -1822,6 +1833,7 @@ func (s *syncSession) executeReplicate(
 		DesiredRefs: desiredRefs, TargetRefs: haves,
 		SourceHeadTarget: s.sourceService.HeadTarget,
 		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		MaxHaves: s.sourceService.MaxHaves,
 	})
 	if repErr != nil {
 		return repResult, fmt.Errorf("replicate execute: %w", repErr)
@@ -1902,13 +1914,13 @@ func (s *syncSession) newFetchResult(
 	}
 	sort.Slice(wants, func(i, j int) bool { return wants[i].Name < wants[j].Name })
 
-	// The fetch offered only the capped haves, so report those.
+	// Report the haves the fetch offered, which a cap may have cut short.
 	return FetchResult{
 		SourceURL:      redact.URL(s.cfg.Source.URL),
 		RequestedMode:  s.cfg.ProtocolMode,
 		Protocol:       s.sourceService.Protocol,
 		Wants:          wants,
-		Haves:          gitproto.SortedUniqueHashes(gitproto.LimitHaves(haves)),
+		Haves:          gitproto.SortedUniqueHashes(gitproto.LimitHaves(haves, s.sourceService.MaxHaves)),
 		FetchedObjects: objectCount,
 		Stats:          s.stats.snapshot(),
 		Measurement:    s.measurementDone(),

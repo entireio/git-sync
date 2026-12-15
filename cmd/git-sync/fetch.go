@@ -78,6 +78,7 @@ func newFetchCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "print JSON output")
 	cmd.Flags().StringArrayVar(&haveRefs, "have-ref", nil, "source ref name to advertise as have; short names map to branches")
 	cmd.Flags().StringArrayVar(&haveHashesRaw, "have", nil, "explicit object hash to advertise as have")
+	cmd.Flags().IntVar(&req.Options.MaxHaves, "max-haves", 0, "cap on the haves the fetch offers the source; 0 (default) offers them all")
 
 	return cmd
 }

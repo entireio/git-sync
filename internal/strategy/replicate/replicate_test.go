@@ -272,3 +272,87 @@ func TestExecuteReplicateOffersUpdatedRefFirst(t *testing.T) {
 		t.Fatalf("first have = %v, want %s", gotHaves[:min(len(gotHaves), 1)], oldHash)
 	}
 }
+
+// More refs change than a capped fetch offers haves. Without a cap they go in
+// one fetch and one push. With one they go in groups, and each fetch offers
+// the old value of every ref it wants, so no ref resends a history the
+// target holds.
+func TestExecuteReplicateGroupsUpdatesPastHaveCap(t *testing.T) {
+	t.Parallel()
+	const refs = gitproto.RecommendedMaxHaves + 44
+	desired := make(map[plumbing.ReferenceName]planner.DesiredRef, refs)
+	targetRefs := make(map[plumbing.ReferenceName]plumbing.Hash, refs)
+	plans := make([]planner.BranchPlan, 0, refs)
+	for i := range refs {
+		ref := plumbing.ReferenceName(fmt.Sprintf("refs/entire/checkpoints/%04d", i))
+		oldHash := plumbing.NewHash(fmt.Sprintf("1%039x", i))
+		newHash := plumbing.NewHash(fmt.Sprintf("2%039x", i))
+		desired[ref] = planner.DesiredRef{SourceRef: ref, TargetRef: ref, SourceHash: newHash, Kind: planner.RefKindOther}
+		targetRefs[ref] = oldHash
+		plans = append(plans, planner.BranchPlan{
+			SourceRef: ref, TargetRef: ref, SourceHash: newHash, TargetHash: oldHash,
+			Kind: planner.RefKindOther, Action: planner.ActionUpdate,
+		})
+	}
+
+	tests := []struct {
+		name       string
+		maxHaves   int
+		wantGroups bool
+	}{
+		{name: "no cap"},
+		{name: "capped", maxHaves: gitproto.RecommendedMaxHaves, wantGroups: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var fetches int
+			pushed := map[plumbing.ReferenceName]int{}
+			var wanted []map[plumbing.ReferenceName]gitproto.DesiredRef
+			_, err := Execute(context.Background(), Params{
+				SourceService: fakeSourceService{
+					fetchPack: func(_ context.Context, _ gitproto.Conn, want map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
+						fetches++
+						wanted = append(wanted, want)
+						offered := gitproto.LimitHaves(haves, tt.maxHaves)
+						for ref := range want {
+							if !slices.Contains(offered, targetRefs[ref]) {
+								t.Errorf("fetch %d wants %s without offering its old value", fetches, ref)
+							}
+						}
+						return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
+					},
+				},
+				TargetPusher: fakeTargetPusher{
+					pushPack: func(_ context.Context, cmds []gitproto.PushCommand, pack io.ReadCloser) error {
+						if len(cmds) != len(wanted[len(wanted)-1]) {
+							t.Errorf("push %d carries %d refs, its fetch wanted %d", fetches, len(cmds), len(wanted[len(wanted)-1]))
+						}
+						for _, cmd := range cmds {
+							pushed[cmd.Name]++
+						}
+						return pack.Close()
+					},
+				},
+				DesiredRefs: desired,
+				TargetRefs:  targetRefs,
+				PushPlans:   plans,
+				MaxHaves:    tt.maxHaves,
+			})
+			if err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+			if grouped := fetches > 1; grouped != tt.wantGroups {
+				t.Fatalf("fetches = %d, want groups: %t", fetches, tt.wantGroups)
+			}
+			if len(pushed) != refs {
+				t.Fatalf("pushed %d refs, want %d", len(pushed), refs)
+			}
+			for ref, n := range pushed {
+				if n != 1 {
+					t.Errorf("%s pushed %d times, want once", ref, n)
+				}
+			}
+		})
+	}
+}
