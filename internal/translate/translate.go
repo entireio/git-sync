@@ -307,8 +307,11 @@ func (t *Translator) noteSeedUse(h, out plumbing.Hash) {
 	t.seedsUsed = append(t.seedsUsed, Pair{Source: h, Target: out})
 }
 
+// mapGitlink maps a gitlink only through a known translation. A seeded one
+// is recorded as used, so it is checked like any other seed.
 func (t *Translator) mapGitlink(oid plumbing.Hash) (plumbing.Hash, error) {
 	if out, ok := t.known[oid]; ok {
+		t.noteSeedUse(oid, out)
 		return out, nil
 	}
 	return plumbing.ZeroHash, fmt.Errorf("%s: %w", oid, ErrGitlink)

@@ -193,3 +193,87 @@ func TestBackSync_ForgedSourceNoteOnTip(t *testing.T) {
 		t.Fatalf("back-sync over a forged source note on the tip: got %v, want a refusal naming the note", err)
 	}
 }
+
+// TestBackSync_ForgedSourceNoteOnGitlink has someone who can write the
+// SHA256 repository note a submodule commit as a SHA1 commit the target
+// holds. The sync must not write that commit as the gitlink of a new
+// commit.
+func TestBackSync_ForgedSourceNoteOnGitlink(t *testing.T) {
+	t.Parallel()
+	r := newForgedNoteRepos(t)
+	sub := strings.Repeat("7", 64)
+	gitAt(t, r.canonical, "", "notes", "--ref=refs/notes/sha1-origin", "add", "-f", "-m", r.unrelated, sub)
+	gitAt(t, r.dev, "", "checkout", "-q", "-B", "feature", "origin/main")
+	gitAt(t, r.dev, "", "update-index", "--add", "--cacheinfo", "160000,"+sub+",vendor")
+	gitAt(t, r.dev, "1700001000 +0000", "commit", "-qm", "vendor")
+	gitAt(t, r.dev, "", "push", "-q", "origin", "feature")
+
+	req := r.req
+	req.Scope = gitsync.RefScope{Branches: []string{"feature"}}
+	_, err := r.client.Sync(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "does not convert back") {
+		t.Fatalf("back-sync over a forged gitlink note: got %v, want a refusal naming the note", err)
+	}
+	assertRefAbsent(t, r.origin, "refs/heads/feature")
+}
+
+// TestBackSync_ForgedSourceNoteOnDivergedTip has someone who can write the
+// SHA256 repository note an old converted commit as a commit written to the
+// SHA1 repository directly. The old commit is a grandparent of the newest
+// synced commit, so neither the translation nor the check of the seeds it
+// uses reaches it. The sync must not take the direct commit as a
+// translation and overwrite it.
+func TestBackSync_ForgedSourceNoteOnDivergedTip(t *testing.T) {
+	t.Parallel()
+	r := newForgedNoteRepos(t)
+	initial256 := revParse(t, r.canonical, "refs/heads/main")
+	mustWrite(t, filepath.Join(r.dev, "README"), "hello\nagain\n")
+	gitAt(t, r.dev, "1700001000 +0000", "commit", "-qam", "post-cutover")
+	mustWrite(t, filepath.Join(r.dev, "README"), "hello\nagain\nonce more\n")
+	gitAt(t, r.dev, "1700001500 +0000", "commit", "-qam", "post-cutover again")
+	gitAt(t, r.dev, "", "push", "-q", "origin", "main")
+	req := r.req
+	req.Scope = gitsync.RefScope{Branches: []string{"main"}}
+	if _, err := r.client.Sync(context.Background(), req); err != nil {
+		t.Fatalf("first back-sync: %v", err)
+	}
+
+	tree := revParse(t, r.origin, "refs/heads/main^{tree}")
+	direct := strings.TrimSpace(mustGitOutput(t, r.origin, "commit-tree", tree, "-p", "refs/heads/main", "-m", "written to the SHA1 repository"))
+	gitAt(t, r.origin, "", "update-ref", "refs/heads/main", direct)
+	mustWrite(t, filepath.Join(r.dev, "README"), "hello\nagain\nonce more\nand again\n")
+	gitAt(t, r.dev, "1700002000 +0000", "commit", "-qam", "later")
+	gitAt(t, r.dev, "", "push", "-q", "origin", "main")
+	gitAt(t, r.canonical, "", "notes", "--ref=refs/notes/sha1-origin", "add", "-f", "-m", direct, initial256)
+
+	if _, err := r.client.Sync(context.Background(), req); err == nil {
+		t.Fatal("back-sync over a forged note on the target's diverged main: got no error, want a refusal")
+	}
+	if got := revParse(t, r.origin, "refs/heads/main"); got != direct {
+		t.Fatalf("main: got %s, want the commit written directly, %s, left in place", got, direct)
+	}
+}
+
+// TestBackSync_ForgedTargetNoteAliasesTip has someone who can write the
+// SHA1 repository note the target's main as the translation of a blob. The
+// source's notes still record main's real SHA256 commit. The sync must drop
+// the forged note and update main.
+func TestBackSync_ForgedTargetNoteAliasesTip(t *testing.T) {
+	t.Parallel()
+	r := newForgedNoteRepos(t)
+	stale := revParse(t, r.origin, "refs/heads/main")
+	blob := revParse(t, r.canonical, "refs/heads/main:README")
+	gitAt(t, r.origin, "", "notes", "--ref=refs/notes/sha256-origin", "add", "-f", "-m", blob, stale)
+	mustWrite(t, filepath.Join(r.dev, "README"), "hello\nagain\n")
+	gitAt(t, r.dev, "1700001000 +0000", "commit", "-qam", "post-cutover")
+	gitAt(t, r.dev, "", "push", "-q", "origin", "main")
+
+	req := r.req
+	req.Scope = gitsync.RefScope{Branches: []string{"main"}}
+	if _, err := r.client.Sync(context.Background(), req); err != nil {
+		t.Fatalf("back-sync over a forged target note on main: %v", err)
+	}
+	if got := parentOf(t, r.origin, "refs/heads/main"); got != stale {
+		t.Fatalf("main parent: got %s, want %s", got, stale)
+	}
+}

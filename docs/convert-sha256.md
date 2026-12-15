@@ -390,9 +390,11 @@ Where an older conversion normalized tree modes (such as `100011` to
 **Notes are checked before new commits build on them.** Anyone who can
 push `refs/notes/sha1-origin` could otherwise make new SHA1 commits extend
 any commit the SHA1 repository holds, or make a stale branch look up to
-date. Each noted commit that new history builds on, or that a branch tip
-maps to, must convert back to the SHA1 commit its note names, or the sync
-fails. Commits from a `convert-sha256` before v0.11.0, or made with
+date or a diverged one look like a fast-forward. Each noted commit that new
+history builds on, a gitlink included, and each commit a note names as
+the source of a SHA1 branch tip, must convert back to the SHA1 commit
+its note names, or the sync fails. A note on an object other than a commit
+is ignored. Commits from a `convert-sha256` before v0.11.0, or made with
 `--rewrite-messages`, do not convert back. For those repositories pass
 `--trust-origin-notes`, and let only trusted identities push the notes
 ref. A note in `refs/notes/sha256-origin` that does not convert back is

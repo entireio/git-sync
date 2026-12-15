@@ -3,6 +3,7 @@ package translate
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -73,8 +74,8 @@ func TestTranslate_GitlinkModeIgnoresPermissionBits(t *testing.T) {
 		if wantTree := writeTreeEntries(t, want, []treeEntry{{mode, "vendor", subSHA1}}); got != wantTree {
 			t.Fatalf("mode %s: got %s, want %s", mode, got, wantTree)
 		}
-		if used := tr.SeedsUsed(); len(used) != 0 {
-			t.Errorf("mode %s: seeds used %v, want none for a gitlink", mode, used)
+		if used, want := tr.SeedsUsed(), []Pair{{Source: sub, Target: subSHA1}}; !slices.Equal(used, want) {
+			t.Errorf("mode %s: seeds used %v, want %v", mode, used, want)
 		}
 	}
 }

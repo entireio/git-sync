@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -296,7 +297,7 @@ func TestHeaders_Validate(t *testing.T) {
 	}
 }
 
-func TestTranslate_GitlinkUsesSeed(t *testing.T) {
+func TestTranslate_GitlinkSeedIsUsed(t *testing.T) {
 	t.Parallel()
 
 	src := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
@@ -314,8 +315,9 @@ func TestTranslate_GitlinkUsesSeed(t *testing.T) {
 	if got != wantTree {
 		t.Fatalf("translated tree: got %s, want %s", got, wantTree)
 	}
-	if used := tr.SeedsUsed(); len(used) != 0 {
-		t.Errorf("seeds used: got %v, want none, as a submodule commit is not in this repository", used)
+	// A seeded gitlink is checked like any other seed, so it is reported.
+	if used, want := tr.SeedsUsed(), []Pair{{Source: sub, Target: subSHA1}}; !slices.Equal(used, want) {
+		t.Errorf("seeds used: got %v, want %v", used, want)
 	}
 }
 

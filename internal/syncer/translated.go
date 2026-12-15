@@ -189,6 +189,9 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 		fromTargetNotes = addTargetNoteSeeds(seed, synced)
 		targetNoteEntries = entries
 	}
+	if err := dropNonCommitSeeds(sourceStore, seed, fromTargetNotes); err != nil {
+		return Result{}, err
+	}
 
 	// A non-atomic push can land the notes without the commits they record,
 	// which the target then drops. Such a seed is dropped too, and the
@@ -200,9 +203,17 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 		newCommits []translate.Pair
 	)
 	for {
-		refs, err = s.translateRefs(sourceStore, desiredRefs, seed)
+		var retranslate []plumbing.Hash
+		refs, retranslate, err = s.translateRefs(sourceStore, desiredRefs, seed, fromTargetNotes)
 		if err != nil {
 			return Result{}, err
+		}
+		if len(retranslate) > 0 {
+			for _, h := range retranslate {
+				delete(seed, h)
+				delete(fromTargetNotes, h)
+			}
+			continue
 		}
 		result = Result{
 			Plans: refs.plans, DryRun: s.cfg.DryRun, OperationMode: modeSync, Protocol: s.sourceService.Protocol,
@@ -216,20 +227,6 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 		newCommits, err = landedCommits(sourceStore, refs.tr.Commits(), refs.plans, refs.translated, seed)
 		if err != nil {
 			return result, err
-		}
-		// The seeds are checked before the no-change exit. A forged note
-		// that names the target's current commit as the translation of the
-		// source tip would otherwise make a stale ref look up to date.
-		retranslate, err := s.checkSeeds(sourceStore, refs.tr, fromTargetNotes)
-		if err != nil {
-			return result, err
-		}
-		if len(retranslate) > 0 {
-			for _, h := range retranslate {
-				delete(seed, h)
-				delete(fromTargetNotes, h)
-			}
-			continue
 		}
 		if !changesRefs(refs.plans) && len(newCommits) == 0 {
 			break
@@ -285,13 +282,22 @@ type translatedRefs struct {
 	// translated maps each desired ref to its translation. An existing tag
 	// is left out unless RetranslateTags is set.
 	translated map[plumbing.ReferenceName]plumbing.Hash
-	// reverse maps each SHA1 commit the seed or the translation produced to
-	// its SHA256 source.
+	// reverse maps each SHA1 commit the translation produced, and each
+	// target ref tip a checked seed names, to its SHA256 source.
 	reverse map[plumbing.Hash]plumbing.Hash
 	plans   []BranchPlan
 }
 
-func (s *syncSession) translateRefs(sourceStore storer.EncodedObjectStorer, desiredRefs map[plumbing.ReferenceName]planner.DesiredRef, seed map[plumbing.Hash]plumbing.Hash) (translatedRefs, error) {
+// translateRefs translates the desired refs from seed and plans them. The
+// seeds are checked before any plan is made, as checkSeeds describes. When a
+// seed only the target's notes record fails, it returns the seeds to drop
+// before translating again, and no plans.
+func (s *syncSession) translateRefs(
+	sourceStore storer.EncodedObjectStorer,
+	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
+	seed map[plumbing.Hash]plumbing.Hash,
+	fromTargetNotes map[plumbing.Hash]struct{},
+) (translatedRefs, []plumbing.Hash, error) {
 	out := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA1))
 	tr := translate.New(sourceStore, out, formatcfg.SHA256, formatcfg.SHA1, seed)
 	tr.Headers = s.cfg.commitHeaders()
@@ -303,16 +309,36 @@ func (s *syncSession) translateRefs(sourceStore storer.EncodedObjectStorer, desi
 		}
 		h, err := tr.Translate(want.SourceHash)
 		if err != nil {
-			return translatedRefs{}, fmt.Errorf("translate %s: %w", want.SourceRef, err)
+			return translatedRefs{}, nil, fmt.Errorf("translate %s: %w", want.SourceRef, err)
 		}
 		translated[name] = h
 	}
 
-	reverse := make(map[plumbing.Hash]plumbing.Hash, len(seed))
-	for sha256, sha1 := range seed {
-		reverse[sha1] = sha256
+	// planTranslatedRef takes a seed naming the target's tip as the source
+	// commit of that tip, which decides between an update and a block. So
+	// those seeds are checked too, even when the translation did not use
+	// them.
+	tips, err := tipSeeds(sourceStore, seed, s.target.refMap)
+	if err != nil {
+		return translatedRefs{}, nil, err
 	}
-	for _, p := range tr.Commits() {
+	check := tr.SeedsUsed()
+	for _, p := range tips {
+		if !slices.Contains(check, p) {
+			check = append(check, p)
+		}
+	}
+	retranslate, err := s.checkSeeds(sourceStore, tr, check, fromTargetNotes)
+	if err != nil || len(retranslate) > 0 {
+		return translatedRefs{}, retranslate, err
+	}
+
+	commits := tr.Commits()
+	reverse := make(map[plumbing.Hash]plumbing.Hash, len(tips)+len(commits))
+	for _, p := range tips {
+		reverse[p.Target] = p.Source
+	}
+	for _, p := range commits {
 		reverse[p.Target] = p.Source
 	}
 
@@ -321,7 +347,38 @@ func (s *syncSession) translateRefs(sourceStore storer.EncodedObjectStorer, desi
 		want := desiredRefs[name]
 		plans = append(plans, planTranslatedRef(sourceStore, want, s.target.refMap[want.TargetRef], translated[name], reverse))
 	}
-	return translatedRefs{tr: tr, out: out, translated: translated, reverse: reverse, plans: plans}, nil
+	return translatedRefs{tr: tr, out: out, translated: translated, reverse: reverse, plans: plans}, nil, nil
+}
+
+// tipSeeds returns the seeds that name the tip of a target ref, sorted by
+// source. A seed whose source object the fetch did not bring is left out.
+// It cannot be checked, and a commit outside the source's history cannot
+// make an update of the tip a fast-forward.
+func tipSeeds(
+	store storer.EncodedObjectStorer,
+	seed map[plumbing.Hash]plumbing.Hash,
+	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+) ([]translate.Pair, error) {
+	tips := make(map[plumbing.Hash]struct{}, len(targetRefs))
+	for _, h := range targetRefs {
+		tips[h] = struct{}{}
+	}
+	var out []translate.Pair
+	for sha256, sha1 := range seed {
+		if _, ok := tips[sha1]; !ok {
+			continue
+		}
+		err := store.HasEncodedObject(sha256)
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("look up %s: %w", sha256, err)
+		}
+		out = append(out, translate.Pair{Source: sha256, Target: sha1})
+	}
+	slices.SortFunc(out, func(a, b translate.Pair) int { return a.Source.Compare(b.Source.Bytes()) })
+	return out, nil
 }
 
 // skipsExistingTag reports whether want is a tag the target already has,
@@ -617,10 +674,12 @@ func objectsMissingFromTarget(
 	return out, nil
 }
 
-// checkSeeds checks that each seed the translated objects build on converts
-// back to the SHA1 object its note names. Without the check, whoever can
-// write a notes ref picks the SHA1 parents of the commits synced, from any
-// commit the target holds.
+// checkSeeds checks that each of seeds converts back to the SHA1 object its
+// note names. The caller passes the seeds the translated objects build on,
+// and those that name a target ref's tip. Without the check, whoever can
+// write a notes ref picks the SHA1 parents and gitlinks of the commits
+// synced, from any commit the target holds, or makes a ref update a
+// fast-forward or a block at will.
 //
 // A failing seed only the target's notes record, listed in fromTargetNotes,
 // is returned to be translated again. One the source's notes record fails
@@ -629,8 +688,7 @@ func objectsMissingFromTarget(
 // The check covers the seeds used, not their ancestors. A commit that
 // converts back names its SHA1 parents in its own bytes, so a forged note
 // further down can only pick among the commits those parents reach.
-func (s *syncSession) checkSeeds(sourceStore storer.EncodedObjectStorer, tr *translate.Translator, fromTargetNotes map[plumbing.Hash]struct{}) ([]plumbing.Hash, error) {
-	seeds := tr.SeedsUsed()
+func (s *syncSession) checkSeeds(sourceStore storer.EncodedObjectStorer, tr *translate.Translator, seeds []translate.Pair, fromTargetNotes map[plumbing.Hash]struct{}) ([]plumbing.Hash, error) {
 	if s.cfg.TrustOriginNotes {
 		seeds = slices.DeleteFunc(seeds, func(p translate.Pair) bool {
 			_, fromTarget := fromTargetNotes[p.Source]
@@ -676,12 +734,17 @@ func unverifiedSeeds(store storer.EncodedObjectStorer, from, to formatcfg.Object
 // that tree. One converted by a convert-sha256 release that re-encoded
 // trees, or with --rewrite-messages, may not. An object that cannot be
 // converted, such as one with an unknown gitlink, counts as not round-tripping.
+// So does one the source does not hold, such as the submodule commit a
+// gitlink names.
 func roundTrips(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator, h plumbing.Hash) (bool, error) {
 	want, ok := tr.Lookup(h)
 	if !ok {
 		return false, nil
 	}
 	obj, err := store.EncodedObject(plumbing.AnyObject, h)
+	if errors.Is(err, plumbing.ErrObjectNotFound) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("load object %s: %w", h, err)
 	}
@@ -858,6 +921,29 @@ func addTargetNoteSeeds(seed, synced map[plumbing.Hash]plumbing.Hash) map[plumbi
 		fromTarget[sha256] = struct{}{}
 	}
 	return fromTarget
+}
+
+// dropNonCommitSeeds removes from seed, and from fromTarget, the seeds whose
+// source object is not a commit. Both notes refs record commits only. A seed
+// on a tree or a blob would change the conversion of every commit above it,
+// and the seed check would then blame the note of such a commit. A seed whose
+// object the source does not hold is kept. A gitlink can name it, and the
+// seed check refuses it when used.
+func dropNonCommitSeeds(store storer.EncodedObjectStorer, seed map[plumbing.Hash]plumbing.Hash, fromTarget map[plumbing.Hash]struct{}) error {
+	for sha256 := range seed {
+		obj, err := store.EncodedObject(plumbing.AnyObject, sha256)
+		if errors.Is(err, plumbing.ErrObjectNotFound) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("look up seeded object %s: %w", sha256, err)
+		}
+		if obj.Type() != plumbing.CommitObject {
+			delete(seed, sha256)
+			delete(fromTarget, sha256)
+		}
+	}
+	return nil
 }
 
 // readTargetNotes fetches the target's refs/notes/sha256-origin and reads it.

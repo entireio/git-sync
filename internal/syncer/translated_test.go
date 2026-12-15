@@ -95,20 +95,27 @@ func TestRoundTrips(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := plumbing.NewHash(strings.Repeat("ab", 32))
+	absent := plumbing.NewHash(strings.Repeat("cd", 20))
 
 	tests := []struct {
-		name string
-		seed map[plumbing.Hash]plumbing.Hash
-		want bool
+		name   string
+		object plumbing.Hash
+		seed   map[plumbing.Hash]plumbing.Hash
+		want   bool
 	}{
 		{name: "exact", seed: map[plumbing.Hash]plumbing.Hash{f.next: exact}, want: true},
 		{name: "normalized elsewhere", seed: map[plumbing.Hash]plumbing.Hash{f.next: other}, want: false},
 		{name: "unknown", want: false},
+		{name: "not in the source", object: absent, seed: map[plumbing.Hash]plumbing.Hash{absent: other}, want: false},
 	}
 	for _, tt := range tests {
 		tr := translate.New(f.store, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
 			formatcfg.SHA1, formatcfg.SHA256, tt.seed)
-		got, err := roundTrips(f.store, formatcfg.SHA1, formatcfg.SHA256, tr, f.next)
+		object := f.next
+		if !tt.object.IsZero() {
+			object = tt.object
+		}
+		got, err := roundTrips(f.store, formatcfg.SHA1, formatcfg.SHA256, tr, object)
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
@@ -469,5 +476,24 @@ func TestCheckRecordedHeaders(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "--copy-commit-header x-review") {
 			t.Errorf("%s: error %q does not name the recorded lists", tc.name, err)
 		}
+	}
+}
+
+func TestDropNonCommitSeeds(t *testing.T) {
+	t.Parallel()
+	f := newTranslatedFixture(t)
+	absent := plumbing.NewHash(strings.Repeat("cd", 20))
+	sha1 := plumbing.NewHash(strings.Repeat("1b", 20))
+	seed := map[plumbing.Hash]plumbing.Hash{f.base: sha1, f.baseTree: sha1, f.oldA: sha1, absent: sha1}
+	fromTarget := map[plumbing.Hash]struct{}{f.baseTree: {}, absent: {}}
+
+	if err := dropNonCommitSeeds(f.store, seed, fromTarget); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[plumbing.Hash]plumbing.Hash{f.base: sha1, absent: sha1}; !maps.Equal(seed, want) {
+		t.Errorf("seeds: got %v, want %v", seed, want)
+	}
+	if want := map[plumbing.Hash]struct{}{absent: {}}; !maps.Equal(fromTarget, want) {
+		t.Errorf("seeds from target notes: got %v, want %v", fromTarget, want)
 	}
 }
