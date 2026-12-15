@@ -181,6 +181,34 @@ func TestRun_GitHTTPBackendSyncManyCheckpointRefs(t *testing.T) {
 	}
 }
 
+// A fresh target, and more checkpoint refs than one push may carry: each
+// history fits under the target's request body limit, all of them together
+// do not. The refs have to reach the target in pushes that fit.
+func TestBootstrap_GitHTTPBackendManyCheckpointRefsPastPushLimit(t *testing.T) {
+	t.Parallel()
+	skipWithoutGitHTTPBackend(t)
+	const (
+		pad       = 8 << 10
+		pushLimit = 1 << 20
+	)
+
+	for _, mode := range []string{modeSync, modeReplicate} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			r := newCheckpointRepos(t, manyCheckpointsSourceStream(manyCheckpointRefs, 1, pad))
+			r.server.maxPushBody.Store(pushLimit)
+
+			result, err := Run(context.Background(), r.config(mode))
+			t.Logf("relay mode %q, reason %q, pushed %d, batches %d", result.RelayMode, result.RelayReason, result.Pushed, result.BatchCount)
+			if err != nil {
+				t.Fatalf("bootstrap: %v\n%s", err, r.server.Stderr())
+			}
+			assertSameGitRefs(t, r.sourceBare, r.targetBare)
+			runGit(t, r.targetBare, "fsck", "--connectivity-only")
+		})
+	}
+}
+
 // A bootstrap cut short after the trunk landed leaves the trunk and the
 // checkpoint refs on the target, and the other branches missing. When the
 // target then refuses the replicate pack, the batched bootstrap plans the

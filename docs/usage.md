@@ -52,6 +52,12 @@ boundaries (checkpoints) along it, so each push fits under
 - `topo` includes every reachable commit in topological order
   (parents before children, hash-tie-broken for stable resume).
 
+Tags and refs outside `refs/heads/` and `refs/tags/` (for example
+`refs/entire/checkpoints/*`) are not walked. They go after the branches,
+in groups sized to fit under the same limit, as many groups as the
+target needs. A single such ref too big for the limit is pushed on its
+own, and the target decides.
+
 The default is fine for most repos. `topo` is for the case where a
 single first-parent step pulls in a large side-branch ancestry and
 cannot be subdivided. Concrete example: assume the target's pack-body

@@ -253,6 +253,80 @@ func TestExecuteBatchedOversizedSingleBranchRunsStandalone(t *testing.T) {
 	}
 }
 
+// tailHarness is a group harness whose forks are checkpoint refs, each a
+// history of its own outside refs/heads/, so they ride the tail phase.
+func tailHarness(t *testing.T, refs int) (h *groupHarness, checkpoints []plumbing.ReferenceName) {
+	t.Helper()
+	h = newGroupHarness(t, refs)
+	for i, fork := range h.forkRefs {
+		tip := h.params.DesiredRefs[fork].SourceHash
+		delete(h.params.DesiredRefs, fork)
+		ref := plumbing.ReferenceName(fmt.Sprintf("refs/entire/checkpoints/%02d", i))
+		h.params.DesiredRefs[ref] = planner.DesiredRef{SourceRef: ref, TargetRef: ref, SourceHash: tip, Kind: planner.RefKindOther, Label: ref.Short()}
+		checkpoints = append(checkpoints, ref)
+	}
+	return h, checkpoints
+}
+
+// More tail refs than one pack may carry split as grouped branches do, and
+// each part still creates its refs directly.
+func TestExecuteBatchedSplitsOversizedTail(t *testing.T) {
+	t.Parallel()
+	h, checkpoints := tailHarness(t, 4)
+	h.objectsFor = func(desired map[plumbing.ReferenceName]gitproto.DesiredRef) uint32 {
+		if len(desired) > 1 {
+			return 1_000_000 // ~715 MiB at 750 B/object, over the 1 MiB budget
+		}
+		return 1
+	}
+
+	result, err := Execute(context.Background(), h.params, "empty target")
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	for _, ref := range checkpoints {
+		if !h.pushedCreate(ref) {
+			t.Errorf("%s was not created after the tail split: %v", ref, h.packPushes)
+		}
+	}
+	// Trunk plus one push per checkpoint ref: 4 split to 2+2, then to singles.
+	if len(h.packPushes) != 5 {
+		t.Errorf("PushPack called %d times, want 5", len(h.packPushes))
+	}
+	if result.Pushed != 5 {
+		t.Errorf("Pushed = %d, want 5", result.Pushed)
+	}
+}
+
+// A tail ref too big even on its own has no checkpoints to split along. It
+// goes in a pack of its own, and the rest of the tail still goes in groups.
+func TestExecuteBatchedOversizedTailRefPushesAlone(t *testing.T) {
+	t.Parallel()
+	h, checkpoints := tailHarness(t, 3)
+	big := checkpoints[1]
+	h.objectsFor = func(desired map[plumbing.ReferenceName]gitproto.DesiredRef) uint32 {
+		if _, ok := desired[big]; ok {
+			return 1_000_000
+		}
+		return 1
+	}
+
+	if _, err := Execute(context.Background(), h.params, "empty target"); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	for _, ref := range checkpoints {
+		if !h.pushedCreate(ref) {
+			t.Errorf("%s was not created: %v", ref, h.packPushes)
+		}
+	}
+	alone := slices.ContainsFunc(h.packPushes, func(cmds []gitproto.PushCommand) bool {
+		return len(cmds) == 1 && cmds[0].Name == big
+	})
+	if !alone {
+		t.Errorf("%s was not pushed in a pack of its own: %v", big, h.packPushes)
+	}
+}
+
 // A branch with a resume marker keeps its own batch, so the marker is resumed
 // from and then cleaned up rather than stranded.
 func TestExecuteBatchedBranchWithResumeMarkerRunsStandalone(t *testing.T) {

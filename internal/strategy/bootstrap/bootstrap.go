@@ -491,7 +491,6 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		}
 		planRefs = append(planRefs, p.DesiredRefs[plan.TargetRef])
 	}
-	tailDesired := convert.DesiredRefsForPlans(p.DesiredRefs, tailPlans)
 
 	var (
 		batches []plannedBatch
@@ -1189,41 +1188,45 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 	// in which another run can pick the marker up and start resuming from it.
 	resolvePendingMarkers(ctx, p, pending)
 
-	// Tail phase: tags and other-kind refs (issue #1)
+	// Tail phase: tags and other-kind refs (issue #1). They go out in groups
+	// that fit the target, as grouped branches do: a target can hold more
+	// refs of their own history, such as checkpoints, than one push carries.
 	if len(tailPlans) > 0 {
 		p.log(ctx, "bootstrap batch pushing tail refs after branch batches", "tail_count", len(tailPlans))
-		if p.OnPhase != nil {
-			p.OnPhase(tailPhaseLabel(tailPlans))
+		members := make([]plannedBatch, len(tailPlans))
+		for i, plan := range tailPlans {
+			members[i] = plannedBatch{BootstrapBatch: planner.BootstrapBatch{Plan: plan}}
 		}
 		// completedRefs, not a fresh pass over `batches`: it is the map this
 		// run maintains as what the target demonstrably holds — branch tips
 		// whose creates were confirmed, and the temp refs still anchoring the
 		// ones that were not. Re-deriving from the plans here would claim the
 		// creates the cutover deliberately withheld.
-		tailHaves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(tailPlans), p.defaultBranch())
-		cmds := convert.PlansToPushCommands(tailPlans, false)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, tailDesired, tailHaves)
-		if err != nil {
-			if errors.Is(err, git.NoErrAlreadyUpToDate) {
-				if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
-					p.progressAppliedCreates(cmds)
-					return result, fmt.Errorf("create tail refs after bootstrap: %w", err)
-				}
-			} else {
-				return result, fmt.Errorf("fetch bootstrap tail pack: %w", err)
-			}
-		} else {
-			packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
-			packReader = gitproto.CloseOnce(packReader)
-			if err := p.TargetPusher.PushPack(ctx, cmds, packReader); err != nil {
-				_ = packReader.Close()
-				p.progressAppliedCreates(cmds)
-				return result, fmt.Errorf("push bootstrap tail refs: %w", err)
-			}
-			_ = packReader.Close()
+		st := groupPushState{
+			completedRefs:   completedRefs,
+			budget:          &selfImposedBudget,
+			fromObservation: &budgetFromObservation,
+			bytesPerObject:  &calibratedBytesPerObject,
+			announced:       &p.AnnouncedTargetLimit,
+			fetchLimit:      fetchLimit,
 		}
-		for _, cmd := range cmds {
-			p.progressCreated(cmd.Name, cmd.New)
+		queue := []plannedBatch{{group: members}}
+		for len(queue) > 0 {
+			batch := queue[0]
+			queue = queue[1:]
+			if len(batch.group) == 0 {
+				// A ref too big to share a pack. It has no checkpoints to
+				// split along, so it goes in a pack of its own.
+				if err := pushTailRefs(ctx, p, []planner.BranchPlan{batch.Plan}, completedRefs); err != nil {
+					return result, err
+				}
+				continue
+			}
+			next, err := pushBranchGroups(ctx, p, batch.group, st, &result)
+			if err != nil {
+				return result, err
+			}
+			queue = append(next, queue...)
 		}
 	}
 
@@ -1323,6 +1326,42 @@ func keepMarker(ctx context.Context, p Params, marker pendingMarker, why string)
 		"doubt", marker.doubt, "reason", sanitize.Line(why))
 	p.notice(fmt.Sprintf("%s (%s) — keeping %s at %s so the next run resumes instead of re-importing",
 		why, marker.doubt, marker.tempRef, planner.ShortHash(marker.resumeHash)))
+}
+
+// pushTailRefs pushes the tail refs in plans in one pack, with no size
+// checks: the target decides.
+func pushTailRefs(ctx context.Context, p Params, plans []planner.BranchPlan, completedRefs map[plumbing.ReferenceName]plumbing.Hash) error {
+	if p.OnPhase != nil {
+		p.OnPhase(tailPhaseLabel(plans))
+	}
+	haves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(plans), p.defaultBranch())
+	cmds := convert.PlansToPushCommands(plans, false)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, convert.DesiredRefsForPlans(p.DesiredRefs, plans), haves)
+	switch {
+	case errors.Is(err, git.NoErrAlreadyUpToDate):
+		if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
+			p.progressAppliedCreates(cmds)
+			return fmt.Errorf("create tail refs after bootstrap: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("fetch bootstrap tail pack: %w", err)
+	default:
+		packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
+		packReader = gitproto.CloseOnce(packReader)
+		if err := p.TargetPusher.PushPack(ctx, cmds, packReader); err != nil {
+			_ = packReader.Close()
+			p.progressAppliedCreates(cmds)
+			return fmt.Errorf("push bootstrap tail refs: %w", err)
+		}
+		_ = packReader.Close()
+	}
+	for _, cmd := range cmds {
+		p.progressCreated(cmd.Name, cmd.New)
+		if confirmed, _ := p.createConfirmed(cmd.Name); confirmed {
+			completedRefs[cmd.Name] = cmd.New
+		}
+	}
+	return nil
 }
 
 // tailPhaseLabel returns a phase label matching what's in plans.

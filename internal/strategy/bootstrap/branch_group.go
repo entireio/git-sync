@@ -238,7 +238,11 @@ func pushBranchGroup(ctx context.Context, p Params, members []plannedBatch, st g
 		plans[i] = member.Plan
 	}
 	if p.OnPhase != nil {
-		p.OnPhase(fmt.Sprintf("pushing %d branches", len(plans)))
+		if plans[0].Kind == planner.RefKindBranch {
+			p.OnPhase(fmt.Sprintf("pushing %d branches", len(plans)))
+		} else {
+			p.OnPhase(tailPhaseLabel(plans))
+		}
 	}
 	result.PlannedBatchCount++
 	cmds := convert.PlansToPushCommands(plans, false)
