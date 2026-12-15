@@ -103,6 +103,35 @@ func PlannedHaveRefs(plans []BranchPlan) []plumbing.ReferenceName {
 	return names
 }
 
+// HaveGroups splits plans, in their order, into groups whose own haves number
+// at most budget each. A plan's own haves are the values refs holds for its
+// PlannedHaveRefs: the old value of a ref it updates, and the resume point of
+// a create that did not finish. A ref with a history of its own fetches small
+// only when its old value is offered, so a fetch for one group can offer all
+// of them within the have cap. A plan whose own haves exceed budget forms a
+// group alone. Within budget, plans are one group.
+func HaveGroups(plans []BranchPlan, refs map[plumbing.ReferenceName]plumbing.Hash, budget int) [][]BranchPlan {
+	var groups [][]BranchPlan
+	start, used := 0, 0
+	for i, plan := range plans {
+		own := 0
+		for _, name := range PlannedHaveRefs([]BranchPlan{plan}) {
+			if !refs[name].IsZero() {
+				own++
+			}
+		}
+		if used+own > budget && i > start {
+			groups = append(groups, plans[start:i:i])
+			start, used = i, 0
+		}
+		used += own
+	}
+	if start < len(plans) {
+		groups = append(groups, plans[start:])
+	}
+	return groups
+}
+
 // ChangedHaveRefs names, in name order, the desired target refs that refs
 // holds with a value other than the source's. They are the refs a fetch of
 // desired is about to change, before any plan exists.

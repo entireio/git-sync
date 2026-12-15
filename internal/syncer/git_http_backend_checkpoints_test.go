@@ -131,6 +131,19 @@ func TestRun_GitHTTPBackendSyncManyCheckpointRefs(t *testing.T) {
 			wantPushed:  1,
 			wantObjects: mainObjects,
 		},
+		{
+			name: "every checkpoint ref advances",
+			change: func() string {
+				var b strings.Builder
+				for i := range manyCheckpointRefs {
+					ref := checkpointRefName(i)
+					b.WriteString(checkpointStream(ref, 2, 1, ref+"^0", 0))
+				}
+				return b.String()
+			}(),
+			wantPushed:  manyCheckpointRefs,
+			wantObjects: manyCheckpointRefs * checkpointObjects,
+		},
 	}
 	for _, tt := range tests {
 		for _, mode := range []string{modeSync, modeReplicate} {
@@ -143,6 +156,7 @@ func TestRun_GitHTTPBackendSyncManyCheckpointRefs(t *testing.T) {
 				}
 				assertSameGitRefs(t, r.sourceBare, r.targetBare)
 
+				seeded := len(r.server.Packs("target.git"))
 				fastImport(t, r.sourceBare, tt.change)
 				// Sync updates a ref outside refs/heads/ and refs/tags/ only
 				// with a lease.
@@ -155,8 +169,12 @@ func TestRun_GitHTTPBackendSyncManyCheckpointRefs(t *testing.T) {
 				if result.Pushed != tt.wantPushed {
 					t.Errorf("pushed %d refs, want %d", result.Pushed, tt.wantPushed)
 				}
-				if got := packObjectCount(t, r.server.LastPack(t, "target.git")); got != tt.wantObjects {
-					t.Errorf("pack holds %d objects, want %d for the new commits alone", got, tt.wantObjects)
+				var got uint32
+				for _, pack := range r.server.Packs("target.git")[seeded:] {
+					got += packObjectCount(t, pack)
+				}
+				if got != tt.wantObjects {
+					t.Errorf("packs hold %d objects, want %d for the new commits alone", got, tt.wantObjects)
 				}
 			})
 		}

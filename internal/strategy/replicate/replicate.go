@@ -84,20 +84,42 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, deleteErr
 }
 
-// pushUpdates relays the source pack for the create and update plans.
+// ownHaveBudget is how many of a fetch's haves may go to the old values of
+// the refs it updates. The rest stay free for the default branch and the
+// other tips, which the creates in the same fetch build on.
+const ownHaveBudget = gitproto.MaxHaves / 2
+
+// pushUpdates relays the source pack for the create and update plans. When
+// more refs change than one fetch can offer the old values of, the plans are
+// relayed in groups, each its own fetch and push. A group that fails stops
+// the rest, and the groups before it stay on the target.
+//
+// A later group does not offer what an earlier one pushed. The push may have
+// refused some of its refs, and a have the target lacks would leave the pack
+// short of objects.
 func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan) error {
-	if len(updatePlans) == 0 {
-		return nil
+	groups := planner.HaveGroups(updatePlans, p.TargetRefs, ownHaveBudget)
+	for i, group := range groups {
+		if err := pushGroup(ctx, p, group); err != nil {
+			if len(groups) > 1 {
+				return fmt.Errorf("relay group %d of %d: %w", i+1, len(groups), err)
+			}
+			return err
+		}
 	}
-	desired := convert.DesiredRefsForPlans(p.DesiredRefs, updatePlans)
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(updatePlans), planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)))
+	return nil
+}
+
+func pushGroup(ctx context.Context, p Params, plans []planner.BranchPlan) error {
+	desired := convert.DesiredRefsForPlans(p.DesiredRefs, plans)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(plans), planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)))
 	if err != nil {
 		return fmt.Errorf("fetch source pack: %w", err)
 	}
 	packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
 	packReader = gitproto.CloseOnce(packReader)
 	defer packReader.Close()
-	if err := p.TargetPusher.PushPack(ctx, convert.PlansToPushCommands(updatePlans, false), packReader); err != nil {
+	if err := p.TargetPusher.PushPack(ctx, convert.PlansToPushCommands(plans, false), packReader); err != nil {
 		return fmt.Errorf("push target refs: %w", err)
 	}
 	return nil
