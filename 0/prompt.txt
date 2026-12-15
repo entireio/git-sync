@@ -1,0 +1,62 @@
+Work through the branches below, let's converge them into a single follow-up sha256 branch (current):
+
+
+
+<pasted_content id="4747">
+│        Repo        │                                             Branches                                             │                           State                            │
+├────────────────────┼──────────────────────────────────────────────────────────────────────────────────────────────────┼────────────────────────────────────────────────────────────┤
+│                    │ 11 branches: seed-roundtrip-check (G2), notes-width (G13), record-header-lists (G14),            │ Pushed, no change open, none on main. main has moved a lot │
+│ git-sync           │ lowercase-hex (G5), iterative-translate (G7), rewrite-messages-pattern (G8),                     │  since (the fetch and haves rework, which looks like       │
+│                    │ attestation-covers-source (G10), strict-commit-header-order (G11), refuse-sha256-source (G15),   │ ENT-4683), so expect conflicts in translated.go and        │
+│                    │ interop-tests-fail-in-ci, fuzz-convert                                                           │ syncer.go.
+</pasted_content id="4747">
+
+---
+
+go ahead
+
+---
+
+Run /git-conformance and codex review
+
+---
+
+<task-notification>
+<task-id>bb5623gmr</task-id>
+<tool-use-id>toolu_01E8w24HFm1v5KZW48oxNiHg</tool-use-id>
+<output-file>/tmp/claude-1000/-home-coder-git-entireio-git-sync/4533c046-491c-42e3-8437-df242e25d57a/tasks/bb5623gmr.output</output-file>
+<status>failed</status>
+<summary>Background command "Run codex review against main in background" failed with exit code 2</summary>
+</task-notification>
+
+---
+
+What's the problem of TestCheckTargetHas_GitHTTPBackendNotesOnlyTarget with sha256?
+
+---
+
+<task-notification>
+<task-id>b23k8609m</task-id>
+<tool-use-id>toolu_01AeLAgS54T2uuq94GunpFUr</tool-use-id>
+<output-file>/tmp/claude-1000/-home-coder-git-entireio-git-sync/4533c046-491c-42e3-8437-df242e25d57a/tasks/b23k8609m.output</output-file>
+<status>failed</status>
+<summary>Background command "Run codex exec review in background" failed with exit code 1</summary>
+</task-notification>
+
+---
+
+Fix the sha256 test on this branch.
+
+drop the case sensitive hex changes.
+
+for parsing/handling parents, what would it take to use go-git implementation instead as that is already handled correctly there?
+
+---
+
+pr title and desc
+
+---
+
+go ahead with the new commit
+
+2. Reject the commit. If the need arises, we can add support in the future.
