@@ -1,0 +1,52 @@
+{
+  "cli_version": "0.13.7-nightly.202612050615.a1966955a.0.20261207235829-a1a0aeee4a4c",
+  "checkpoint_id": "01M9WRFA0660S7R3M26P4PC91Z",
+  "session_id": "697f6b10-523b-4e9f-b82a-ed5b2f825b4b",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T11:47:46.429229142Z",
+  "branch": "haves-follow-up",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "internal/strategy/bootstrap/bootstrap.go",
+    "internal/strategy/bootstrap/branch_group_test.go",
+    "internal/syncer/git_http_backend_checkpoints_test.go",
+    "internal/syncer/syncer.go"
+  ],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "fbf4d43540c2",
+  "checkpoint_transcript_start": 1326,
+  "transcript_lines_at_start": 1326,
+  "compact_transcript_start": 203,
+  "token_usage": {
+    "input_tokens": 8,
+    "cache_creation_tokens": 2032,
+    "cache_read_tokens": 534216,
+    "output_tokens": 1523,
+    "api_call_count": 4
+  },
+  "session_token_usage": {
+    "input_tokens": 340,
+    "cache_creation_tokens": 401682,
+    "cache_read_tokens": 30134934,
+    "output_tokens": 130215,
+    "api_call_count": 168
+  },
+  "redaction": {
+    "replacements": 8,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 8,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 12
+  }
+}
