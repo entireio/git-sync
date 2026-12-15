@@ -30,6 +30,9 @@ type Params struct {
 	SourceHeadTarget plumbing.ReferenceName
 	PushPlans        []planner.BranchPlan
 	MaxPackBytes     int64
+	// MaxHaves is the cap SourceService puts on the haves of a fetch, or
+	// zero when it offers them all.
+	MaxHaves int
 }
 
 // Result holds the outcome of a replication relay.
@@ -84,21 +87,27 @@ func Execute(ctx context.Context, p Params) (Result, error) {
 	return Result{Relay: true, RelayMode: "replicate", RelayReason: "replicate-overwrite-relay"}, deleteErr
 }
 
-// ownHaveBudget is how many of a fetch's haves may go to the old values of
-// the refs it updates. The rest stay free for the default branch and the
-// other tips, which the creates in the same fetch build on.
-const ownHaveBudget = gitproto.MaxHaves / 2
-
-// pushUpdates relays the source pack for the create and update plans. When
-// more refs change than one fetch can offer the old values of, the plans are
-// relayed in groups, each its own fetch and push. A group that fails stops
-// the rest, and the groups before it stay on the target.
+// pushUpdates relays the source pack for the create and update plans, in one
+// fetch and one push unless the haves are capped.
+//
+// With a cap (Params.MaxHaves), more refs can change than one fetch can offer
+// the old values of. The plans are then relayed in groups, each its own
+// fetch and push. Half the cap goes to the old values of the refs a group
+// updates. The rest stays free for the default branch and the other tips,
+// which the creates in the same fetch build on. A group that fails stops the
+// rest, and the groups before it stay on the target.
 //
 // A later group does not offer what an earlier one pushed. The push may have
 // refused some of its refs, and a have the target lacks would leave the pack
 // short of objects.
 func pushUpdates(ctx context.Context, p Params, updatePlans []planner.BranchPlan) error {
-	groups := planner.HaveGroups(updatePlans, p.TargetRefs, ownHaveBudget)
+	if len(updatePlans) == 0 {
+		return nil
+	}
+	groups := [][]planner.BranchPlan{updatePlans}
+	if p.MaxHaves > 0 {
+		groups = planner.HaveGroups(updatePlans, p.TargetRefs, p.MaxHaves/2)
+	}
 	for i, group := range groups {
 		if err := pushGroup(ctx, p, group); err != nil {
 			if len(groups) > 1 {

@@ -200,6 +200,26 @@ type SyncPolicy struct {
 	CopyCommitHeaders      []string     `json:"copyCommitHeaders,omitempty"`
 	TranslateCommitHeaders []string     `json:"translateCommitHeaders,omitempty"`
 	Protocol               ProtocolMode `json:"protocol"`
+	// MaxHaves caps the haves each fetch offers the source. Zero, the
+	// default, offers the tip of every ref the target holds, so the source
+	// leaves out everything the target already has.
+	//
+	// On a target with thousands of refs that many haves cost the source
+	// seconds before it sends the first pack byte. A cap bounds that cost:
+	// RecommendedMaxHaves is the limit git fetch uses. The haves offered are
+	// then the old values of the refs the run changes, the default branch,
+	// main and master, and after those the other branches, tags and refs in
+	// name order, as many as fit. A replicate run that changes more refs
+	// than half the cap relays them in groups, each its own fetch and push,
+	// so a failure can leave the earlier groups on the target.
+	//
+	// The copy is correct and complete either way. With a cap the source
+	// resends objects that only a tip past the cap would have covered, such
+	// as the history of a new ref that builds on a branch outside the
+	// offered ones. The larger pack can exceed a pack size limit or a
+	// server's request limit, so a transfer that succeeds without a cap can
+	// fail with one.
+	MaxHaves int `json:"maxHaves,omitempty"`
 	// SourceAssertedEmpty and TargetAssertedEmpty are your authoritative
 	// statements that the source and target repositories hold no refs at all
 	// — from a repository-state query on each side, not from a ref listing.

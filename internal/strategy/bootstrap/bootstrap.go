@@ -2062,8 +2062,8 @@ func evenCheckpoints(chain []plumbing.Hash, numBatches int) []plumbing.Hash {
 // to genuinely-new content instead of re-sending side-branch ancestry we
 // already pushed.
 //
-// The fetch offers only the haves at the front of the list, up to
-// gitproto.MaxHaves of them.
+// When the haves are capped (gitproto.RefService.MaxHaves), the fetch offers
+// only the ones at the front of the list.
 func buildCheckpointHaves(
 	pushedCheckpoints []plumbing.Hash,
 	completedRefs map[plumbing.ReferenceName]plumbing.Hash,

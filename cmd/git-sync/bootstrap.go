@@ -76,6 +76,7 @@ func newBootstrapCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&req.Options.BootstrapFallbackMaxPackBytes, "bootstrap-fallback-max-pack-bytes", 0, "local byte ceiling for indivisible bootstrap checkpoints with no known server limit (0 disables fallback)")
 	cmd.Flags().IntVar(&req.Options.TargetMaxRefUpdates, "target-max-ref-updates", 0, "max ref-update commands per receive-pack request; 0 uses the default (env GITSYNC_MAX_REF_UPDATES_PER_PUSH or 5000). Raise for entire-server targets (up to 25000); lower for providers that reject large ref pushes")
 	cmd.Flags().StringVar(&req.Options.BootstrapStrategy, "bootstrap-strategy", "", "checkpoint chain ordering: \"first-parent\" (default) or \"topo\". Use \"topo\" for merge-heavy repos where individual first-parent steps drag in unboundedly large side branches; requires the target to allow non-fast-forward updates on the refs/gitsync/ namespace")
+	cmd.Flags().IntVar(&req.Options.MaxHaves, "max-haves", 0, "cap on the target ref tips each fetch offers the source as haves; 0 (default) offers them all. Set it (256 is what git fetch uses) when a target with thousands of refs makes the source slow to answer; the source may then resend objects the target already holds")
 	addProtocolFlag(cmd, &protocolVal)
 	cmd.Flags().BoolVarP(&req.Options.Verbose, "verbose", "v", false, "verbose logging")
 

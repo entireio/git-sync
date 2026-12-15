@@ -14,23 +14,28 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/transport"
 )
 
-// MaxHaves is the most haves a single fetch offers the source, however many
-// refs the target holds. Each have costs the source a lookup before it sends
+// RecommendedMaxHaves is the cap to give RefService.MaxHaves when a target
+// holds so many refs that offering them all slows the source down. It is the
+// limit git fetch uses. Each have costs the source a lookup before it sends
 // the first pack byte, and a have the source does not share costs it a
 // lookup for nothing.
 //
-// A caller that orders its haves by how likely the source is to share them
-// loses little to the cap.
-const MaxHaves = 256
+// A cap is a trade. The source resends whatever only the haves past the cap
+// would have covered, so the cap is off unless a caller sets it.
+const RecommendedMaxHaves = 256
 
 // LimitHaves returns the haves a fetch offers out of haves: in their order,
-// without the zero hash and without repeats, and at most MaxHaves of them.
-// It never writes to haves.
-func LimitHaves(haves []plumbing.Hash) []plumbing.Hash {
-	seen := make(map[plumbing.Hash]struct{}, min(len(haves), MaxHaves))
-	out := make([]plumbing.Hash, 0, min(len(haves), MaxHaves))
+// without the zero hash and without repeats. With maxHaves above zero it
+// returns at most that many. It never writes to haves.
+func LimitHaves(haves []plumbing.Hash, maxHaves int) []plumbing.Hash {
+	size := len(haves)
+	if maxHaves > 0 {
+		size = min(size, maxHaves)
+	}
+	seen := make(map[plumbing.Hash]struct{}, size)
+	out := make([]plumbing.Hash, 0, size)
 	for _, h := range haves {
-		if len(out) == MaxHaves {
+		if maxHaves > 0 && len(out) == maxHaves {
 			break
 		}
 		if h.IsZero() {
@@ -48,8 +53,9 @@ func LimitHaves(haves []plumbing.Hash) []plumbing.Hash {
 // v2FetchRequest is a protocol v2 fetch as git-sync sends it.
 type v2FetchRequest struct {
 	wants []plumbing.Hash
-	// haves are offered in this order, and only the first MaxHaves of them.
-	// Put first the ones the source most likely shares.
+	// haves are offered in this order. RefService.MaxHaves may already have
+	// cut the list short, so put first the ones the source most likely
+	// shares.
 	haves      []plumbing.Hash
 	filter     packp.Filter
 	includeTag bool
@@ -81,7 +87,7 @@ func fetchV2(ctx context.Context, conn Conn, caps *V2Capabilities, req v2FetchRe
 func fetchV2Response(ctx context.Context, conn Conn, caps *V2Capabilities, req v2FetchRequest) (pack io.Reader, resp io.ReadCloser, err error) {
 	body, err := encodeV2Command("fetch", caps, &packp.FetchArgs{
 		Wants:      req.wants,
-		Haves:      LimitHaves(req.haves),
+		Haves:      LimitHaves(req.haves, 0),
 		Done:       true,
 		ThinPack:   req.thin,
 		NoProgress: !req.verbose,

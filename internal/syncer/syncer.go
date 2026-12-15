@@ -47,6 +47,9 @@ const (
 
 const DefaultMaterializedMaxObjects = materialized.DefaultMaxMaterializedObjects
 
+// RecommendedMaxHaves is the cap to give Config.MaxHaves when one is wanted.
+const RecommendedMaxHaves = gitproto.RecommendedMaxHaves
+
 // Endpoint holds the connection configuration for a remote.
 type Endpoint struct {
 	URL           string
@@ -82,23 +85,26 @@ type Config struct {
 	// history with any other ref. Relay fetches leave their unchanged tips out
 	// of the haves (planner.FetchHaves); it changes nothing else.
 	IndependentHistoryRefPrefixes []string
-	IncludeTags                   bool
-	DryRun                        bool
-	Verbose                       bool
-	ShowStats                     bool
-	MeasureMemory                 bool
-	Progress                      bool
-	Mode                          string
-	ForceWithLease                bool
-	ForceBlind                    bool
-	Prune                         bool
-	BestEffort                    bool
-	MaxPackBytes                  int64
-	TargetMaxPackBytes            int64
-	TargetMaxRefUpdates           int
-	MaterializedMaxObjects        int
-	ProtocolMode                  string
-	BootstrapStrategy             string // "" | "first-parent" | "topo"
+	// MaxHaves caps the haves each fetch offers the source. Zero or less
+	// offers every target tip. See gitproto.RefService.MaxHaves.
+	MaxHaves               int
+	IncludeTags            bool
+	DryRun                 bool
+	Verbose                bool
+	ShowStats              bool
+	MeasureMemory          bool
+	Progress               bool
+	Mode                   string
+	ForceWithLease         bool
+	ForceBlind             bool
+	Prune                  bool
+	BestEffort             bool
+	MaxPackBytes           int64
+	TargetMaxPackBytes     int64
+	TargetMaxRefUpdates    int
+	MaterializedMaxObjects int
+	ProtocolMode           string
+	BootstrapStrategy      string // "" | "first-parent" | "topo"
 	// SourceAssertedEmpty is the caller's authoritative statement that the
 	// source repository holds no refs at all, obtained from something that
 	// sees the repository's real state rather than its advertisement — git
@@ -1017,6 +1023,7 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 		return nil, fmt.Errorf("list source refs: %w", err)
 	}
 	sourceService.Verbose = cfg.Verbose
+	sourceService.MaxHaves = cfg.MaxHaves
 	s.sourceService = sourceService
 	s.sourceRefMap = gitproto.RefHashMap(sourceRefs)
 
@@ -1826,6 +1833,7 @@ func (s *syncSession) executeReplicate(
 		DesiredRefs: desiredRefs, TargetRefs: haves,
 		SourceHeadTarget: s.sourceService.HeadTarget,
 		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		MaxHaves: s.sourceService.MaxHaves,
 	})
 	if repErr != nil {
 		return repResult, fmt.Errorf("replicate execute: %w", repErr)
@@ -1906,13 +1914,13 @@ func (s *syncSession) newFetchResult(
 	}
 	sort.Slice(wants, func(i, j int) bool { return wants[i].Name < wants[j].Name })
 
-	// The fetch offered only the capped haves, so report those.
+	// Report the haves the fetch offered, which a cap may have cut short.
 	return FetchResult{
 		SourceURL:      redact.URL(s.cfg.Source.URL),
 		RequestedMode:  s.cfg.ProtocolMode,
 		Protocol:       s.sourceService.Protocol,
 		Wants:          wants,
-		Haves:          gitproto.SortedUniqueHashes(gitproto.LimitHaves(haves)),
+		Haves:          gitproto.SortedUniqueHashes(gitproto.LimitHaves(haves, s.sourceService.MaxHaves)),
 		FetchedObjects: objectCount,
 		Stats:          s.stats.snapshot(),
 		Measurement:    s.measurementDone(),

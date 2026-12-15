@@ -122,9 +122,9 @@ var testV2Caps = &V2Capabilities{Caps: map[string]string{"fetch": ""}}
 
 // Every have goes in the one request with done, so a source cannot say it
 // is ready before it has seen a tip the new history builds on.
-func TestFetchV2OffersCappedHavesInOneRequest(t *testing.T) {
+func TestFetchV2OffersEveryHaveInOneRequest(t *testing.T) {
 	t.Parallel()
-	haves := testHashes(MaxHaves+40, 100)
+	haves := testHashes(RecommendedMaxHaves+40, 100)
 	conn := &uploadPackConn{t: t, respond: func(int, []string) string { return packResponse(haves[3]) }}
 
 	rc, err := fetchV2(t.Context(), conn, testV2Caps, v2FetchRequest{wants: testHashes(1, 0), haves: haves})
@@ -136,8 +136,8 @@ func TestFetchV2OffersCappedHavesInOneRequest(t *testing.T) {
 	if len(conn.requests) != 1 {
 		t.Fatalf("requests = %d, want 1", len(conn.requests))
 	}
-	if got := havesOf(conn.requests[0]); !slices.Equal(got, haves[:MaxHaves]) {
-		t.Errorf("offered %d haves, want the first %d in order", len(got), MaxHaves)
+	if got := havesOf(conn.requests[0]); !slices.Equal(got, haves) {
+		t.Errorf("offered %d haves, want all %d in order", len(got), len(haves))
 	}
 	if !containsLine(conn.requests[0], "done") {
 		t.Error("request lacks done")
@@ -147,30 +147,63 @@ func TestFetchV2OffersCappedHavesInOneRequest(t *testing.T) {
 	}
 }
 
-// A commit-graph fetch keeps the caller's have order. Sorting them, as it
+// A RefService offers every have unless MaxHaves caps them, and then the
+// first ones in the caller's order. Sorting them, as the commit-graph fetch
 // once did, would offer the lowest hashes instead of the likeliest ones.
-func TestFetchCommitParentsOffersCappedHavesInCallerOrder(t *testing.T) {
+func TestRefServiceOffersHavesUpToMaxHaves(t *testing.T) {
 	t.Parallel()
 	var pack bytes.Buffer
 	if _, err := packfile.NewEncoder(&pack, memory.NewStorage(), false).Encode(nil, 10); err != nil {
 		t.Fatalf("encode pack: %v", err)
 	}
-	conn := &uploadPackConn{t: t, respond: func(int, []string) string {
-		return pkt("packfile\n") + pkt("\x01"+pack.String()) + "0000"
-	}}
-	haves := testHashes(MaxHaves+40, 100)
+	haves := testHashes(RecommendedMaxHaves+40, 100)
 	slices.Reverse(haves)
+	desired := map[plumbing.ReferenceName]DesiredRef{"refs/heads/main": {SourceHash: testHashes(1, 0)[0]}}
 	caps := &V2Capabilities{Caps: map[string]string{"fetch": "filter"}}
-	rs := &RefService{Protocol: "v2", V2Caps: caps}
 
-	if _, err := rs.FetchCommitParents(t.Context(), conn, testHashes(1, 0), haves); err != nil {
-		t.Fatalf("FetchCommitParents: %v", err)
+	fetches := map[string]func(*RefService, Conn) error{
+		"FetchPack": func(rs *RefService, conn Conn) error {
+			rc, err := rs.FetchPack(t.Context(), conn, desired, haves)
+			if err != nil {
+				return err
+			}
+			return rc.Close()
+		},
+		"FetchToStore": func(rs *RefService, conn Conn) error {
+			return rs.FetchToStore(t.Context(), memory.NewStorage(), conn, desired, haves)
+		},
+		"FetchCommitParents": func(rs *RefService, conn Conn) error {
+			_, err := rs.FetchCommitParents(t.Context(), conn, testHashes(1, 0), haves)
+			return err
+		},
 	}
-	if len(conn.requests) != 1 {
-		t.Fatalf("requests = %d, want 1", len(conn.requests))
+	limits := []struct {
+		name     string
+		maxHaves int
+		want     []plumbing.Hash
+	}{
+		{name: "no cap", want: haves},
+		{name: "capped", maxHaves: RecommendedMaxHaves, want: haves[:RecommendedMaxHaves]},
 	}
-	if got := havesOf(conn.requests[0]); !slices.Equal(got, haves[:MaxHaves]) {
-		t.Errorf("offered %d haves, want the first %d in the caller's order", len(got), MaxHaves)
+	for fetchName, fetch := range fetches {
+		for _, tt := range limits {
+			t.Run(fetchName+"/"+tt.name, func(t *testing.T) {
+				t.Parallel()
+				conn := &uploadPackConn{t: t, respond: func(int, []string) string {
+					return pkt("packfile\n") + pkt("\x01"+pack.String()) + "0000"
+				}}
+				rs := &RefService{Protocol: "v2", V2Caps: caps, MaxHaves: tt.maxHaves}
+				if err := fetch(rs, conn); err != nil {
+					t.Fatalf("fetch: %v", err)
+				}
+				if len(conn.requests) != 1 {
+					t.Fatalf("requests = %d, want 1", len(conn.requests))
+				}
+				if got := havesOf(conn.requests[0]); !slices.Equal(got, tt.want) {
+					t.Errorf("offered %d haves, want the first %d in the caller's order", len(got), len(tt.want))
+				}
+			})
+		}
 	}
 }
 
@@ -255,22 +288,27 @@ func TestFetchV2ResponseErrors(t *testing.T) {
 func TestLimitHaves(t *testing.T) {
 	t.Parallel()
 	hs := testHashes(3, 0)
-	got := LimitHaves([]plumbing.Hash{hs[2], plumbing.ZeroHash, hs[0], hs[2], hs[1]})
+	got := LimitHaves([]plumbing.Hash{hs[2], plumbing.ZeroHash, hs[0], hs[2], hs[1]}, 0)
 	if want := []plumbing.Hash{hs[2], hs[0], hs[1]}; !slices.Equal(got, want) {
 		t.Fatalf("LimitHaves = %v, want %v", got, want)
 	}
 
-	many := testHashes(MaxHaves+10, 0)
-	if got := LimitHaves(many); !slices.Equal(got, many[:MaxHaves]) {
-		t.Fatalf("LimitHaves kept %d, want the first %d", len(got), MaxHaves)
+	many := testHashes(RecommendedMaxHaves+10, 0)
+	for _, maxHaves := range []int{0, -1} {
+		if got := LimitHaves(many, maxHaves); !slices.Equal(got, many) {
+			t.Fatalf("LimitHaves with max %d kept %d, want all %d", maxHaves, len(got), len(many))
+		}
+	}
+	if got := LimitHaves(many, RecommendedMaxHaves); !slices.Equal(got, many[:RecommendedMaxHaves]) {
+		t.Fatalf("LimitHaves kept %d, want the first %d", len(got), RecommendedMaxHaves)
 	}
 }
 
-func TestBuildV1UploadPackBodyCapsHavesInOrder(t *testing.T) {
+func TestBuildV1UploadPackBodySendsHavesInOrder(t *testing.T) {
 	t.Parallel()
 	adv := &packp.AdvRefs{}
 	desired := map[plumbing.ReferenceName]DesiredRef{"refs/heads/main": {SourceHash: testHashes(1, 0)[0]}}
-	haves := testHashes(MaxHaves+10, 100)
+	haves := testHashes(RecommendedMaxHaves+10, 100)
 	slices.Reverse(haves)
 
 	body, _, err := buildV1UploadPackBody(adv, desired, haves, false, false, false)
@@ -283,8 +321,8 @@ func TestBuildV1UploadPackBodyCapsHavesInOrder(t *testing.T) {
 			got = append(got, plumbing.NewHash(line[i+5:]))
 		}
 	}
-	if !slices.Equal(got, haves[:MaxHaves]) {
-		t.Fatalf("sent %d haves, want the first %d in order", len(got), MaxHaves)
+	if !slices.Equal(got, haves) {
+		t.Fatalf("sent %d haves, want all %d in order", len(got), len(haves))
 	}
 	if !bytes.Contains(body, []byte("done")) {
 		t.Fatal("v1 request lacks done")

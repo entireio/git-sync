@@ -428,3 +428,11 @@ For the deeper protocol-level walkthrough (smart HTTP, pkt-line, capability nego
 `bootstrap`, `sync`, `replicate`, and `plan` accept `--bootstrap-fallback-max-pack-bytes`. The default `0` disables the fallback. A positive byte count supplies a local ceiling for indivisible bootstrap checkpoints when no target limit or observed server cutoff is available. This ceiling bypasses projection and the batching margin, even when configured below the ordinary batch budget. Source limits and deadlines still apply. Exceeding this local ceiling stays retryable and does not establish a target size rejection.
 
 For example, `git-sync bootstrap --bootstrap-fallback-max-pack-bytes 1073741824 SOURCE TARGET` opts into a 1 GiB fallback. The unstable API exposes the same setting through `AdvancedOptions.BootstrapFallbackMaxPackBytes` and accepts a diagnostic logger through `Options.BootstrapLogger`.
+
+### Capping the haves
+
+By default every fetch offers the source the tip of every ref the target holds, so the source sends only what the target lacks. On a target with thousands of refs the source can spend seconds on those haves before it sends the first pack byte.
+
+`bootstrap`, `sync`, `replicate`, `plan` and `fetch` accept `--max-haves N` to offer at most `N` haves per fetch. `256` is the limit `git fetch` uses. The library exposes it as `SyncPolicy.MaxHaves`, the unstable API also as `AdvancedOptions.MaxHaves`, and both export `RecommendedMaxHaves`. The default `0` offers them all.
+
+The copy is correct and complete either way. With a cap the source resends objects that only a tip past the cap would have covered, so packs can be larger, and a replicate run that changes many refs relays them in several fetches and pushes. [protocol.md](protocol.md#haves) describes which haves a capped fetch offers.

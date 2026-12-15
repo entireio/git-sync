@@ -775,7 +775,7 @@ func TestExecuteBatchedPlansAgainstTargetPastHaveCap(t *testing.T) {
 			h.params.SourceHeadTarget = tt.sourceHead
 			h.params.TrunkTargetRef = tt.trunkRef
 			h.params.TargetRefs = map[plumbing.ReferenceName]plumbing.Hash{tt.trunkRef: h.trunkTip}
-			for i := range gitproto.MaxHaves + 44 {
+			for i := range gitproto.RecommendedMaxHaves + 44 {
 				// Each tip is a root commit of its own, with a hash below
 				// any the trunk could have.
 				h.params.TargetRefs[tt.isolated(i)] = plumbing.NewHash(fmt.Sprintf("00%038x", i+1))
@@ -788,7 +788,7 @@ func TestExecuteBatchedPlansAgainstTargetPastHaveCap(t *testing.T) {
 				t.Fatalf("unexpected source service %T", h.params.SourceService)
 			}
 			source.fetchCommitParents = func(_ context.Context, _ gitproto.Conn, wants, haves []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
-				haves = gitproto.LimitHaves(haves)
+				haves = gitproto.LimitHaves(haves, gitproto.RecommendedMaxHaves)
 				offered = append(offered, haves)
 				onTarget := reachableParents(h.parents, haves...)
 				out := map[plumbing.Hash][]plumbing.Hash{}

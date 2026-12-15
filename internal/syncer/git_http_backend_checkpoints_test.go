@@ -17,8 +17,9 @@ import (
 	"entire.io/entire/git-sync/internal/planner"
 )
 
-// manyCheckpointRefs is more checkpoint refs than a fetch offers as haves.
-const manyCheckpointRefs = gitproto.MaxHaves + 44
+// manyCheckpointRefs is more checkpoint refs than a capped fetch offers as
+// haves.
+const manyCheckpointRefs = gitproto.RecommendedMaxHaves + 44
 
 func checkpointRefName(i int) string {
 	return fmt.Sprintf("refs/entire/checkpoints/%04d", i)
@@ -62,12 +63,15 @@ func newCheckpointRepos(t *testing.T, stream string) *checkpointRepos {
 	return r
 }
 
+// config returns a run with the haves capped, which is what these tests are
+// about.
 func (r *checkpointRepos) config(mode string) Config {
 	return Config{
-		Source:  Endpoint{URL: r.server.RepoURL("source.git")},
-		Target:  Endpoint{URL: r.server.RepoURL("target.git")},
-		Mode:    mode,
-		AllRefs: true,
+		Source:   Endpoint{URL: r.server.RepoURL("source.git")},
+		Target:   Endpoint{URL: r.server.RepoURL("target.git")},
+		Mode:     mode,
+		AllRefs:  true,
+		MaxHaves: gitproto.RecommendedMaxHaves,
 	}
 }
 
@@ -93,11 +97,11 @@ func assertSameGitRefs(t *testing.T, sourceBare, targetBare string) {
 	}
 }
 
-// A target holding more checkpoint refs than a fetch offers as haves, each a
-// history of its own. A sync that changes a few refs must still send only
-// their new commits: each changed ref's old tip has to be offered, and the
-// idle checkpoint refs must not crowd out the branch the new history builds
-// on.
+// A target holding more checkpoint refs than a capped fetch offers as haves,
+// each a history of its own. A sync that changes a few refs must still send
+// only their new commits, with the cap and without it. With the cap, each
+// changed ref's old tip has to be offered, and the idle checkpoint refs must
+// not crowd out the branch the new history builds on.
 func TestRun_GitHTTPBackendSyncManyCheckpointRefs(t *testing.T) {
 	t.Parallel()
 	skipWithoutGitHTTPBackend(t)
@@ -145,12 +149,22 @@ func TestRun_GitHTTPBackendSyncManyCheckpointRefs(t *testing.T) {
 			wantObjects: manyCheckpointRefs * checkpointObjects,
 		},
 	}
+	type variant struct {
+		mode     string
+		maxHaves int
+	}
+	var variants []variant
+	for _, mode := range []string{modeSync, modeReplicate} {
+		variants = append(variants, variant{mode, 0}, variant{mode, gitproto.RecommendedMaxHaves})
+	}
 	for _, tt := range tests {
-		for _, mode := range []string{modeSync, modeReplicate} {
-			t.Run(tt.name+"/"+mode, func(t *testing.T) {
+		for _, v := range variants {
+			mode := v.mode
+			t.Run(fmt.Sprintf("%s/%s/max-haves-%d", tt.name, mode, v.maxHaves), func(t *testing.T) {
 				t.Parallel()
 				r := newCheckpointRepos(t, manyCheckpointsSourceStream(manyCheckpointRefs, 2, 0))
 				cfg := r.config(mode)
+				cfg.MaxHaves = v.maxHaves
 				if _, err := Run(context.Background(), cfg); err != nil {
 					t.Fatalf("seed: %v\n%s", err, r.server.Stderr())
 				}

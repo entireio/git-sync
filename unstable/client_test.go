@@ -268,3 +268,50 @@ func TestBootstrapFallbackAndLoggerReachBothEntryPoints(t *testing.T) {
 		t.Fatal("sync dropped fallback or logger")
 	}
 }
+
+func TestBuildConfigsCarryMaxHaves(t *testing.T) {
+	t.Parallel()
+	source := gitsync.Endpoint{URL: "https://source.example/repo.git"}
+	target := gitsync.Endpoint{URL: "https://target.example/repo.git"}
+	client := New(Options{})
+
+	syncTests := []struct {
+		name            string
+		policy, options int
+		want            int
+	}{
+		{name: "unset"},
+		{name: "policy", policy: 64, want: 64},
+		{name: "options", options: RecommendedMaxHaves, want: RecommendedMaxHaves},
+		{name: "options over policy", policy: 64, options: RecommendedMaxHaves, want: RecommendedMaxHaves},
+	}
+	for _, tt := range syncTests {
+		cfg, err := client.buildSyncConfig(context.Background(), SyncRequest{
+			Source: source, Target: target,
+			Policy:  gitsync.SyncPolicy{MaxHaves: tt.policy},
+			Options: AdvancedOptions{MaxHaves: tt.options},
+		})
+		if err != nil {
+			t.Fatalf("%s: buildSyncConfig: %v", tt.name, err)
+		}
+		if cfg.MaxHaves != tt.want {
+			t.Errorf("%s: sync MaxHaves = %d, want %d", tt.name, cfg.MaxHaves, tt.want)
+		}
+	}
+
+	options := AdvancedOptions{MaxHaves: RecommendedMaxHaves}
+	bootstrapCfg, err := client.buildBootstrapConfig(context.Background(), BootstrapRequest{Source: source, Target: target, Options: options})
+	if err != nil {
+		t.Fatalf("buildBootstrapConfig: %v", err)
+	}
+	if bootstrapCfg.MaxHaves != RecommendedMaxHaves {
+		t.Errorf("bootstrap MaxHaves = %d, want %d", bootstrapCfg.MaxHaves, RecommendedMaxHaves)
+	}
+	fetchCfg, err := client.buildFetchConfig(context.Background(), FetchRequest{Source: source, Options: options})
+	if err != nil {
+		t.Fatalf("buildFetchConfig: %v", err)
+	}
+	if fetchCfg.MaxHaves != RecommendedMaxHaves {
+		t.Errorf("fetch MaxHaves = %d, want %d", fetchCfg.MaxHaves, RecommendedMaxHaves)
+	}
+}

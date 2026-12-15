@@ -6013,31 +6013,46 @@ func branchTip(t *testing.T, repo *git.Repository, branch string) plumbing.Hash 
 	return ref.Hash()
 }
 
-// Fetch reports the haves it offered, which the cap keeps to MaxHaves
-// however many it was given.
+// Fetch reports the haves it offered: all it was given, or with a cap the
+// first MaxHaves of them.
 func TestFetch_IntegrationReportsOfferedHaves(t *testing.T) {
 	t.Parallel()
-	sourceRepo, sourceFS := newSourceRepo(t)
-	makeCommits(t, sourceRepo, sourceFS, 2)
-	sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
-	defer sourceServer.Close()
+	const given = gitproto.RecommendedMaxHaves + 45
+	tests := []struct {
+		name     string
+		maxHaves int
+		want     int
+	}{
+		{name: "no cap", want: given},
+		{name: "capped", maxHaves: gitproto.RecommendedMaxHaves, want: gitproto.RecommendedMaxHaves},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sourceRepo, sourceFS := newSourceRepo(t)
+			makeCommits(t, sourceRepo, sourceFS, 2)
+			sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+			defer sourceServer.Close()
 
-	given := make([]plumbing.Hash, gitproto.MaxHaves+45)
-	for i := range given {
-		given[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
-	}
-	result, err := Fetch(context.Background(), Config{
-		Source:       Endpoint{URL: sourceServer.RepoURL()},
-		ProtocolMode: protocolModeV2,
-		Branches:     []string{testBranch},
-	}, nil, given)
-	if err != nil {
-		t.Fatalf("fetch: %v", err)
-	}
-	if len(result.Haves) != gitproto.MaxHaves {
-		t.Fatalf("reported %d haves, want %d", len(result.Haves), gitproto.MaxHaves)
-	}
-	if got := sourceServer.Haves(serviceUploadPack, metricPack); got != gitproto.MaxHaves {
-		t.Fatalf("source received %d haves, want %d", got, gitproto.MaxHaves)
+			haves := make([]plumbing.Hash, given)
+			for i := range haves {
+				haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
+			}
+			result, err := Fetch(context.Background(), Config{
+				Source:       Endpoint{URL: sourceServer.RepoURL()},
+				ProtocolMode: protocolModeV2,
+				Branches:     []string{testBranch},
+				MaxHaves:     tt.maxHaves,
+			}, nil, haves)
+			if err != nil {
+				t.Fatalf("fetch: %v", err)
+			}
+			if len(result.Haves) != tt.want {
+				t.Fatalf("reported %d haves, want %d", len(result.Haves), tt.want)
+			}
+			if got := sourceServer.Haves(serviceUploadPack, metricPack); got != tt.want {
+				t.Fatalf("source received %d haves, want %d", got, tt.want)
+			}
+		})
 	}
 }

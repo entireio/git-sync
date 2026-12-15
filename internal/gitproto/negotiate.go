@@ -198,12 +198,13 @@ func parseCommonAcksV2(r io.Reader) (map[plumbing.Hash]struct{}, error) {
 }
 
 // wantCommitsV2 wants commits while claiming to have them, so a server that
-// holds them all sends an empty pack. It asks in batches of at most MaxHaves.
-// A fetch offers no more haves than that, and a want left out of the haves
-// would bring its whole history along.
+// holds them all sends an empty pack. It asks in batches, so no request
+// carries more haves than RecommendedMaxHaves. Every want in a batch is also
+// one of its haves, as a want left out of the haves would bring its whole
+// history along.
 func wantCommitsV2(ctx context.Context, conn Conn, caps *V2Capabilities, commits []plumbing.Hash) (map[plumbing.Hash]struct{}, error) {
 	store := memory.NewStorage(memory.WithObjectFormat(caps.ObjectFormat()))
-	for batch := range slices.Chunk(commits, MaxHaves) {
+	for batch := range slices.Chunk(commits, RecommendedMaxHaves) {
 		desired := make(map[plumbing.ReferenceName]DesiredRef, len(batch))
 		for _, h := range batch {
 			name := plumbing.ReferenceName("refs/git-sync/check/" + h.String())
