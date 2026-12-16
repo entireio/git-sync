@@ -115,7 +115,7 @@ func TestRoundTrips(t *testing.T) {
 		if !tt.object.IsZero() {
 			object = tt.object
 		}
-		got, err := roundTrips(f.store, formatcfg.SHA1, formatcfg.SHA256, tr, object)
+		got, err := newBackConverter(f.store, formatcfg.SHA1, formatcfg.SHA256, tr).roundTrips(object)
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
@@ -151,7 +151,7 @@ func TestUnverifiedSeeds(t *testing.T) {
 		{Source: f.sibling, Target: base},
 		{Source: f.nextTree, Target: baseTree},
 	}
-	got, err := unverifiedSeeds(f.store, formatcfg.SHA1, formatcfg.SHA256, tr, used)
+	got, err := unverifiedSeeds(newBackConverter(f.store, formatcfg.SHA1, formatcfg.SHA256, tr), used)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -495,5 +495,131 @@ func TestDropNonCommitSeeds(t *testing.T) {
 	}
 	if want := map[plumbing.Hash]struct{}{absent: {}}; !maps.Equal(fromTarget, want) {
 		t.Errorf("seeds from target notes: got %v, want %v", fromTarget, want)
+	}
+}
+
+func TestBackConverter_StoresNothing(t *testing.T) {
+	t.Parallel()
+	f := newTranslatedFixture(t)
+	honest := translate.New(f.store, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		formatcfg.SHA1, formatcfg.SHA256, nil)
+	base, err := honest.Translate(f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling, err := honest.Translate(f.sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	tr := translate.New(f.store, out, formatcfg.SHA1, formatcfg.SHA256,
+		map[plumbing.Hash]plumbing.Hash{f.base: base, f.sibling: sibling})
+	c := newBackConverter(f.store, formatcfg.SHA1, formatcfg.SHA256, tr)
+	for _, h := range []plumbing.Hash{f.base, f.sibling} {
+		ok, err := c.roundTrips(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Errorf("%s does not round-trip", h)
+		}
+	}
+	if n := len(out.Objects); n != 0 {
+		t.Errorf("the check stored %d objects", n)
+	}
+	byHash := func(a, b plumbing.Hash) int { return a.Compare(b.Bytes()) }
+	got := slices.SortedFunc(maps.Keys(c.ids), byHash)
+	want := []plumbing.Hash{f.baseTree, f.oldA, f.shared, f.sharedBlob}
+	slices.SortFunc(want, byHash)
+	if !slices.Equal(got, want) {
+		t.Errorf("converted %v, want the shared tree's objects once each %v", got, want)
+	}
+}
+
+func TestBackConverter_LoadErrorIsAnError(t *testing.T) {
+	t.Parallel()
+	f := newTranslatedFixture(t)
+	honest := translate.New(f.store, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		formatcfg.SHA1, formatcfg.SHA256, nil)
+	base, err := honest.Translate(f.base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := errors.New("disk on fire")
+	store := failingLoadStore{Storage: f.store, fail: f.oldA, err: broken}
+	tr := translate.New(store, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)),
+		formatcfg.SHA1, formatcfg.SHA256, map[plumbing.Hash]plumbing.Hash{f.base: base})
+
+	_, err = newBackConverter(store, formatcfg.SHA1, formatcfg.SHA256, tr).roundTrips(f.base)
+	if !errors.Is(err, broken) {
+		t.Fatalf("got %v, want the load error", err)
+	}
+}
+
+type failingLoadStore struct {
+	*memory.Storage
+
+	fail plumbing.Hash
+	err  error
+}
+
+func (s failingLoadStore) EncodedObject(typ plumbing.ObjectType, h plumbing.Hash) (plumbing.EncodedObject, error) {
+	if h == s.fail {
+		return nil, s.err
+	}
+	return s.Storage.EncodedObject(typ, h)
+}
+
+func TestDropTargetNoteSeeds(t *testing.T) {
+	t.Parallel()
+	h := func(c string, n int) plumbing.Hash { return plumbing.NewHash(strings.Repeat(c, n)) }
+	forged, kept := h("a", 64), h("b", 64)
+	seed := map[plumbing.Hash]plumbing.Hash{forged: h("1", 40), kept: h("2", 40)}
+	fromTarget := map[plumbing.Hash]struct{}{forged: {}, kept: {}}
+	entries := []translate.NoteEntry{
+		{Object: h("1", 40), Blob: h("3", 40)},
+		{Object: h("2", 40), Blob: h("4", 40)},
+	}
+
+	got := dropTargetNoteSeeds([]plumbing.Hash{forged}, seed, fromTarget, entries)
+
+	if want := []translate.NoteEntry{{Object: h("2", 40), Blob: h("4", 40)}}; !slices.Equal(got, want) {
+		t.Errorf("entries: got %v, want %v", got, want)
+	}
+	if want := map[plumbing.Hash]plumbing.Hash{kept: h("2", 40)}; !maps.Equal(seed, want) {
+		t.Errorf("seed: got %v, want %v", seed, want)
+	}
+	if want := map[plumbing.Hash]struct{}{kept: {}}; !maps.Equal(fromTarget, want) {
+		t.Errorf("fromTarget: got %v, want %v", fromTarget, want)
+	}
+}
+
+func TestPlannedTips(t *testing.T) {
+	t.Parallel()
+	h := func(c string) plumbing.Hash { return plumbing.NewHash(strings.Repeat(c, 40)) }
+	s := &syncSession{target: &targetSession{refMap: map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main":    h("1"),
+		"refs/heads/current": h("2"),
+		"refs/heads/other":   h("3"),
+		"refs/tags/v1":       h("4"),
+	}}}
+	desired := map[plumbing.ReferenceName]planner.DesiredRef{
+		"refs/heads/main":    {TargetRef: "refs/heads/main", Kind: planner.RefKindBranch},
+		"refs/heads/current": {TargetRef: "refs/heads/current", Kind: planner.RefKindBranch},
+		"refs/heads/new":     {TargetRef: "refs/heads/new", Kind: planner.RefKindBranch},
+		"refs/tags/v1":       {TargetRef: "refs/tags/v1", Kind: planner.RefKindTag},
+	}
+	translated := map[plumbing.ReferenceName]plumbing.Hash{
+		"refs/heads/main":    h("5"),
+		"refs/heads/current": h("2"),
+		"refs/heads/new":     h("6"),
+		"refs/tags/v1":       h("7"),
+	}
+
+	got := s.plannedTips(desired, translated)
+
+	if want := map[plumbing.Hash]struct{}{h("1"): {}}; !maps.Equal(got, want) {
+		t.Errorf("got %v, want only the main tip", got)
 	}
 }

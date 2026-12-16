@@ -209,10 +209,7 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 			return Result{}, err
 		}
 		if len(retranslate) > 0 {
-			for _, h := range retranslate {
-				delete(seed, h)
-				delete(fromTargetNotes, h)
-			}
+			targetNoteEntries = dropTargetNoteSeeds(retranslate, seed, fromTargetNotes, targetNoteEntries)
 			continue
 		}
 		result = Result{
@@ -238,10 +235,7 @@ func (s *syncSession) runTranslatedSync(ctx context.Context) (Result, error) {
 		if len(lost) == 0 {
 			break
 		}
-		for _, h := range lost {
-			delete(seed, h)
-			delete(fromTargetNotes, h)
-		}
+		targetNoteEntries = dropTargetNoteSeeds(lost, seed, fromTargetNotes, targetNoteEntries)
 	}
 
 	if !s.cfg.DryRun && (len(pushPlans) > 0 || len(newCommits) > 0) {
@@ -283,7 +277,7 @@ type translatedRefs struct {
 	// is left out unless RetranslateTags is set.
 	translated map[plumbing.ReferenceName]plumbing.Hash
 	// reverse maps each SHA1 commit the translation produced, and each
-	// target ref tip a checked seed names, to its SHA256 source.
+	// planned target tip a checked seed names, to its SHA256 source.
 	reverse map[plumbing.Hash]plumbing.Hash
 	plans   []BranchPlan
 }
@@ -318,7 +312,7 @@ func (s *syncSession) translateRefs(
 	// commit of that tip, which decides between an update and a block. So
 	// those seeds are checked too, even when the translation did not use
 	// them.
-	tips, err := tipSeeds(sourceStore, seed, s.target.refMap)
+	tips, err := tipSeeds(sourceStore, seed, s.plannedTips(desiredRefs, translated))
 	if err != nil {
 		return translatedRefs{}, nil, err
 	}
@@ -350,19 +344,31 @@ func (s *syncSession) translateRefs(
 	return translatedRefs{tr: tr, out: out, translated: translated, reverse: reverse, plans: plans}, nil, nil
 }
 
-// tipSeeds returns the seeds that name the tip of a target ref, sorted by
-// source. A seed whose source object the fetch did not bring is left out.
-// It cannot be checked, and a commit outside the source's history cannot
-// make an update of the tip a fast-forward.
+// plannedTips returns the target tips planTranslatedRef looks up in its
+// reverse map: those of the desired branches whose translation differs from
+// the target's tip. Tags never get that far, and the target's other refs
+// are not planned at all.
+func (s *syncSession) plannedTips(desiredRefs map[plumbing.ReferenceName]planner.DesiredRef, translated map[plumbing.ReferenceName]plumbing.Hash) map[plumbing.Hash]struct{} {
+	tips := make(map[plumbing.Hash]struct{})
+	for name, want := range desiredRefs {
+		tip := s.target.refMap[want.TargetRef]
+		if want.Kind == planner.RefKindTag || tip.IsZero() || tip == translated[name] {
+			continue
+		}
+		tips[tip] = struct{}{}
+	}
+	return tips
+}
+
+// tipSeeds returns the seeds that name one of tips, sorted by source. A
+// seed whose source object the fetch did not bring is left out. It cannot
+// be checked, and a commit outside the source's history cannot make an
+// update of the tip a fast-forward.
 func tipSeeds(
 	store storer.EncodedObjectStorer,
 	seed map[plumbing.Hash]plumbing.Hash,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	tips map[plumbing.Hash]struct{},
 ) ([]translate.Pair, error) {
-	tips := make(map[plumbing.Hash]struct{}, len(targetRefs))
-	for _, h := range targetRefs {
-		tips[h] = struct{}{}
-	}
 	var out []translate.Pair
 	for sha256, sha1 := range seed {
 		if _, ok := tips[sha1]; !ok {
@@ -551,9 +557,7 @@ func (s *syncSession) pushTranslated(
 		wants = append(wants, p.SourceHash)
 		cmds = append(cmds, gitproto.PushCommand{Name: p.TargetRef, Old: p.TargetHash, New: translated[p.TargetRef]})
 	}
-	treeOnTarget := func(c plumbing.Hash) (bool, error) {
-		return roundTrips(sourceStore, formatcfg.SHA256, formatcfg.SHA1, tr, c)
-	}
+	treeOnTarget := newBackConverter(sourceStore, formatcfg.SHA256, formatcfg.SHA1, tr).roundTrips
 	sourceObjects, err := objectsMissingFromTarget(sourceStore, formatcfg.SHA256, wants, onTarget, treeOnTarget)
 	if err != nil {
 		return fmt.Errorf("compute objects to push: %w", err)
@@ -695,7 +699,7 @@ func (s *syncSession) checkSeeds(sourceStore storer.EncodedObjectStorer, tr *tra
 			return !fromTarget
 		})
 	}
-	unverified, err := unverifiedSeeds(sourceStore, formatcfg.SHA256, formatcfg.SHA1, tr, seeds)
+	unverified, err := unverifiedSeeds(newBackConverter(sourceStore, formatcfg.SHA256, formatcfg.SHA1, tr), seeds)
 	if err != nil {
 		return nil, err
 	}
@@ -714,10 +718,10 @@ func (s *syncSession) checkSeeds(sourceStore storer.EncodedObjectStorer, tr *tra
 
 // unverifiedSeeds returns the seeds whose source object does not convert to
 // the target object the seed names.
-func unverifiedSeeds(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator, seeds []translate.Pair) ([]translate.Pair, error) {
+func unverifiedSeeds(c *backConverter, seeds []translate.Pair) ([]translate.Pair, error) {
 	var out []translate.Pair
 	for _, p := range seeds {
-		ok, err := roundTrips(store, from, to, tr, p.Source)
+		ok, err := c.roundTrips(p.Source)
 		if err != nil {
 			return nil, err
 		}
@@ -728,48 +732,179 @@ func unverifiedSeeds(store storer.EncodedObjectStorer, from, to formatcfg.Object
 	return out, nil
 }
 
+// backConverter computes the id source objects convert back to without
+// storing the converted objects. An object the translator knows, seeded or
+// translated, maps to that translation. Any other is converted once and its
+// id remembered, so a tree several seeds share is hashed once.
+type backConverter struct {
+	store    storer.EncodedObjectStorer
+	from, to formatcfg.ObjectFormat
+	tr       *translate.Translator
+	ids      map[plumbing.Hash]plumbing.Hash
+}
+
+func newBackConverter(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator) *backConverter {
+	return &backConverter{store: store, from: from, to: to, tr: tr, ids: make(map[plumbing.Hash]plumbing.Hash)}
+}
+
 // roundTrips reports whether source object h converts back to the
-// translation tr holds for it, a seeded one included. A commit that does
-// embeds the translation of its tree, so a target holding the commit holds
-// that tree. One converted by a convert-sha256 release that re-encoded
-// trees, or with --rewrite-messages, may not. An object that cannot be
-// converted, such as one with an unknown gitlink, counts as not round-tripping.
-// So does one the source does not hold, such as the submodule commit a
-// gitlink names.
-func roundTrips(store storer.EncodedObjectStorer, from, to formatcfg.ObjectFormat, tr *translate.Translator, h plumbing.Hash) (bool, error) {
-	want, ok := tr.Lookup(h)
+// translation the translator holds for it, a seeded one included. A commit
+// that does embeds the translation of its tree, so a target holding the
+// commit holds that tree. One converted by a convert-sha256 release that
+// re-encoded trees, or with --rewrite-messages, may not.
+//
+// An object that cannot be converted, such as one with an unknown gitlink,
+// counts as not round-tripping. So does one the source does not hold, such
+// as the submodule commit a gitlink names. Failing to read an object the
+// source holds is an error, since it says nothing about the notes.
+func (c *backConverter) roundTrips(h plumbing.Hash) (bool, error) {
+	want, ok := c.tr.Lookup(h)
 	if !ok {
 		return false, nil
 	}
-	obj, err := store.EncodedObject(plumbing.AnyObject, h)
+	err := c.store.HasEncodedObject(h)
 	if errors.Is(err, plumbing.ErrObjectNotFound) {
 		return false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("load object %s: %w", h, err)
+		return false, fmt.Errorf("look up %s: %w", h, err)
+	}
+	got, err := c.convert(h)
+	var refused *translate.ObjectError
+	if errors.As(err, &refused) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return got == want, nil
+}
+
+// convert returns the id h converts back to. It converts h even when its
+// translation is known, so that the caller can compare the two.
+func (c *backConverter) convert(h plumbing.Hash) (plumbing.Hash, error) {
+	id, missing, err := c.convertOne(h)
+	if err != nil || len(missing) == 0 {
+		return id, err
+	}
+	for _, m := range missing {
+		if err := c.fill(m); err != nil {
+			return plumbing.ZeroHash, err
+		}
+	}
+	id, _, err = c.convertOne(h)
+	return id, err
+}
+
+// fill records the id h converts back to, and that of every object it
+// references, unless already known. Like Translator.Translate, it walks in
+// post order with an explicit stack, so a long history cannot exhaust the
+// Go stack.
+func (c *backConverter) fill(h plumbing.Hash) error {
+	stack := []plumbing.Hash{h}
+	waiting := make(map[plumbing.Hash]struct{})
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		if _, ok := c.lookup(cur); ok {
+			stack = stack[:len(stack)-1]
+			delete(waiting, cur)
+			continue
+		}
+		id, missing, err := c.convertOne(cur)
+		if err != nil {
+			return err
+		}
+		if len(missing) == 0 {
+			c.ids[cur] = id
+			stack = stack[:len(stack)-1]
+			delete(waiting, cur)
+			continue
+		}
+		waiting[cur] = struct{}{}
+		for i := len(missing) - 1; i >= 0; i-- {
+			if _, ok := waiting[missing[i]]; ok {
+				return fmt.Errorf("reference cycle at %s", missing[i])
+			}
+			stack = append(stack, missing[i])
+		}
+	}
+	return nil
+}
+
+func (c *backConverter) lookup(h plumbing.Hash) (plumbing.Hash, bool) {
+	if out, ok := c.tr.Lookup(h); ok {
+		return out, true
+	}
+	out, ok := c.ids[h]
+	return out, ok
+}
+
+// convertOne returns the id h converts back to when every object it
+// references has a known id. Otherwise it returns the references still to
+// convert, in the order h names them. A conversion refusal is a
+// translate.ObjectError. Failing to read an object is not.
+func (c *backConverter) convertOne(h plumbing.Hash) (plumbing.Hash, []plumbing.Hash, error) {
+	obj, err := c.store.EncodedObject(plumbing.AnyObject, h)
+	if err != nil {
+		return plumbing.ZeroHash, nil, fmt.Errorf("load object %s: %w", h, err)
+	}
+	if obj.Type() == plumbing.BlobObject {
+		id, err := hashBlob(c.to, obj)
+		return id, nil, err
 	}
 	raw, err := readEncoded(obj)
 	if err != nil {
-		return false, fmt.Errorf("read %s %s: %w", obj.Type(), h, err)
+		return plumbing.ZeroHash, nil, fmt.Errorf("read %s %s: %w", obj.Type(), h, err)
 	}
-	// Lookup first, so the parents' seeds are not reported as used.
-	content, err := translate.ConvertObject(obj.Type(), raw, from, to, tr.Headers, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
-		if out, ok := tr.Lookup(oid); ok {
+	var missing []plumbing.Hash
+	var loadErr error
+	// Lookup and not Translate, so the parents' seeds are not reported as used.
+	content, err := translate.ConvertObject(obj.Type(), raw, c.from, c.to, c.tr.Headers, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+		if out, ok := c.lookup(oid); ok {
 			return out, nil
 		}
 		if gitlink {
 			return plumbing.ZeroHash, translate.ErrGitlink
 		}
-		return tr.Translate(oid)
+		if err := c.store.HasEncodedObject(oid); err != nil {
+			loadErr = fmt.Errorf("look up %s, which %s %s references: %w", oid, obj.Type(), h, err)
+			return plumbing.ZeroHash, loadErr
+		}
+		missing = append(missing, oid)
+		return plumbing.ZeroHash, nil
 	})
+	if loadErr != nil {
+		return plumbing.ZeroHash, nil, loadErr
+	}
 	if err != nil {
-		return false, nil //nolint:nilerr // an object that does not convert does not round-trip
+		return plumbing.ZeroHash, nil, translate.NewObjectError(obj.Type(), h, err) //nolint:wrapcheck // ObjectError names the object that failed.
 	}
-	hasher := plumbing.NewHasher(to, obj.Type(), int64(len(content)))
+	if len(missing) > 0 {
+		return plumbing.ZeroHash, missing, nil
+	}
+	hasher := plumbing.NewHasher(c.to, obj.Type(), int64(len(content)))
 	if _, err := hasher.Write(content); err != nil {
-		return false, fmt.Errorf("hash %s %s: %w", obj.Type(), h, err)
+		return plumbing.ZeroHash, nil, fmt.Errorf("hash %s %s: %w", obj.Type(), h, err)
 	}
-	return hasher.Sum() == want, nil
+	return hasher.Sum(), nil, nil
+}
+
+// hashBlob streams a blob through a hasher for format. Blob content is the
+// same in both formats and may be large.
+func hashBlob(format formatcfg.ObjectFormat, obj plumbing.EncodedObject) (plumbing.Hash, error) {
+	r, err := obj.Reader()
+	if err != nil {
+		return plumbing.ZeroHash, fmt.Errorf("open blob %s: %w", obj.Hash(), err)
+	}
+	hasher := plumbing.NewHasher(format, plumbing.BlobObject, obj.Size())
+	_, err = io.Copy(hasher, r)
+	if cerr := r.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return plumbing.ZeroHash, fmt.Errorf("hash blob %s: %w", obj.Hash(), err)
+	}
+	return hasher.Sum(), nil
 }
 
 func objectChildren(store storer.EncodedObjectStorer, format formatcfg.ObjectFormat, h plumbing.Hash) ([]plumbing.Hash, error) {
@@ -921,6 +1056,24 @@ func addTargetNoteSeeds(seed, synced map[plumbing.Hash]plumbing.Hash) map[plumbi
 		fromTarget[sha256] = struct{}{}
 	}
 	return fromTarget
+}
+
+// dropTargetNoteSeeds removes the seeds in drop, which only the target's
+// notes record, from seed and fromTargetNotes. It returns entries without
+// their notes. The notes are keyed by the SHA1 commit, so a dropped note
+// left in entries would sit beside the note of the commit translated again,
+// and the push would write both.
+func dropTargetNoteSeeds(drop []plumbing.Hash, seed map[plumbing.Hash]plumbing.Hash, fromTargetNotes map[plumbing.Hash]struct{}, entries []translate.NoteEntry) []translate.NoteEntry {
+	dropped := make(map[plumbing.Hash]struct{}, len(drop))
+	for _, h := range drop {
+		dropped[seed[h]] = struct{}{}
+		delete(seed, h)
+		delete(fromTargetNotes, h)
+	}
+	return slices.DeleteFunc(entries, func(e translate.NoteEntry) bool {
+		_, ok := dropped[e.Object]
+		return ok
+	})
 }
 
 // dropNonCommitSeeds removes from seed, and from fromTarget, the seeds whose

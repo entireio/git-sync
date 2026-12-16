@@ -195,9 +195,9 @@ type SyncPolicy struct {
 	// records must convert back to the SHA1 commit its note names before
 	// new commits are built on it or a ref is taken as up to date, or the
 	// sync fails. Commits converted by convert-sha256 before v0.11.0, or
-	// with --rewrite-messages, do not convert back. TrustOriginNotes builds on their notes unchecked, so
-	// anyone who can write that notes ref picks the SHA1 parents of the
-	// commits synced.
+	// with --rewrite-messages, do not convert back. TrustOriginNotes
+	// builds on their notes unchecked, so anyone who can write that notes
+	// ref picks the SHA1 parents of the commits synced.
 	TrustOriginNotes bool `json:"trustOriginNotes,omitempty"`
 	// CopyCommitHeaders and TranslateCommitHeaders apply to a sync that
 	// translates a SHA256 source into a SHA1 target. They name commit
