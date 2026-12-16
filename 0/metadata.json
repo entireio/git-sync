@@ -1,0 +1,84 @@
+{
+  "cli_version": "0.13.7-nightly.202612050615.a1966955a.0.20261207235829-a1a0aeee4a4c",
+  "checkpoint_id": "01M9ZE4QZ98WJAHS0G23H637F8",
+  "session_id": "c4130413-91df-4052-a2ab-d79ff20b562a",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-16T12:44:59.354218191Z",
+  "branch": "sha256-follow-ups",
+  "checkpoints_count": 2,
+  "save_step_count": 2,
+  "files_touched": [
+    "internal/syncer/translated.go",
+    "internal/syncer/translated_test.go",
+    "types.go"
+  ],
+  "agent": "Claude Code",
+  "model": "claude-opus-5-5",
+  "turn_id": "f1ab1edd50fb",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 78,
+    "cache_creation_tokens": 116991,
+    "cache_read_tokens": 3812097,
+    "output_tokens": 26516,
+    "api_call_count": 38
+  },
+  "session_token_usage": {
+    "input_tokens": 78,
+    "cache_creation_tokens": 116991,
+    "cache_read_tokens": 3812097,
+    "output_tokens": 26516,
+    "api_call_count": 38
+  },
+  "redaction": {
+    "replacements": 0,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "skill_events_version": 1,
+  "skill_events": [
+    {
+      "id": "claude-skill-toolu_01PsqDDxdTHV8FQj4yR8KqUc",
+      "event_type": "tool_invocation",
+      "skill": {
+        "name": "entire:address-findings"
+      },
+      "source": {
+        "agent": "claude-code",
+        "signal": "skill_tool_use",
+        "confidence": "explicit"
+      },
+      "turn_id": "f1ab1edd50fb",
+      "transcript_anchor": {
+        "unit": "line",
+        "start": 39,
+        "end": 40,
+        "entry_ids": [
+          "16e3a29e-8bbf-4283-914e-f9b551f02c98"
+        ],
+        "tool_use_id": "toolu_01PsqDDxdTHV8FQj4yR8KqUc"
+      },
+      "native": {
+        "tool_name": "Skill",
+        "tool_use_id": "toolu_01PsqDDxdTHV8FQj4yR8KqUc"
+      },
+      "collapse": {
+        "target": "tool_pair",
+        "label": "Skill: entire:address-findings",
+        "default_collapsed": true
+      }
+    }
+  ],
+  "session_metrics": {
+    "turn_count": 2
+  }
+}

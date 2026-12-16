@@ -1,0 +1,10 @@
+Review the Trail findings as well as:
+5. Nit: one line of the TrustOriginNotes comment in types.go:198 is much longer than the lines around it.
+
+---
+
+commit the changes
+
+---
+
+go ahead
