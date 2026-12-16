@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	gitsync "entire.io/entire/git-sync"
+	"entire.io/entire/git-sync/internal/syncertest"
 )
 
 // TestBackSync_LegacyNormalizedTree syncs back from a SHA256 repository
@@ -18,13 +19,15 @@ import (
 // 040000, so the converted base commit's tree does not convert back to the
 // original SHA1 tree. A post-cutover commit that reuses that tree needs its
 // SHA1 translation pushed even though the target holds the base commit.
+// The base commit does not convert back to the commit its note names, so
+// the sync runs with TrustOriginNotes.
 func TestBackSync_LegacyNormalizedTree(t *testing.T) {
 	if os.Getenv(gitHTTPBackendEnv) == "" {
 		t.Skipf("set %s=1 to run the SHA256 to SHA1 back-sync end-to-end test", gitHTTPBackendEnv)
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	const token = "back-sync-token"
@@ -70,7 +73,7 @@ func TestBackSync_LegacyNormalizedTree(t *testing.T) {
 		Source: gitsync.Endpoint{URL: srv.URL + "/canonical.git"},
 		Target: gitsync.Endpoint{URL: srv.URL + "/origin.git"},
 		Scope:  gitsync.RefScope{Branches: []string{"main"}},
-		Policy: gitsync.SyncPolicy{Protocol: gitsync.ProtocolAuto},
+		Policy: gitsync.SyncPolicy{Protocol: gitsync.ProtocolAuto, TrustOriginNotes: true},
 	})
 	if err != nil {
 		t.Fatalf("back-sync: %v", err)

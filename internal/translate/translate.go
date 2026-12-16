@@ -207,44 +207,111 @@ func (t *Translator) SeedsUsed() []Pair {
 
 // Translate translates h and everything it references, returning the hash of
 // the translated object in dst.
+//
+// It walks the references in post order with an explicit stack and not by
+// recursion. Recursion takes stack frames for each parent, so a linear
+// history of a few hundred thousand commits could exhaust the Go stack.
 func (t *Translator) Translate(h plumbing.Hash) (plumbing.Hash, error) {
 	if out, ok := t.known[h]; ok {
-		if _, seeded := t.seed[h]; seeded {
-			if _, seen := t.usedSeed[h]; !seen {
-				t.usedSeed[h] = struct{}{}
-				t.seedsUsed = append(t.seedsUsed, Pair{Source: h, Target: out})
-			}
-		}
+		t.noteSeedUse(h, out)
 		return out, nil
 	}
+	stack := []plumbing.Hash{h}
+	// waiting holds the objects on the stack whose references are being
+	// translated. One of them referenced again is a cycle, which would
+	// otherwise grow the stack without end.
+	waiting := make(map[plumbing.Hash]struct{})
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		if _, ok := t.known[cur]; ok {
+			stack = stack[:len(stack)-1]
+			delete(waiting, cur)
+			continue
+		}
+		missing, err := t.translateOne(cur)
+		if err != nil {
+			return plumbing.ZeroHash, err
+		}
+		if len(missing) == 0 {
+			stack = stack[:len(stack)-1]
+			delete(waiting, cur)
+			continue
+		}
+		waiting[cur] = struct{}{}
+		for i := len(missing) - 1; i >= 0; i-- {
+			if _, ok := waiting[missing[i]]; ok {
+				return plumbing.ZeroHash, fmt.Errorf("reference cycle at %s", missing[i])
+			}
+			stack = append(stack, missing[i])
+		}
+	}
+	return t.known[h], nil
+}
+
+// translateOne translates h when every object it references is already
+// translated. Otherwise it writes nothing and returns the references still
+// to translate, in the order the object names them.
+func (t *Translator) translateOne(h plumbing.Hash) ([]plumbing.Hash, error) {
 	obj, err := t.src.EncodedObject(plumbing.AnyObject, h)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("load %s: %w", h, err)
+		return nil, fmt.Errorf("load %s: %w", h, err)
 	}
 	raw, err := readAll(obj)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("read %s: %w", h, err)
+		return nil, fmt.Errorf("read %s: %w", h, err)
 	}
-	content, err := ConvertObject(obj.Type(), raw, t.from, t.to, t.Headers, t.mapOID)
+	var missing []plumbing.Hash
+	content, err := ConvertObject(obj.Type(), raw, t.from, t.to, t.Headers, func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+		if gitlink {
+			return t.mapGitlink(oid)
+		}
+		if out, ok := t.known[oid]; ok {
+			t.noteSeedUse(oid, out)
+			return out, nil
+		}
+		// A missing object fails here, so the error names the object
+		// that references it.
+		if err := t.src.HasEncodedObject(oid); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("load %s: %w", oid, err)
+		}
+		missing = append(missing, oid)
+		return plumbing.ZeroHash, nil
+	})
 	if err != nil {
-		return plumbing.ZeroHash, NewObjectError(obj.Type(), h, err)
+		return nil, NewObjectError(obj.Type(), h, err)
+	}
+	if len(missing) > 0 {
+		return missing, nil
 	}
 	out, err := writeObject(t.dst, obj.Type(), content)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store translation of %s: %w", h, err)
+		return nil, fmt.Errorf("store translation of %s: %w", h, err)
 	}
 	t.known[h] = out
 	if obj.Type() == plumbing.CommitObject {
 		t.commits = append(t.commits, Pair{Source: h, Target: out})
 	}
-	return out, nil
+	return nil, nil
 }
 
-func (t *Translator) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
-	if !gitlink {
-		return t.Translate(oid)
+// noteSeedUse records that a translated object references h, whose
+// translation is out, when h is seeded.
+func (t *Translator) noteSeedUse(h, out plumbing.Hash) {
+	if _, seeded := t.seed[h]; !seeded {
+		return
 	}
+	if _, seen := t.usedSeed[h]; seen {
+		return
+	}
+	t.usedSeed[h] = struct{}{}
+	t.seedsUsed = append(t.seedsUsed, Pair{Source: h, Target: out})
+}
+
+// mapGitlink maps a gitlink only through a known translation. A seeded one
+// is recorded as used, so it is checked like any other seed.
+func (t *Translator) mapGitlink(oid plumbing.Hash) (plumbing.Hash, error) {
 	if out, ok := t.known[oid]; ok {
+		t.noteSeedUse(oid, out)
 		return out, nil
 	}
 	return plumbing.ZeroHash, fmt.Errorf("%s: %w", oid, ErrGitlink)
@@ -283,7 +350,9 @@ func ConvertTree(raw []byte, from, _ formatcfg.ObjectFormat, mapOID MapFunc) ([]
 		if !ok {
 			return nil, errors.New("failed to decode tree entry")
 		}
-		mapped, err := mapOID(oid, mode == 0o160000)
+		// The type bits alone mark a gitlink. git reads 160644 as a
+		// gitlink too, and fsck reports it as badFilemode.
+		mapped, err := mapOID(oid, mode&0o170000 == 0o160000)
 		if err != nil {
 			return nil, mapError(err, "failed to map tree entry for %s", oid)
 		}
@@ -325,6 +394,13 @@ func decodeTreeEntry(p []byte, hashSize int) (uint32, int, error) {
 func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, headers Headers, mapOID MapFunc) ([]byte, error) {
 	out := make([]byte, 0, len(raw)+len(raw)/8)
 	hexSize := from.HexSize()
+	// git fsck requires one tree line first and parent lines right after
+	// it (missingTree, missingAuthor, missingCommitter). Converting an
+	// object that breaks this order is refused.
+	if !bytes.HasPrefix(raw, []byte("tree ")) {
+		return nil, errors.New("bad tree in commit: the first header must be tree")
+	}
+	pastParents := false
 	p := raw
 	for len(p) > 0 && p[0] != '\n' {
 		eol := bytes.IndexByte(p, '\n')
@@ -332,6 +408,15 @@ func ConvertCommit(raw []byte, from, to formatcfg.ObjectFormat, headers Headers,
 			return nil, errors.New("bad line in commit")
 		}
 		line := p[:eol]
+		isTree := bytes.HasPrefix(line, []byte("tree "))
+		isParent := bytes.HasPrefix(line, []byte("parent "))
+		switch {
+		case isTree && len(out) > 0:
+			return nil, errors.New("bad tree in commit: more than one tree line")
+		case isParent && pastParents:
+			return nil, errors.New("bad parent in commit: parent after a header other than tree or parent")
+		}
+		pastParents = pastParents || (!isTree && !isParent)
 		switch {
 		case len(line) > 5 && bytes.HasPrefix(line, []byte("tree ")):
 			mapped, err := mapHexLine(line, "tree ", hexSize, mapOID)

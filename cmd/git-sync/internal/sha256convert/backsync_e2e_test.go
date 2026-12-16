@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	gitsync "entire.io/entire/git-sync"
+	"entire.io/entire/git-sync/internal/syncertest"
 )
 
 // TestBackSync_SHA256ToReadOnlySHA1 describes the end state of a SHA1 to
@@ -32,10 +33,10 @@ func TestBackSync_SHA256ToReadOnlySHA1(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 	if _, err := exec.LookPath("ssh-keygen"); err != nil {
-		t.Skipf("ssh-keygen not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "ssh-keygen not available: %v", err)
 	}
 
 	const syncToken = "back-sync-token"

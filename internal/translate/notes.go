@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 )
@@ -27,7 +28,11 @@ type NoteEntry struct {
 // tip is the commit the notes ref points at, or the tree, which git also
 // accepts. Both flat trees and fanout trees (annotated hashes split across
 // nested directories) are read.
-func ReadHashNotes(store storer.EncodedObjectStorer, tip plumbing.Hash) (map[plumbing.Hash]plumbing.Hash, []NoteEntry, error) {
+//
+// keyFormat is the format of the annotated objects and valueFormat that of
+// the noted hashes. A path that is not a keyFormat hash is not a note, as
+// for git notes. A note whose value is not a valueFormat hash is an error.
+func ReadHashNotes(store storer.EncodedObjectStorer, tip plumbing.Hash, keyFormat, valueFormat formatcfg.ObjectFormat) (map[plumbing.Hash]plumbing.Hash, []NoteEntry, error) {
 	obj, err := store.EncodedObject(plumbing.AnyObject, tip)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load notes %s: %w", tip, err)
@@ -48,13 +53,13 @@ func ReadHashNotes(store storer.EncodedObjectStorer, tip plumbing.Hash) (map[plu
 	}
 	values := make(map[plumbing.Hash]plumbing.Hash)
 	var entries []NoteEntry
-	if err := readNotesTree(store, tree, "", values, &entries); err != nil {
+	if err := readNotesTree(store, tree, "", keyFormat, valueFormat, values, &entries); err != nil {
 		return nil, nil, err
 	}
 	return values, entries, nil
 }
 
-func readNotesTree(store storer.EncodedObjectStorer, tree *object.Tree, prefix string, values map[plumbing.Hash]plumbing.Hash, entries *[]NoteEntry) error {
+func readNotesTree(store storer.EncodedObjectStorer, tree *object.Tree, prefix string, keyFormat, valueFormat formatcfg.ObjectFormat, values map[plumbing.Hash]plumbing.Hash, entries *[]NoteEntry) error {
 	for _, e := range tree.Entries {
 		name := prefix + e.Name
 		if e.Mode == filemode.Dir {
@@ -62,13 +67,13 @@ func readNotesTree(store storer.EncodedObjectStorer, tree *object.Tree, prefix s
 			if err != nil {
 				return fmt.Errorf("load notes subtree %s: %w", name, err)
 			}
-			if err := readNotesTree(store, sub, name, values, entries); err != nil {
+			if err := readNotesTree(store, sub, name, keyFormat, valueFormat, values, entries); err != nil {
 				return err
 			}
 			continue
 		}
 		annotated, ok := plumbing.FromHex(name)
-		if !ok {
+		if !ok || len(name) != keyFormat.HexSize() {
 			// Not a note: git notes trees may carry other files.
 			continue
 		}
@@ -87,6 +92,14 @@ func readNotesTree(store storer.EncodedObjectStorer, tree *object.Tree, prefix s
 		noted, ok := plumbing.FromHex(string(fields[0]))
 		if !ok {
 			return fmt.Errorf("note for %s does not hold an object hash", name)
+		}
+		// A value of the wrong width would be used as a hash of the other
+		// format, and written verbatim into converted objects.
+		if len(fields[0]) != valueFormat.HexSize() {
+			return fmt.Errorf("note for %s holds %s, which is not a %s object hash", name, fields[0], valueFormat)
+		}
+		if noted.IsZero() {
+			return fmt.Errorf("note for %s holds the zero object id", name)
 		}
 		values[annotated] = noted
 		*entries = append(*entries, NoteEntry{Object: annotated, Blob: e.Hash})

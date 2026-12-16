@@ -72,72 +72,112 @@ func verifyTips(ctx context.Context, store storer.EncodedObjectStorer, headers t
 // roundTrip computes the SHA1 id of SHA256 objects by converting them back
 // the way git does for extensions.compatObjectFormat.
 type roundTrip struct {
-	ctx     context.Context //nolint:containedctx // convert recurses through translate.MapFunc, which takes no context.
+	ctx     context.Context //nolint:containedctx // convert checks it once per object, and convertOne's MapFunc takes no context.
 	store   storer.EncodedObjectStorer
 	headers translate.Headers
 	// sha1 memoizes the SHA1 id of every object converted back so far.
 	sha1 map[plumbing.Hash]plumbing.Hash
-	// inProgress turns a reference cycle into an error rather than a
-	// stack overflow, as in translator.translate.
+	// inProgress holds the objects on convert's stack whose references are
+	// still being converted. Meeting one again is a cycle, which would
+	// otherwise make the walk endless.
 	inProgress map[plumbing.Hash]struct{}
 	progress   *atomic.Int64
 }
 
-// convert returns the SHA1 id of the SHA256 object h. Recursion depth is
-// bounded by the longest dependency chain, as for translator.translate.
+// convert returns the SHA1 id of the SHA256 object h. Like
+// translator.translate, it walks the references in post order with an
+// explicit stack, so a long linear history cannot exhaust the Go stack.
 func (r *roundTrip) convert(h plumbing.Hash) (plumbing.Hash, error) {
-	if err := r.ctx.Err(); err != nil {
-		return plumbing.ZeroHash, err //nolint:wrapcheck // the caller names the ref.
+	stack := []plumbing.Hash{h}
+	for len(stack) > 0 {
+		if err := r.ctx.Err(); err != nil {
+			clear(r.inProgress)
+			return plumbing.ZeroHash, err //nolint:wrapcheck // the caller names the ref.
+		}
+		cur := stack[len(stack)-1]
+		if _, ok := r.sha1[cur]; ok {
+			stack = stack[:len(stack)-1]
+			delete(r.inProgress, cur)
+			continue
+		}
+		missing, err := r.convertOne(cur)
+		if err != nil {
+			clear(r.inProgress)
+			return plumbing.ZeroHash, err
+		}
+		if len(missing) == 0 {
+			stack = stack[:len(stack)-1]
+			delete(r.inProgress, cur)
+			continue
+		}
+		r.inProgress[cur] = struct{}{}
+		for i := len(missing) - 1; i >= 0; i-- {
+			if _, busy := r.inProgress[missing[i]]; busy {
+				clear(r.inProgress)
+				return plumbing.ZeroHash, fmt.Errorf("reference cycle at %s", missing[i])
+			}
+			stack = append(stack, missing[i])
+		}
 	}
-	if id, ok := r.sha1[h]; ok {
-		return id, nil
-	}
-	if _, busy := r.inProgress[h]; busy {
-		return plumbing.ZeroHash, fmt.Errorf("reference cycle at %s", h)
-	}
-	r.inProgress[h] = struct{}{}
-	defer delete(r.inProgress, h)
+	return r.sha1[h], nil
+}
 
+// convertOne records the SHA1 id of h when every object h references has
+// one. Otherwise it returns the references still to convert, in the order
+// h names them.
+func (r *roundTrip) convertOne(h plumbing.Hash) ([]plumbing.Hash, error) {
 	obj, err := r.store.EncodedObject(plumbing.AnyObject, h)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("read %s: %w", h, err)
+		return nil, fmt.Errorf("read %s: %w", h, err)
 	}
 	var id plumbing.Hash
 	if obj.Type() == plumbing.BlobObject {
-		id, err = hashBlobSHA1(r.ctx, obj)
+		if id, err = hashBlobSHA1(r.ctx, obj); err != nil {
+			return nil, err
+		}
 	} else {
-		id, err = r.convertObject(obj)
-	}
-	if err != nil {
-		return plumbing.ZeroHash, err
+		raw, err := readObject(obj)
+		if err != nil {
+			return nil, fmt.Errorf("%s %s: %w", obj.Type(), h, err)
+		}
+		var missing []plumbing.Hash
+		content, err := translate.ConvertObject(obj.Type(), raw, formatcfg.SHA256, formatcfg.SHA1, r.headers, r.mapOID(&missing))
+		if err != nil {
+			return nil, translate.NewObjectError(obj.Type(), h, err) //nolint:wrapcheck // ObjectError names the object that failed.
+		}
+		if len(missing) > 0 {
+			return missing, nil
+		}
+		hasher := plumbing.NewHasher(formatcfg.SHA1, obj.Type(), int64(len(content)))
+		_, _ = hasher.Write(content)
+		id = hasher.Sum()
 	}
 	r.sha1[h] = id
 	if r.progress != nil {
 		r.progress.Add(1)
 	}
-	return id, nil
+	return nil, nil
 }
 
-func (r *roundTrip) convertObject(obj plumbing.EncodedObject) (plumbing.Hash, error) {
-	raw, err := readObject(obj)
-	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("%s %s: %w", obj.Type(), obj.Hash(), err)
+// mapOID returns the MapFunc for one object being converted back. It maps
+// a reference that already has a SHA1 id and adds one that does not to
+// missing. It refuses gitlinks for the same reason the conversion does.
+func (r *roundTrip) mapOID(missing *[]plumbing.Hash) translate.MapFunc {
+	return func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+		if gitlink {
+			return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules", oid)
+		}
+		if id, ok := r.sha1[oid]; ok {
+			return id, nil
+		}
+		// A missing object fails here, so the error names the object
+		// that references it.
+		if err := r.store.HasEncodedObject(oid); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("read %s: %w", oid, err)
+		}
+		*missing = append(*missing, oid)
+		return plumbing.ZeroHash, nil
 	}
-	content, err := translate.ConvertObject(obj.Type(), raw, formatcfg.SHA256, formatcfg.SHA1, r.headers, r.mapOID)
-	if err != nil {
-		return plumbing.ZeroHash, translate.NewObjectError(obj.Type(), obj.Hash(), err) //nolint:wrapcheck // ObjectError names the object that failed.
-	}
-	hasher := plumbing.NewHasher(formatcfg.SHA1, obj.Type(), int64(len(content)))
-	_, _ = hasher.Write(content)
-	return hasher.Sum(), nil
-}
-
-// mapOID refuses gitlinks for the same reason the conversion does.
-func (r *roundTrip) mapOID(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
-	if gitlink {
-		return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules", oid)
-	}
-	return r.convert(oid)
 }
 
 // hashBlobSHA1 streams a blob through a SHA1 hasher, since blob content

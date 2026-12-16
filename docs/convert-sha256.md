@@ -125,7 +125,9 @@ external systems such as issue trackers or deploy manifests.
 
 **`--rewrite-messages`** replaces 7-to-40-character hex runs in commit and
 tag messages with the full SHA256 hash when the run uniquely matches a
-commit or tag in the converted set, across branches. Ambiguous prefixes are
+commit or tag in the converted set, across branches. A run shorter than 40
+characters must hold a letter a to f, so issue numbers and dates stay as
+written. Ambiguous prefixes are
 left alone and reported on stderr and in `--json`'s
 `ambiguousMessageRefs`. Off by default, because a rewritten object no
 longer converts back to its SHA1 original and its signatures stop
@@ -133,7 +135,9 @@ verifying.
 
 **`--sign-mode tips`** runs `git tag -s converted/<branch> <tip>` for every
 converted branch. Each tag is the converter's attestation of that branch's
-whole SHA256 history, verifiable with `git verify-tag`. Original author
+whole SHA256 history, verifiable with `git verify-tag`. The tag message
+names the SHA1 commit the tip came from and the `refs/notes/sha1-origin`
+commit, so the signature covers both. Original author
 signatures cover only the SHA1 form. Signing uses the target's git signing
 config (`user.signingkey`, `gpg.format`, OpenPGP or SSH), or
 `--sign-key <id>`. It needs `git` on `PATH`. A signing failure aborts the
@@ -216,6 +220,9 @@ one might embed an object ID. git-sync does the same, except:
 A listed commit still converts back to its SHA1 original byte for byte,
 provided the way back is given the same lists. Pass the same flags to
 `sync` when [keeping the SHA1 repository](#keeping-the-sha1-repository-as-a-reference).
+The notes commit of `refs/notes/sha1-origin` records the lists, one
+`Copy-Commit-Header:` or `Translate-Commit-Header:` line per header, and
+`sync` fails when it is given other lists.
 git's own conversion still refuses these commits, so a repository with
 `extensions.compatObjectFormat` cannot map them.
 `refs/notes/sha1-origin` and `--write-mapping` record them anyway.
@@ -380,6 +387,19 @@ history builds on, as haves, and stops naming any it does not acknowledge.
 Where an older conversion normalized tree modes (such as `100011` to
 `100644`), git-sync pushes the SHA1 translation of the affected trees.
 
+**Notes are checked before new commits build on them.** Anyone who can
+push `refs/notes/sha1-origin` could otherwise make new SHA1 commits extend
+any commit the SHA1 repository holds, or make a stale branch look up to
+date or a diverged one look like a fast-forward. Each noted commit that new
+history builds on, a gitlink included, and each commit a note names as
+the source of a SHA1 branch tip, must convert back to the SHA1 commit
+its note names, or the sync fails. A note on an object other than a commit
+is ignored. Commits from a `convert-sha256` before v0.11.0, or made with
+`--rewrite-messages`, do not convert back. For those repositories pass
+`--trust-origin-notes`, and let only trusted identities push the notes
+ref. A note in `refs/notes/sha256-origin` that does not convert back is
+ignored, and its commit is translated again.
+
 **What it writes is recorded.** `refs/notes/sha256-origin` on the SHA1
 repository maps each commit git-sync wrote to its SHA256 origin, so nothing
 is translated twice. The ref is one parentless commit that each sync
@@ -410,7 +430,8 @@ Translation details:
 - Hashes in messages are copied unchanged.
 - `--copy-commit-header` and `--translate-commit-header` accept the
   commit headers git does not convert, as for `convert-sha256`. Give them
-  the lists the conversion was given.
+  the lists the conversion was given. A sync refuses other lists when the
+  notes record them. Releases before this one recorded none.
 - Submodule gitlinks fail the sync.
 - `refs/tags/converted/*` attestation tags are never synced.
 
