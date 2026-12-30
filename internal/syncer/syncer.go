@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -22,7 +23,6 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/plumbing/transport"
-	"github.com/go-git/go-git/v6/storage/memory"
 
 	"entire.io/entire/git-sync/internal/auth"
 	"entire.io/entire/git-sync/internal/convert"
@@ -46,6 +46,9 @@ const (
 )
 
 const DefaultMaterializedMaxObjects = materialized.DefaultMaxMaterializedObjects
+
+// RecommendedMaxHaves is the cap to give Config.MaxHaves when one is wanted.
+const RecommendedMaxHaves = gitproto.RecommendedMaxHaves
 
 // Endpoint holds the connection configuration for a remote.
 type Endpoint struct {
@@ -78,23 +81,30 @@ type Config struct {
 	ExcludeRefPrefixes            []string
 	ExcludeRefs                   []string
 	IncludeRefPrefixes            []string
-	IncludeTags                   bool
-	DryRun                        bool
-	Verbose                       bool
-	ShowStats                     bool
-	MeasureMemory                 bool
-	Progress                      bool
-	Mode                          string
-	ForceWithLease                bool
-	ForceBlind                    bool
-	Prune                         bool
-	BestEffort                    bool
-	MaxPackBytes                  int64
-	TargetMaxPackBytes            int64
-	TargetMaxRefUpdates           int
-	MaterializedMaxObjects        int
-	ProtocolMode                  string
-	BootstrapStrategy             string // "" | "first-parent" | "topo"
+	// IndependentHistoryRefPrefixes names namespaces whose refs share no
+	// history with any other ref. Relay fetches leave their unchanged tips out
+	// of the haves (planner.FetchHaves); it changes nothing else.
+	IndependentHistoryRefPrefixes []string
+	// MaxHaves caps the haves each fetch offers the source. Zero or less
+	// offers every target tip. See gitproto.RefService.MaxHaves.
+	MaxHaves               int
+	IncludeTags            bool
+	DryRun                 bool
+	Verbose                bool
+	ShowStats              bool
+	MeasureMemory          bool
+	Progress               bool
+	Mode                   string
+	ForceWithLease         bool
+	ForceBlind             bool
+	Prune                  bool
+	BestEffort             bool
+	MaxPackBytes           int64
+	TargetMaxPackBytes     int64
+	TargetMaxRefUpdates    int
+	MaterializedMaxObjects int
+	ProtocolMode           string
+	BootstrapStrategy      string // "" | "first-parent" | "topo"
 	// SourceAssertedEmpty is the caller's authoritative statement that the
 	// source repository holds no refs at all, obtained from something that
 	// sees the repository's real state rather than its advertisement — git
@@ -115,6 +125,25 @@ type Config struct {
 	// git 2.53.
 	TargetAssertedEmpty bool
 
+	// Atomic pushes every ref update of a translated sync, and the notes
+	// recording their origin, in one atomic receive-pack request. That
+	// request ignores TargetMaxRefUpdates.
+	Atomic bool
+	// RetranslateTags translates the tags a translated sync would skip
+	// because the target has them, to record origin notes their commits
+	// lack. The tags are never changed.
+	RetranslateTags bool
+	// TrustOriginNotes builds on commits the source's origin notes record
+	// even when they do not convert back to the noted SHA1 commit.
+	TrustOriginNotes bool
+	// CopyCommitHeaders and TranslateCommitHeaders name commit headers git
+	// does not convert that a translated sync copies or translates instead
+	// of refusing the commit (see translate.Headers). They must match what
+	// convert-sha256 was given, or the commits do not convert back to their
+	// SHA1 originals.
+	CopyCommitHeaders      []string
+	TranslateCommitHeaders []string
+
 	// AllowEmptySource opts into treating a VERIFIED-empty source as an
 	// outcome rather than an error, in replicate mode only. Off by default:
 	// with it unset, an empty source fails exactly as it always has, so no
@@ -128,6 +157,13 @@ type Config struct {
 	// AllowEmptySource. See emptyScopePrunes.
 	AllowEmptyScope bool
 
+	// OnProgress, when non-nil, is passed to bootstrap as
+	// bootstrap.Params.OnProgress: it is called each time a bootstrap landed
+	// something on the target. Bootstrap only — the syncer never calls it
+	// itself, and incremental, materialized and replicate pushes do not
+	// report through it.
+	OnProgress func(ProgressEvent)
+
 	// progressOut overrides the writer used by the live progress ticker.
 	// Defaults to os.Stderr when nil. Exposed for tests.
 	progressOut io.Writer
@@ -139,6 +175,41 @@ type (
 	Action     = planner.Action
 	BranchPlan = planner.BranchPlan
 )
+
+// Re-export the bootstrap progress types, so Config.OnProgress reaches the
+// strategy without a conversion per event.
+type (
+	ProgressKind  = bstrap.ProgressKind
+	ProgressEvent = bstrap.ProgressEvent
+)
+
+const (
+	ProgressTempRefAdvanced = bstrap.ProgressTempRefAdvanced
+	ProgressRefCreated      = bstrap.ProgressRefCreated
+)
+
+// PlanningStats reports what bootstrap checkpoint planning did. It is
+// bootstrap.PlanningStats with the duration in nanoseconds, like
+// Stats.ElapsedNanos, and is carried on the error path too, so a run its
+// deadline stopped still reports how far planning got. All zero for a run
+// that did not bootstrap.
+type PlanningStats struct {
+	SourceRefs       int   `json:"sourceRefs"`
+	BranchesTotal    int   `json:"branchesTotal"`
+	BranchesPlanned  int   `json:"branchesPlanned"`
+	BranchesSubsumed int   `json:"branchesSubsumed"`
+	PlanningNanos    int64 `json:"planningNanos"`
+}
+
+func planningStats(stats bstrap.PlanningStats) PlanningStats {
+	return PlanningStats{
+		SourceRefs:       stats.SourceRefs,
+		BranchesTotal:    stats.BranchesTotal,
+		BranchesPlanned:  stats.BranchesPlanned,
+		BranchesSubsumed: stats.BranchesSubsumed,
+		PlanningNanos:    stats.PlanningDuration.Nanoseconds(),
+	}
+}
 
 const (
 	RefKindBranch = planner.RefKindBranch
@@ -186,6 +257,7 @@ type Result struct {
 	BatchCount         int                    `json:"batchCount"`
 	PlannedBatchCount  int                    `json:"plannedBatchCount"`
 	TempRefs           []string               `json:"tempRefs"`
+	Planning           PlanningStats          `json:"planning"`
 	BootstrapSuggested bool                   `json:"bootstrapSuggested"`
 	SourceHEAD         plumbing.ReferenceName `json:"sourceHead,omitempty"`
 	Stats              Stats                  `json:"stats"`
@@ -229,6 +301,13 @@ func (r Result) Lines() []string {
 	}
 	if r.Batching && len(r.TempRefs) > 0 {
 		lines = append(lines, "batching: temp-refs="+strings.Join(r.TempRefs, ","))
+	}
+	// Batched only: one-shot plans no checkpoints, so its planning figures
+	// would read as a planning phase that did nothing.
+	if r.Batching {
+		lines = append(lines, fmt.Sprintf("planning: source-refs=%d branches=%d planned=%d subsumed=%d duration=%s",
+			r.Planning.SourceRefs, r.Planning.BranchesTotal, r.Planning.BranchesPlanned,
+			r.Planning.BranchesSubsumed, time.Duration(r.Planning.PlanningNanos)))
 	}
 	if r.SourceHEAD != "" {
 		lines = append(lines, "source-head: "+r.SourceHEAD.String())
@@ -440,10 +519,11 @@ func effectiveMaxObjects(cfg Config) int {
 func newConn(raw Endpoint, label string, stats *statsCollector, httpClient *http.Client) (gitproto.Conn, error) {
 	ep, err := transport.ParseURL(raw.URL)
 	if err != nil {
-		// url.Parse wraps the raw URL in its error (`parse "<url>": ...`),
+		// The parse error can quote the raw URL, either as url.Parse's
+		// `parse "<url>": ...` or as go-git's "invalid endpoint: <url>",
 		// which would echo credentials embedded in userinfo into status
-		// output, logs, and CI. Report the cause without the URL string.
-		return nil, fmt.Errorf("parse endpoint: %w", redact.URLError(err))
+		// output, logs, and CI. Report only a cause without the URL string.
+		return nil, fmt.Errorf("parse endpoint: %w", redact.ParseError(err))
 	}
 	// Dispatch on scheme: ssh has a native transport; http/https fall through
 	// to the HTTP builder below. Any other scheme (e.g. entire://) is handed to
@@ -689,6 +769,31 @@ func planConfig(cfg Config) planner.PlanConfig {
 	}
 }
 
+// resolveAncestry settles a fast-forward the pruned planning store cannot:
+// one tree:0 fetch of the tip with only the ref's own target hash as have.
+func (s *syncSession) resolveAncestry(ctx context.Context) planner.AncestryResolver {
+	return func(want planner.DesiredRef, targetHash plumbing.Hash) (planner.AncestryResult, error) {
+		parents, err := s.sourceService.FetchCommitParents(ctx, s.sourceConn,
+			[]plumbing.Hash{want.SourceHash}, []plumbing.Hash{targetHash})
+		if err != nil {
+			// A cancelled read can fail with a plain network error. Surface the
+			// cancellation so the planner stops instead of blocking the ref.
+			if ctx.Err() != nil {
+				err = errors.Join(ctx.Err(), err)
+			}
+			return planner.AncestryInvalid, fmt.Errorf("fetch commit graph for %s: %w", want.TargetRef, err)
+		}
+		result := planner.AncestryFromParents(parents, want.SourceHash, targetHash)
+		if s.logger != nil {
+			s.logger.Debug("settled fast-forward against the source",
+				slog.String("ref", want.TargetRef.String()),
+				slog.Int("commits", len(parents)),
+				slog.Bool("fast_forward", result == planner.AncestryReachable))
+		}
+		return result, nil
+	}
+}
+
 // ForceAny reports whether either force flag is set. Used by call sites that
 // only care about "is this run allowed to do non-fast-forward updates?" rather
 // than the lease-vs-blind distinction.
@@ -726,6 +831,23 @@ func needsLocalSourceClosure(
 		return true
 	}
 	return false
+}
+
+// refsTargetLacks returns the desired refs the target does not hold at the
+// source's hash. Planning skips the others and needs none of their objects.
+// Wanting them anyway would bring objects along whenever their hash is not
+// among the capped haves.
+func refsTargetLacks(
+	desired map[plumbing.ReferenceName]planner.DesiredRef,
+	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+) map[plumbing.ReferenceName]planner.DesiredRef {
+	out := make(map[plumbing.ReferenceName]planner.DesiredRef, len(desired))
+	for targetRef, want := range desired {
+		if targetRefs[targetRef] != want.SourceHash {
+			out[targetRef] = want
+		}
+	}
+	return out
 }
 
 func sshStatsWarning(cfg Config, sourceConn, targetConn gitproto.Conn) string {
@@ -833,6 +955,9 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 	if err := validation.ValidateIncludeRefPrefixes(cfg.IncludeRefPrefixes); err != nil {
 		return nil, fmt.Errorf("validate include ref prefixes: %w", err)
 	}
+	if err := validation.ValidateIndependentHistoryRefPrefixes(cfg.IndependentHistoryRefPrefixes); err != nil {
+		return nil, fmt.Errorf("validate independent history ref prefixes: %w", err)
+	}
 	if err := validateEmptySourcePolicy(cfg); err != nil {
 		return nil, err
 	}
@@ -884,7 +1009,7 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 	}
 	if cfg.Verbose {
 		s.logger = slog.New(slog.NewTextHandler(&sessionStderr{s: s}, &slog.HandlerOptions{
-			Level: slog.LevelInfo,
+			Level: slog.LevelDebug, // bootstrap logs per-branch lines at Debug
 		}))
 	}
 
@@ -901,6 +1026,7 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 		return nil, fmt.Errorf("list source refs: %w", err)
 	}
 	sourceService.Verbose = cfg.Verbose
+	sourceService.MaxHaves = cfg.MaxHaves
 	s.sourceService = sourceService
 	s.sourceRefMap = gitproto.RefHashMap(sourceRefs)
 
@@ -936,6 +1062,7 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 			CapabilitiesKnown: targetFeatures.Known,
 			NoThin:            targetFeatures.NoThin,
 		}
+		s.sourceService.ThinPack = planner.ThinPackAllowed(s.target.policy)
 		s.target.pusher = gitproto.NewPusher(targetConn, targetAdv, cfg.Verbose)
 		s.target.pusher.MaxRefUpdates = cfg.TargetMaxRefUpdates
 		if cfg.BestEffort {
@@ -979,6 +1106,21 @@ func newSession(ctx context.Context, cfg Config, needTarget bool) (*syncSession,
 	return s, nil
 }
 
+// checkObjectFormats fails a session that would sync between repositories of
+// different object formats. git-sync relays the source's ids and packs
+// unchanged, so such a run would only fail at the push, after the whole source
+// fetch. Sync, plan, replicate and bootstrap call it before fetching anything;
+// Probe does not, so it can still show what each endpoint advertised.
+func (s *syncSession) checkObjectFormats() error {
+	if s.target == nil {
+		return nil
+	}
+	if err := gitproto.CheckObjectFormats(s.sourceService.ObjectFormat(), gitproto.AdvRefsObjectFormat(s.target.adv)); err != nil {
+		return fmt.Errorf("object formats: %w", err)
+	}
+	return nil
+}
+
 // --- Public API ---
 
 // Run executes a sync or plan operation.
@@ -988,6 +1130,15 @@ func Run(ctx context.Context, cfg Config) (Result, error) {
 		return Result{}, err
 	}
 	defer s.finish()
+	if err := s.checkTranslationFlags(); err != nil {
+		return Result{}, err
+	}
+	if s.translating() {
+		return s.runTranslatedSync(ctx)
+	}
+	if err := s.checkObjectFormats(); err != nil {
+		return Result{}, err
+	}
 	if s.cfg.Mode == modeReplicate {
 		return s.runReplicate(ctx)
 	}
@@ -1023,7 +1174,7 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 				SourceHEAD: s.sourceService.HeadTarget,
 			}, nil
 		}
-		return bootstrapWithInputs(ctx, s, desiredRefs, targetRefMap, reason)
+		return bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, targetRefMap, reason, nil)
 	}
 
 	// Normal sync: allocate in-memory repo. The source closure is fetched
@@ -1035,17 +1186,17 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 	// Bound the store before anything is fetched into it: the object limit used
 	// to be checked on the closure afterwards, which cannot prevent the memory
 	// growth it exists to prevent.
-	repo, err := git.Init(newBoundedStorer(memory.NewStorage(), effectiveMaxObjects(s.cfg)), nil)
+	repo, err := git.Init(newSourceStore(sourceService.ObjectFormat(), effectiveMaxObjects(s.cfg)), nil)
 	if err != nil {
 		return Result{}, fmt.Errorf("init in-memory repository: %w", err)
 	}
-	gpDesired := convert.DesiredRefs(desiredRefs)
+	gpDesired := convert.DesiredRefs(refsTargetLacks(desiredRefs, targetRefMap))
 	closureFetched := false
 	fetchClosure := func() error {
 		if closureFetched {
 			return nil
 		}
-		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, targetRefMap); err != nil {
+		if err := sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap), planner.DefaultBranchTargetRef(desiredRefs, s.sourceService.HeadTarget))); err != nil {
 			if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 				return fmt.Errorf("fetch to store: %w", err)
 			}
@@ -1059,7 +1210,9 @@ func (s *syncSession) runSync(ctx context.Context) (Result, error) {
 		}
 	}
 
-	plans, err := planner.BuildPlans(repo.Storer, desiredRefs, targetRefMap, managedTargets, planConfig(s.cfg))
+	planCfg := planConfig(s.cfg)
+	planCfg.ResolveAncestry = s.resolveAncestry(ctx)
+	plans, err := planner.BuildPlans(repo.Storer, desiredRefs, targetRefMap, managedTargets, planCfg)
 	if err != nil {
 		return Result{}, fmt.Errorf("build plans: %w", err)
 	}
@@ -1162,7 +1315,7 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 				SourceHEAD:         s.sourceService.HeadTarget,
 			}, nil
 		}
-		return bootstrapWithInputs(ctx, s, desiredRefs, s.target.refMap, bootstrapReason)
+		return bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, s.target.refMap, bootstrapReason, nil)
 	}
 
 	plans, err := planner.BuildReplicationPlans(desiredRefs, s.target.refMap, managedTargets, planConfig(s.cfg))
@@ -1195,13 +1348,30 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 				return result, fmt.Errorf("replicate requires relay-capable target: %s; use sync instead", reason)
 			}
 		}
-		repResult, err := s.executeReplicate(ctx, desiredRefs, pushPlans)
-		if err != nil {
-			return result, fmt.Errorf("replicate relay failed: %w", err)
-		}
+		repResult, err := s.executeReplicate(ctx, desiredRefs, s.target.refMap, pushPlans)
+		// A relay that landed is reported even when a refused delete fails
+		// the run.
 		result.Relay = repResult.Relay
 		result.RelayMode = repResult.RelayMode
 		result.RelayReason = repResult.RelayReason
+		switch {
+		case err == nil:
+		case s.canBatchRejectedReplicate(pushPlans, err):
+			batched, err := s.replicateBatchedAfterRejection(ctx, desiredRefs, pushPlans, err)
+			result.Relay = batched.Relay
+			result.RelayMode = batched.RelayMode
+			result.RelayReason = batched.RelayReason
+			result.Batching = batched.Batching
+			result.BatchCount = batched.BatchCount
+			result.PlannedBatchCount = batched.PlannedBatchCount
+			result.TempRefs = batched.TempRefs
+			result.Planning = batched.Planning
+			if err != nil {
+				return result, fmt.Errorf("replicate relay failed: %w", err)
+			}
+		default:
+			return result, fmt.Errorf("replicate relay failed: %w", err)
+		}
 	}
 
 	s.finalizeCounts(pushPlans, &result)
@@ -1210,6 +1380,94 @@ func (s *syncSession) runReplicate(ctx context.Context) (Result, error) {
 	}
 	result.Stats = s.stats.snapshot()
 	result.Measurement = s.measurementDone()
+	return result, nil
+}
+
+// canBatchRejectedReplicate reports whether a failed replicate push can be
+// retried as batched bootstrap: the target refused the pack for its size or
+// took too long to receive it, the source can serve batched bootstrap, and the
+// run creates refs that batching can split across pushes.
+func (s *syncSession) canBatchRejectedReplicate(pushPlans []BranchPlan, err error) bool {
+	if !bstrap.IsBatchableTargetPushError(err) || !s.sourceService.SupportsBootstrapBatch() {
+		return false
+	}
+	return slices.ContainsFunc(pushPlans, func(plan BranchPlan) bool { return plan.Action == ActionCreate })
+}
+
+// replicateBatchedAfterRejection finishes a replicate run whose single pack
+// the target refused. Replicate routes to bootstrap only when every desired
+// ref is missing, so a bootstrap cut short after the trunk landed leaves the
+// next run here, sending the rest of the repository in one pack the target
+// refuses on every retry. Batched bootstrap creates the missing refs instead,
+// planned against the refs the target already has. Updates and deletes then
+// go out as a replicate push of their own.
+//
+// A create may find its ref already on the target: another sync of the same
+// target can deliver it while this push is being refused. A ref at the
+// source's commit is done. A ref at any other commit stays a create and goes
+// out with the updates and deletes. The run cannot tell whether the other
+// sync saw an older source or a newer one, so it neither keeps that commit
+// nor overwrites it: the target refuses the create as existing, the run fails
+// with ErrTargetRefMoved, and the next run plans from a fresh listing. Updates
+// and deletes are refused the same way when their ref moved.
+func (s *syncSession) replicateBatchedAfterRejection(
+	ctx context.Context,
+	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
+	pushPlans []BranchPlan,
+	pushErr error,
+) (Result, error) {
+	// A push that ran into a deadline may have applied refs before the target
+	// gave up, so plan the retry from what the target holds now.
+	targetRefs, err := s.targetRefsNow(ctx)
+	if err != nil {
+		return Result{}, fmt.Errorf("re-read target refs after rejected push: %w (push: %w)", err, pushErr)
+	}
+	creates := make(map[plumbing.ReferenceName]planner.DesiredRef)
+	rest := make([]BranchPlan, 0, len(pushPlans))
+	for _, plan := range pushPlans {
+		current := targetRefs[plan.TargetRef]
+		switch {
+		case plan.Action == ActionCreate && current.IsZero():
+			creates[plan.TargetRef] = desiredRefs[plan.TargetRef]
+		case plan.Action == ActionCreate && current == plan.SourceHash,
+			plan.Action == ActionUpdate && current == plan.SourceHash,
+			plan.Action == ActionDelete && current.IsZero():
+			// Applied before the push failed, by this push or another writer.
+		default:
+			// Includes a create whose ref another writer put at a different
+			// commit: the target refuses it, so the run fails retryably
+			// instead of reporting success over a ref it did not verify.
+			rest = append(rest, plan)
+		}
+	}
+	s.notice(fmt.Sprintf("target refused the replicate pack — creating %d missing refs with batched bootstrap", len(creates)))
+
+	result := Result{Relay: true, RelayMode: modeReplicate, RelayReason: planner.ReasonReplicatePackRejected}
+	if len(creates) > 0 {
+		bResult, err := bootstrapWithInputs(ctx, s, creates, desiredRefs, targetRefs, planner.ReasonReplicatePackRejected, pushErr)
+		result.RelayMode = bResult.RelayMode
+		result.Batching = bResult.Batching
+		result.BatchCount = bResult.BatchCount
+		result.PlannedBatchCount = bResult.PlannedBatchCount
+		result.TempRefs = bResult.TempRefs
+		result.Planning = bResult.Planning
+		if err != nil {
+			return result, err
+		}
+	}
+	if len(rest) > 0 {
+		// Offer the refs bootstrap just created as haves too. A branch it
+		// created can hold the commits an update moves to, and without them
+		// the update pack re-sends that history.
+		if len(creates) > 0 {
+			if targetRefs, err = s.targetRefsNow(ctx); err != nil {
+				return result, fmt.Errorf("re-read target refs after batched creates: %w", err)
+			}
+		}
+		if _, err := s.executeReplicate(ctx, desiredRefs, targetRefs, rest); err != nil {
+			return result, err
+		}
+	}
 	return result, nil
 }
 
@@ -1373,6 +1631,12 @@ func Bootstrap(ctx context.Context, cfg Config) (Result, error) {
 		return Result{}, err
 	}
 	defer s.finish()
+	if s.translating() {
+		return Result{}, errTranslationMismatch(errors.New("bootstrap cannot translate objects; use sync"))
+	}
+	if err := s.checkObjectFormats(); err != nil {
+		return Result{}, err
+	}
 
 	desiredRefs, _, err := planner.BuildDesiredRefs(s.sourceRefMap, planConfig(cfg))
 	if err != nil {
@@ -1383,7 +1647,7 @@ func Bootstrap(ctx context.Context, cfg Config) (Result, error) {
 	}
 
 	_, reason := planner.CanBootstrapRelay(cfg.ForceAny(), cfg.Prune, desiredRefs, s.target.refMap)
-	result, err := bootstrapWithInputs(ctx, s, desiredRefs, s.target.refMap, reason)
+	result, err := bootstrapWithInputs(ctx, s, desiredRefs, desiredRefs, s.target.refMap, reason, nil)
 	result.Measurement = s.measurementDone()
 	return result, err
 }
@@ -1420,7 +1684,7 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	// previously working operation at the limit. The sync path's fetch is
 	// have-bounded by the target's refs, so there the cap tracks the diff being
 	// pushed, which is what the limit is for.
-	repo, err := git.Init(newBoundedStorer(memory.NewStorage(), cfg.MaterializedMaxObjects), nil)
+	repo, err := git.Init(newSourceStore(s.sourceService.ObjectFormat(), cfg.MaterializedMaxObjects), nil)
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("init in-memory repository: %w", err)
 	}
@@ -1434,7 +1698,8 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	}
 
 	gpDesired := convert.DesiredRefs(desiredRefs)
-	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, targetRefMap); err != nil {
+	haves := planner.OrderedHaves(targetRefMap, planner.ChangedHaveRefs(desiredRefs, targetRefMap), planner.DefaultBranchTargetRef(desiredRefs, s.sourceService.HeadTarget))
+	if err := s.sourceService.FetchToStore(ctx, repo.Storer, s.sourceConn, gpDesired, haves); err != nil {
 		if !errors.Is(err, git.NoErrAlreadyUpToDate) {
 			return FetchResult{}, fmt.Errorf("fetch to store: %w", err)
 		}
@@ -1444,22 +1709,28 @@ func Fetch(ctx context.Context, cfg Config, haveRefs []string, haveHashes []plum
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("count fetched objects: %w", err)
 	}
-	return s.newFetchResult(objectCount, desiredRefs, targetRefMap), nil
+	return s.newFetchResult(objectCount, desiredRefs, haves), nil
 }
 
 // --- Bootstrap implementation ---
 
+// bootstrapWithInputs creates desiredRefs on the target. allDesired is the
+// run's whole desired set, of which desiredRefs may be only the refs the
+// target lacks. It names the trunk's target ref when the trunk already landed.
 func bootstrapWithInputs(
 	ctx context.Context,
 	s *syncSession,
-	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
+	desiredRefs, allDesired map[plumbing.ReferenceName]planner.DesiredRef,
 	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
 	relayReason string,
+	rejectedPush error,
 ) (Result, error) {
 	bResult, err := bstrap.Execute(ctx, bstrap.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
-		DesiredRefs: desiredRefs, TargetRefs: targetRefs,
+		SourceObjectFormat: s.sourceService.ObjectFormat(),
+		DesiredRefs:        desiredRefs, TargetRefs: targetRefs,
 		SourceHeadTarget: s.sourceService.HeadTarget,
+		TrunkTargetRef:   planner.DefaultBranchTargetRef(allDesired, s.sourceService.HeadTarget),
 		MaxPackBytes:     s.cfg.MaxPackBytes, TargetMaxPack: s.cfg.TargetMaxPackBytes,
 		Verbose: s.cfg.Verbose, Logger: s.logger,
 		PushLogger:           s.cfg.BootstrapLogger,
@@ -1472,6 +1743,11 @@ func bootstrapWithInputs(
 		// reports nothing — the strategy asks the target which refs it has
 		// rather than guessing from the wording of a rejection.
 		TargetRefsNow: s.targetRefsNow,
+		RejectedPush:  rejectedPush,
+		// Every hash-valued name the source listed, before the desired-set
+		// filters: the repository's ref load, not this run's share of it.
+		SourceRefCount: len(s.sourceRefMap),
+		OnProgress:     s.cfg.OnProgress,
 	}, relayReason)
 	if err != nil {
 		// Carry the strategy facts out with the error. Execute populates these
@@ -1487,7 +1763,10 @@ func bootstrapWithInputs(
 			Relay: bResult.Relay, RelayMode: bResult.RelayMode, RelayReason: bResult.RelayReason,
 			Batching: bResult.Batching, BatchCount: bResult.BatchCount,
 			PlannedBatchCount: bResult.PlannedBatchCount, TempRefs: bResult.TempRefs,
-			Stats: s.stats.snapshot(), Measurement: s.measurementDone(),
+			// The partial planning figures are what a timed-out attempt has
+			// to show for itself; see bootstrap.PlanningStats.
+			Planning: planningStats(bResult.Planning),
+			Stats:    s.stats.snapshot(), Measurement: s.measurementDone(),
 			Protocol: s.sourceService.Protocol, SourceHEAD: s.sourceService.HeadTarget,
 		}, fmt.Errorf("bootstrap execute: %w", err)
 	}
@@ -1499,7 +1778,8 @@ func bootstrapWithInputs(
 		Relay: bResult.Relay, RelayMode: bResult.RelayMode, RelayReason: bResult.RelayReason,
 		Batching: bResult.Batching, BatchCount: bResult.BatchCount,
 		PlannedBatchCount: bResult.PlannedBatchCount, TempRefs: bResult.TempRefs,
-		Stats: s.stats.snapshot(), Measurement: s.measurementDone(), Protocol: s.sourceService.Protocol,
+		Planning: planningStats(bResult.Planning),
+		Stats:    s.stats.snapshot(), Measurement: s.measurementDone(), Protocol: s.sourceService.Protocol,
 		SourceHEAD: s.sourceService.HeadTarget,
 	}, nil
 }
@@ -1509,10 +1789,12 @@ func (s *syncSession) executeIncremental(
 	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
 	pushPlans []planner.BranchPlan,
 ) (incremental.Result, error) {
+	haves := planner.FetchHaves(s.target.refMap, pushPlans, s.cfg.IndependentHistoryRefPrefixes)
 	incResult, incErr := incremental.Execute(ctx, incremental.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
-		DesiredRefs: desiredRefs, TargetRefs: s.target.refMap,
-		PushPlans: pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		DesiredRefs: desiredRefs, TargetRefs: haves,
+		SourceHeadTarget: s.sourceService.HeadTarget,
+		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
 		ForceBlind: s.cfg.ForceBlind,
 		CanRelay: func(force, prune, dryRun bool, plans []planner.BranchPlan) (bool, string) {
 			return planner.CanIncrementalRelay(force, prune, dryRun, plans, s.target.policy)
@@ -1545,12 +1827,16 @@ func (s *syncSession) executeMaterialized(
 func (s *syncSession) executeReplicate(
 	ctx context.Context,
 	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
+	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
 	pushPlans []planner.BranchPlan,
 ) (repstrat.Result, error) {
+	haves := planner.FetchHaves(targetRefs, pushPlans, s.cfg.IndependentHistoryRefPrefixes)
 	repResult, repErr := repstrat.Execute(ctx, repstrat.Params{
 		SourceConn: s.sourceConn, SourceService: s.sourceService, TargetPusher: s.target.pusher,
-		DesiredRefs: desiredRefs, TargetRefs: s.target.refMap,
-		PushPlans: pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		DesiredRefs: desiredRefs, TargetRefs: haves,
+		SourceHeadTarget: s.sourceService.HeadTarget,
+		PushPlans:        pushPlans, MaxPackBytes: s.cfg.MaxPackBytes,
+		MaxHaves: s.sourceService.MaxHaves,
 	})
 	if repErr != nil {
 		return repResult, fmt.Errorf("replicate execute: %w", repErr)
@@ -1623,7 +1909,7 @@ func (s *syncSession) newProbeResult() ProbeResult {
 func (s *syncSession) newFetchResult(
 	objectCount int,
 	desiredRefs map[plumbing.ReferenceName]planner.DesiredRef,
-	targetRefMap map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) FetchResult {
 	wants := make([]RefInfo, 0, len(desiredRefs))
 	for _, ref := range desiredRefs {
@@ -1631,19 +1917,13 @@ func (s *syncSession) newFetchResult(
 	}
 	sort.Slice(wants, func(i, j int) bool { return wants[i].Name < wants[j].Name })
 
-	haveValues := make([]plumbing.Hash, 0, len(targetRefMap))
-	for _, h := range targetRefMap {
-		if !h.IsZero() {
-			haveValues = append(haveValues, h)
-		}
-	}
-
+	// Report the haves the fetch offered, which a cap may have cut short.
 	return FetchResult{
 		SourceURL:      redact.URL(s.cfg.Source.URL),
 		RequestedMode:  s.cfg.ProtocolMode,
 		Protocol:       s.sourceService.Protocol,
 		Wants:          wants,
-		Haves:          gitproto.SortedUniqueHashes(haveValues),
+		Haves:          gitproto.SortedUniqueHashes(gitproto.LimitHaves(haves, s.sourceService.MaxHaves)),
 		FetchedObjects: objectCount,
 		Stats:          s.stats.snapshot(),
 		Measurement:    s.measurementDone(),

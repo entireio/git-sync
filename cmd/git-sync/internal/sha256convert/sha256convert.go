@@ -1,15 +1,13 @@
 // Package sha256convert implements a one-off SHA1 → SHA256 conversion for a
-// single repository. It fetches a pack from a remote SHA1 HTTP endpoint into
-// a temporary on-disk SHA1 bare repo, then walks every reachable object and
-// re-emits it under SHA256 into a new bare repo at the user-supplied path.
+// single repository. It fetches a pack from a remote SHA1 repository, over
+// HTTP(S) or a git remote helper such as git-remote-entire, into a temporary
+// on-disk SHA1 bare repo, then walks every reachable object and re-emits it
+// under SHA256 into a new bare repo at the user-supplied path.
 //
-// The tool is intentionally scoped: GPG signatures on commits and tags
-// are dropped (they sign over the original SHA1 byte stream and would be
-// invalid post-rewrite), and any submodule gitlink fails the run so the
-// caller chooses which refs to exclude. The linked-to repository's URL
-// still points at an upstream SHA1 store, which has no way to resolve a
-// SHA256-rewritten gitlink, so rewriting would produce a tree that
-// fsck-passes but breaks `git submodule update`.
+// Objects are converted by package translate, as git converts them for
+// extensions.compatObjectFormat, so signatures are kept and each converted
+// object converts back to its SHA1 original. Submodules are not supported
+// yet, so any submodule gitlink fails the run before the target is written.
 //
 // The SHA1 → SHA256 mapping is preserved, so the original hashes stay
 // recoverable: by default as a refs/notes/sha1-origin notes ref in the
@@ -25,11 +23,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -42,6 +40,7 @@ import (
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/storer"
+	"github.com/go-git/go-git/v6/plumbing/transport"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 
 	gitsync "entire.io/entire/git-sync"
@@ -50,6 +49,8 @@ import (
 	"entire.io/entire/git-sync/internal/gitproto"
 	"entire.io/entire/git-sync/internal/planner"
 	"entire.io/entire/git-sync/internal/redact"
+	"entire.io/entire/git-sync/internal/translate"
+	"entire.io/entire/git-sync/internal/validation"
 )
 
 // Request describes a single SHA1 → SHA256 conversion.
@@ -65,7 +66,19 @@ type Request struct {
 	SourceURL                    string
 	SourceAuth                   gitsync.EndpointAuth
 	SourceFollowInfoRefsRedirect bool
-	TargetDir                    string
+
+	// TargetDir is where the SHA256 bare repository is written. It may be
+	// empty when TargetURL is set, and the conversion then goes to a
+	// temporary directory removed after a successful push.
+	TargetDir string
+
+	// TargetURL, when set, is an existing SHA256 repository the converted
+	// refs and objects are pushed to once the conversion, and --check when
+	// requested, succeed. Only refs the target lacks are created. A ref the
+	// target holds at another object fails the run before anything is
+	// pushed.
+	TargetURL  string
+	TargetAuth gitsync.EndpointAuth
 
 	AllRefs            bool
 	ExcludeRefPrefixes []string
@@ -86,6 +99,13 @@ type Request struct {
 	Progress     bool
 	Check        bool
 
+	// VerifyTips converts every converted ref tip back to SHA1 and checks
+	// that it matches the source tip, after the Check steps. A tip matches
+	// only when its whole history converts back byte for byte. It turns on
+	// Check and cannot be combined with RewriteMessages, whose rewritten
+	// objects no longer convert back.
+	VerifyTips bool
+
 	// SignMode selects the post-conversion attestation strategy. ""
 	// and SignModeNone sign nothing; SignModeTips runs
 	// `git tag -s converted/<branch> <tip>` for every converted branch,
@@ -103,9 +123,18 @@ type Request struct {
 	// rewriting external systems that reference old commit hashes.
 	MappingFile string
 
-	// SkipMessageRewrite disables the inline rewrite of SHA1 hashes found
-	// in commit and tag messages. Off by default (rewriting is on).
-	SkipMessageRewrite bool
+	// RewriteMessages rewrites SHA1 hashes found in commit and tag messages
+	// to the SHA256 hashes of the objects they name. Off by default: git's
+	// own conversion never touches messages, and a rewritten object no
+	// longer converts back to its original SHA1 object, so its signatures
+	// stop verifying.
+	RewriteMessages bool
+
+	// CommitHeaders names commit headers git does not convert that the
+	// conversion copies or translates instead of refusing the commit. An
+	// object a translated header names must be reachable from a converted
+	// ref, or the run fails.
+	CommitHeaders translate.Headers
 
 	// SkipOriginNotes disables the refs/notes/sha1-origin output that
 	// records each translated commit's original SHA1. Off by default
@@ -114,9 +143,15 @@ type Request struct {
 
 	// Out receives human-readable status lines. Nil means os.Stderr.
 	Out io.Writer
+
+	// Quiet drops the status lines. The Result, and so the summary the
+	// caller prints from it, is unaffected.
+	Quiet bool
 }
 
-// Counts tallies converted objects by kind.
+// Counts tallies converted objects by kind. Tags counts annotated tag
+// objects only. A lightweight tag is a ref naming a commit and has no
+// object of its own, see RefCounts.
 type Counts struct {
 	Blobs   int `json:"blobs"`
 	Trees   int `json:"trees"`
@@ -124,22 +159,101 @@ type Counts struct {
 	Tags    int `json:"tags"`
 }
 
+// String lists the object counts by kind.
+func (c Counts) String() string {
+	return fmt.Sprintf("%s, %s, %s, %s",
+		plural(c.Blobs, "blob", "blobs"), plural(c.Trees, "tree", "trees"),
+		plural(c.Commits, "commit", "commits"), plural(c.Tags, "annotated tag", "annotated tags"))
+}
+
+// RefCounts tallies converted refs by kind. AnnotatedTags is how many of
+// the Tags refs name a tag object rather than a commit. Other counts refs
+// outside refs/heads/ and refs/tags/, such as refs/notes/*.
+type RefCounts struct {
+	Branches      int `json:"branches"`
+	Tags          int `json:"tags"`
+	AnnotatedTags int `json:"annotatedTags"`
+	Other         int `json:"other"`
+}
+
+// countRefs sorts the converted refs by kind, reading each tip's object
+// type from reachable.
+func countRefs(desired map[plumbing.ReferenceName]planner.DesiredRef, reachable map[plumbing.Hash]plumbing.ObjectType) RefCounts {
+	var c RefCounts
+	for _, d := range desired {
+		switch {
+		case d.TargetRef.IsBranch():
+			c.Branches++
+		case d.TargetRef.IsTag():
+			c.Tags++
+			if reachable[d.SourceHash] == plumbing.TagObject {
+				c.AnnotatedTags++
+			}
+		default:
+			c.Other++
+		}
+	}
+	return c
+}
+
+// String lists the non-zero kinds, splitting tags into lightweight and
+// annotated.
+func (c RefCounts) String() string {
+	var parts []string
+	if c.Branches > 0 {
+		parts = append(parts, plural(c.Branches, "branch", "branches"))
+	}
+	if c.Tags > 0 {
+		var kinds []string
+		if light := c.Tags - c.AnnotatedTags; light > 0 {
+			kinds = append(kinds, formatCount(light)+" lightweight")
+		}
+		if c.AnnotatedTags > 0 {
+			kinds = append(kinds, formatCount(c.AnnotatedTags)+" annotated")
+		}
+		parts = append(parts, plural(c.Tags, "tag", "tags")+" ("+strings.Join(kinds, ", ")+")")
+	}
+	if c.Other > 0 {
+		parts = append(parts, plural(c.Other, "other ref", "other refs"))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // Result is the conversion summary, suitable for JSON output.
 type Result struct {
-	SourceURL            string   `json:"sourceUrl"`
-	TargetDir            string   `json:"targetDir"`
-	Protocol             string   `json:"protocol"`
-	RefsConverted        int      `json:"refsConverted"`
-	Counts               Counts   `json:"counts"`
-	SignaturesStripped   int      `json:"signaturesStripped"`
-	MessageRewrites      int      `json:"messageRewrites"`
-	AmbiguousMessageRefs []string `json:"ambiguousMessageRefs,omitempty"`
-	SkippedPullRefs      int      `json:"skippedPullRefs,omitempty"`
-	OriginNotesRef       string   `json:"originNotesRef,omitempty"`
-	MappingFile          string   `json:"mappingFile,omitempty"`
-	SignedTags           []string `json:"signedTags,omitempty"`
-	Checks               []Check  `json:"checks,omitempty"`
-	TempDir              string   `json:"tempDir,omitempty"`
+	SourceURL     string `json:"sourceUrl"`
+	TargetDir     string `json:"targetDir,omitempty"`
+	TargetURL     string `json:"targetUrl,omitempty"`
+	RefsPushed    int    `json:"refsPushed,omitempty"`
+	ObjectsPushed int    `json:"objectsPushed,omitempty"`
+	// pushRan says the push started, so RefsPushed is a count rather than
+	// a push that never happened.
+	pushRan              bool
+	Protocol             string    `json:"protocol"`
+	RefsConverted        int       `json:"refsConverted"`
+	Refs                 RefCounts `json:"refs"`
+	Head                 *Head     `json:"head,omitempty"`
+	Counts               Counts    `json:"counts"`
+	MessageRewrites      int       `json:"messageRewrites"`
+	AmbiguousMessageRefs []string  `json:"ambiguousMessageRefs,omitempty"`
+	SkippedPullRefs      int       `json:"skippedPullRefs,omitempty"`
+	OriginNotesRef       string    `json:"originNotesRef,omitempty"`
+	MappingFile          string    `json:"mappingFile,omitempty"`
+	SignedTags           []string  `json:"signedTags,omitempty"`
+	// KeptTags lists the attestation tags the target already held for the
+	// same commits, from an earlier run. They stay, so the tags of the same
+	// name in SignedTags never reach the target.
+	KeptTags []string `json:"keptTags,omitempty"`
+	Checks   []Check  `json:"checks,omitempty"`
+	TempDir  string   `json:"tempDir,omitempty"`
+}
+
+// Head is the branch the converted repository's HEAD points at, with the
+// commit it names before and after the conversion.
+type Head struct {
+	Ref    string `json:"ref"`
+	SHA1   string `json:"sha1"`
+	SHA256 string `json:"sha256"`
 }
 
 // Check is one named verification step from --check, with the result
@@ -156,6 +270,14 @@ type Check struct {
 	Skipped bool   `json:"skipped,omitempty"`
 	Detail  string `json:"detail,omitempty"`
 }
+
+// Names of the post-conversion checks runChecks reports.
+const (
+	checkConfig = "config"
+	checkHEAD   = "HEAD"
+	checkRefs   = "refs"
+	checkFsck   = "git fsck --full"
+)
 
 // previewMax caps how many items from a potentially-long list (ambiguous
 // prefixes, signed tags) are inlined into a Lines() summary before
@@ -174,57 +296,123 @@ func previewJoin(items []string, suffix string) string {
 		strings.Join(items[:previewMax], ", "), len(items)-previewMax, suffix)
 }
 
-// Lines satisfies the human-readable output contract used by other git-sync subcommands.
+// Lines satisfies the human-readable output contract used by other
+// git-sync subcommands. It is a block of labelled rows, printed after the
+// per-phase status lines, that records what the run produced. A run that
+// failed part way shows only the rows it reached.
 func (r Result) Lines() []string {
-	lines := []string{
-		"sha256 bare repo: " + r.TargetDir,
-		fmt.Sprintf("source: %s (%s)", r.SourceURL, r.Protocol),
-		fmt.Sprintf("converted: %d blobs, %d trees, %d commits, %d tags",
-			r.Counts.Blobs, r.Counts.Trees, r.Counts.Commits, r.Counts.Tags),
-		fmt.Sprintf("refs written: %d", r.RefsConverted),
+	var rows [][2]string
+	add := func(label, value string) { rows = append(rows, [2]string{label, value}) }
+
+	source := r.SourceURL
+	if r.Protocol != "" {
+		source += " (protocol " + r.Protocol + ")"
 	}
-	if r.SignaturesStripped > 0 {
-		// Mixes commit/tag signatures (GPG/SSH/X.509) and embedded
-		// mergetag headers — each counts as one signed artifact whose
-		// signature became invalid post-rewrite.
-		lines = append(lines, fmt.Sprintf("warning: stripped %d signature(s) / mergetag header(s); they no longer match the rewritten object content", r.SignaturesStripped))
+	add("source", source)
+	if r.TargetURL != "" {
+		add("target", r.TargetURL)
 	}
-	if r.MessageRewrites > 0 {
-		lines = append(lines, fmt.Sprintf("rewrote %d SHA1 hash reference(s) in commit/tag messages", r.MessageRewrites))
+	if r.TargetDir != "" {
+		add("repo", r.TargetDir+" (sha256, bare)")
 	}
-	if n := len(r.AmbiguousMessageRefs); n > 0 {
-		lines = append(lines, fmt.Sprintf("warning: %d ambiguous SHA1 hex prefix(es) in messages left unrewritten (look up via the mapping file): %s",
-			n, previewJoin(r.AmbiguousMessageRefs, "")))
+	// A run that failed before the conversion finished has nothing to count.
+	if r.Counts != (Counts{}) || r.RefsConverted > 0 {
+		add("objects", r.Counts.String())
+		refs := formatCount(r.RefsConverted) + " converted"
+		if kinds := r.Refs.String(); kinds != "" {
+			refs += ": " + kinds
+		}
+		add("refs", refs)
+		if r.pushRan {
+			add("", formatCount(r.RefsPushed)+" pushed")
+		}
 	}
-	if r.SkippedPullRefs > 0 {
-		lines = append(lines, fmt.Sprintf("excluded %d foreign pull/merge-request ref(s) (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*) from --all-refs; pass --include-pull-refs to convert them", r.SkippedPullRefs))
+	if r.Head != nil {
+		add("HEAD", r.Head.Ref)
+		add("", "sha1    "+r.Head.SHA1)
+		add("", "sha256  "+r.Head.SHA256)
 	}
 	if r.OriginNotesRef != "" {
-		lines = append(lines, fmt.Sprintf("origin notes ref: %s (use `git notes --ref=%s show <sha256>` to recover old SHA1)",
+		add("notes", fmt.Sprintf("%s maps each commit to its SHA1: git notes --ref=%s show <sha256>",
 			r.OriginNotesRef, strings.TrimPrefix(r.OriginNotesRef, "refs/notes/")))
 	}
 	if r.MappingFile != "" {
-		lines = append(lines, "mapping written to: "+r.MappingFile)
+		add("mapping", r.MappingFile)
 	}
 	if n := len(r.SignedTags); n > 0 {
-		lines = append(lines, fmt.Sprintf("signed %d branch attestation tag(s): %s",
-			n, previewJoin(r.SignedTags, "; full list in --json")))
+		add("signed", fmt.Sprintf("%s: %s", plural(n, "attestation tag", "attestation tags"),
+			previewJoin(r.SignedTags, "; full list in --json")))
+		if k := len(r.KeptTags); k > 0 {
+			add("", fmt.Sprintf("%s already on the target from an earlier run, kept instead: %s",
+				plural(k, "tag was", "tags were"), previewJoin(r.KeptTags, "; full list in --json")))
+		}
+	}
+	if r.MessageRewrites > 0 {
+		add("messages", fmt.Sprintf("rewrote %s in commit and tag messages",
+			plural(r.MessageRewrites, "SHA1 reference", "SHA1 references")))
+	}
+	if n := len(r.AmbiguousMessageRefs); n > 0 {
+		add("warning", fmt.Sprintf("%s in messages left unrewritten, look them up in the mapping file: %s",
+			plural(n, "ambiguous SHA1 prefix", "ambiguous SHA1 prefixes"), previewJoin(r.AmbiguousMessageRefs, "")))
+	}
+	if r.SkippedPullRefs > 0 {
+		add("skipped", plural(r.SkippedPullRefs, "pull/merge-request ref", "pull/merge-request refs")+
+			" (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*). Pass --include-pull-refs to convert them.")
 	}
 	if r.TempDir != "" {
-		lines = append(lines, "kept source objects: "+r.TempDir)
+		add("kept", "source objects in "+r.TempDir)
+	}
+
+	width := 0
+	for _, row := range rows {
+		width = max(width, len(row[0]))
+	}
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		lines = append(lines, fmt.Sprintf("%-*s  %s", width, row[0], row[1]))
 	}
 	return lines
 }
 
 // Run performs the conversion described by req.
-//
-//nolint:maintidx // Run is a linear orchestrator over distinct phases (fetch → discover → init → translate → refs → notes → mapping → sign → check); each phase is short and isolated. Splitting into helpers would obscure the pipeline rather than clarify it.
 func Run(ctx context.Context, req Request) (Result, error) {
+	out := req.Out
+	switch {
+	case req.Quiet:
+		out = io.Discard
+	case out == nil:
+		out = os.Stderr
+	}
+	st := newStatus(out, req.Progress)
+	// Verbose runs write protocol and sideband detail to stderr while a
+	// phase runs, which an in-place line would garble.
+	if req.Verbose {
+		st.live = false
+	}
+	res, err := run(ctx, req, st)
+	st.abort(err)
+	// Set the summary the caller prints next apart from the status lines.
+	if st.live {
+		fmt.Fprintln(out)
+	}
+	return res, err
+}
+
+//nolint:maintidx // run is a linear orchestrator over distinct phases (fetch, discover, init, translate, refs, notes, mapping, sign, check, push). Each phase is short and isolated, and splitting them into helpers would obscure the pipeline.
+func run(ctx context.Context, req Request, st *status) (Result, error) {
 	if req.SourceURL == "" {
 		return Result{}, errors.New("convert-sha256 requires --source-url")
 	}
-	if req.TargetDir == "" {
-		return Result{}, errors.New("convert-sha256 requires a target directory")
+	if req.TargetDir == "" && req.TargetURL == "" {
+		return Result{}, errors.New("convert-sha256 requires a target directory or a target URL")
+	}
+	if err := req.CommitHeaders.Validate(); err != nil {
+		return Result{}, err //nolint:wrapcheck // the message names the header.
+	}
+	if req.TargetURL != "" {
+		if err := validation.ValidateEndpoints(req.SourceURL, req.TargetURL); err != nil {
+			return Result{}, fmt.Errorf("validate endpoints: %w", err)
+		}
 	}
 	// Enforce the documented invariant: every branch and every tag is
 	// always converted. Otherwise the partial set could strand
@@ -238,15 +426,57 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	default:
 		return Result{}, fmt.Errorf("convert-sha256: unknown --sign-mode %q (valid: %s, %s)", req.SignMode, SignModeNone, SignModeTips)
 	}
-	out := req.Out
-	if out == nil {
-		out = os.Stderr
+	if req.VerifyTips && req.RewriteMessages {
+		return Result{}, errors.New("convert-sha256: --verify-tips cannot be combined with --rewrite-messages, whose rewritten commits and tags no longer convert back to their SHA1 originals")
 	}
 
-	targetCreated, err := ensureEmptyTarget(req.TargetDir)
+	// Probe the push target before any conversion work, so a wrong URL,
+	// missing credentials or a SHA1 target fail in seconds rather than
+	// after a long conversion. pushConverted reads the target again.
+	if req.TargetURL != "" {
+		p := st.begin("Checking "+redact.URL(req.TargetURL), nil)
+		conn, _, err := openTarget(ctx, req)
+		if err != nil {
+			return Result{}, err
+		}
+		_ = conn.Close()
+		p.done(redact.URL(req.TargetURL) + " is a reachable SHA256 repository")
+	}
+
+	targetDir := req.TargetDir
+	if targetDir == "" {
+		dir, err := os.MkdirTemp("", "git-sync-sha256-target-")
+		if err != nil {
+			return Result{}, fmt.Errorf("create temp dir: %w", err)
+		}
+		targetDir = dir
+	}
+	// removeTempTarget removes a temporary target directory when the run
+	// fails before the conversion completes. A completed conversion stays on
+	// disk if a later step fails, as one in a TargetDir would, and is
+	// removed once it has been pushed.
+	tempTarget := req.TargetDir == "" && !req.KeepSourceObjects
+	removeTempTarget := tempTarget
+	defer func() {
+		if removeTempTarget {
+			_ = os.RemoveAll(targetDir)
+		}
+	}()
+
+	targetCreated, err := ensureEmptyTarget(targetDir)
 	if err != nil {
 		return Result{}, err
 	}
+	// cleanupTarget restores the target directory to its state before the
+	// run when the conversion fails. A directory this run created is
+	// removed. One the user created, empty, keeps only what it held.
+	// --keep-source-objects keeps partial state for inspection.
+	cleanupTarget := true
+	defer func() {
+		if cleanupTarget && !req.KeepSourceObjects {
+			cleanupConvertedTarget(targetDir, targetCreated)
+		}
+	}()
 
 	tempDir, err := os.MkdirTemp("", "git-sync-sha256-src-")
 	if err != nil {
@@ -256,23 +486,6 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	defer func() {
 		if cleanupTemp {
 			_ = os.RemoveAll(tempDir)
-		}
-	}()
-
-	// cleanupTarget fires when set, undoing the SHA256 bare repo we
-	// initialize below. Without it, any error after PlainInit leaves
-	// config/objects/refs/HEAD behind, and the next retry hits
-	// ensureEmptyTarget's "not empty" refusal with no indication of how
-	// to recover. We restore the exact pre-run state: if this run created
-	// the target directory, remove it entirely; if the user pre-created it
-	// (empty — a mountpoint, or a dir whose ownership/ACLs they set up),
-	// remove only the entries we added and leave the directory in place.
-	// Suppressed by --keep-source-objects so users can inspect partial
-	// state.
-	cleanupTarget := false
-	defer func() {
-		if cleanupTarget && !req.KeepSourceObjects {
-			cleanupConvertedTarget(req.TargetDir, targetCreated)
 		}
 	}()
 
@@ -288,7 +501,16 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// exists to debug failures, so cleanupTemp must flip and TempDir
 	// must be in the result *before* any later error return; otherwise
 	// the temp store gets wiped on exactly the runs that need it.
-	res := Result{SourceURL: redactedSourceURL, TargetDir: req.TargetDir}
+	// A failed conversion removes the target unless --keep-source-objects
+	// is set, so the target is otherwise reported once the conversion
+	// completes.
+	res := Result{SourceURL: redactedSourceURL}
+	if req.KeepSourceObjects {
+		res.TargetDir = targetDir
+	}
+	if req.TargetURL != "" {
+		res.TargetURL = redact.URL(req.TargetURL)
+	}
 	if req.KeepSourceObjects {
 		cleanupTemp = false
 		res.TempDir = tempDir
@@ -309,6 +531,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		AllRefs:            req.AllRefs,
 		ExcludeRefPrefixes: effectiveExcludePrefixes(req.ExcludeRefPrefixes, req.AllRefs, req.IncludePullRefs),
 	}
+	listing := st.begin("Listing refs on "+redactedSourceURL, nil)
 	conn, refService, sourceRefList, err := openSource(ctx, req, planCfg)
 	if err != nil {
 		return res, err
@@ -328,12 +551,15 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// Surface how many pull/merge-request refs the default exclusion
 	// dropped, so an --all-refs run doesn't silently omit them. Only
 	// meaningful when we actually excluded them.
+	res.Protocol = refService.Protocol
+	listed := fmt.Sprintf("Found %s to convert on %s", plural(len(desired), "ref", "refs"), redactedSourceURL)
 	if req.AllRefs && !req.IncludePullRefs {
 		if skipped := countForeignPullRefs(sourceRefs); skipped > 0 {
 			res.SkippedPullRefs = skipped
-			fmt.Fprintf(out, "excluding %d foreign pull/merge-request ref(s) from --all-refs (pass --include-pull-refs to convert them) ...\n", skipped)
+			listed += ", skipping " + plural(skipped, "pull/merge-request ref", "pull/merge-request refs")
 		}
 	}
+	listing.done(listed)
 
 	// Refuse before any further I/O if the source carries refs that
 	// would collide with our side outputs. writeRefs runs before
@@ -344,75 +570,55 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	// Fetch into temp SHA1 store ------------------------------------------
-	fmt.Fprintf(out, "fetching %d ref(s) from %s ...\n", len(desired), redactedSourceURL)
+	fetching := st.begin("Fetching "+plural(len(desired), "ref", "refs"), nil)
 	gpDesired := convert.DesiredRefs(desired)
 	if err := refService.FetchToStore(ctx, srcRepo.Storer, conn, gpDesired, nil); err != nil &&
 		!errors.Is(err, git.NoErrAlreadyUpToDate) {
 		return res, fmt.Errorf("fetch source pack: %w", err)
 	}
+	fetching.done(fmt.Sprintf("Fetched %s over protocol %s", plural(len(desired), "ref", "refs"), refService.Protocol))
 
-	// Discover reachable set before initing the target. Submodule
-	// errors surface here, so a failed run leaves the target dir
-	// untouched (it was only ensured-empty so far) rather than half
-	// converted.
+	// Discover the reachable set before initializing the target, so a
+	// submodule fails the run before anything is converted.
 	rootSHA1s := make([]plumbing.Hash, 0, len(desired))
 	for _, d := range desired {
 		rootSHA1s = append(rootSHA1s, d.SourceHash)
 	}
-	fmt.Fprintln(out, "discovering reachable objects ...")
-	progressActive := req.Progress && isTTY(out)
-	var discCounter *atomic.Int64
-	var stopDisc func()
-	if progressActive {
-		c := new(atomic.Int64)
-		discCounter = c
-		stopDisc = startProgressTick(out, func() string {
-			return fmt.Sprintf("  discovered %d objects", c.Load())
-		})
-	}
+	discCounter := new(atomic.Int64)
+	discovering := st.begin("Walking history", func() string {
+		return formatCount(int(discCounter.Load())) + " objects"
+	})
 	reachable, err := discoverReachable(ctx, srcRepo.Storer, rootSHA1s, discCounter)
-	if stopDisc != nil {
-		stopDisc()
-	}
 	if err != nil {
-		return res, fmt.Errorf("discover reachable: %w", err)
+		return res, fmt.Errorf("discover reachable objects: %w", err)
 	}
+	discovering.done(fmt.Sprintf("Found %s reachable from them", plural(len(reachable), "object", "objects")))
 
 	// Discovery succeeded — safe to materialize the SHA256 target.
-	dstRepo, err := git.PlainInit(req.TargetDir, true, git.WithObjectFormat(formatcfg.SHA256))
+	dstRepo, err := git.PlainInit(targetDir, true, git.WithObjectFormat(formatcfg.SHA256))
 	if err != nil {
-		return res, fmt.Errorf("init SHA256 target at %s: %w", req.TargetDir, err)
+		return res, fmt.Errorf("init SHA256 target at %s: %w", targetDir, err)
 	}
-	// Anything that fails past here would leave the target dir
-	// non-empty (config + HEAD + maybe objects/refs), blocking a
-	// retry on ensureEmptyTarget; arm the deferred cleanup now.
-	cleanupTarget = true
-
-	tr, err := newTranslator(ctx, srcRepo.Storer, dstRepo.Storer, !req.SkipMessageRewrite, reachable)
+	tr, err := newTranslator(ctx, srcRepo.Storer, dstRepo.Storer, req.RewriteMessages, reachable)
 	if err != nil {
 		return res, err
 	}
-	fmt.Fprintln(out, "translating objects to sha256 ...")
-	var stopTr func()
-	if progressActive {
-		stopTr = startProgressTick(out, func() string {
-			return fmt.Sprintf("  translated %d blobs, %d trees, %d commits, %d tags",
-				tr.blobs.Load(), tr.trees.Load(), tr.commitsCount.Load(), tr.tags.Load())
-		})
-	}
+	tr.headers = req.CommitHeaders
+	translating := st.begin("Converting objects to SHA256", func() string {
+		done := tr.blobs.Load() + tr.trees.Load() + tr.commitsCount.Load() + tr.tags.Load()
+		return fmt.Sprintf("%s / %s", formatCount(int(done)), formatCount(len(reachable)))
+	})
 	for _, d := range desired {
 		if _, err := tr.translate(d.SourceHash); err != nil {
-			if stopTr != nil {
-				stopTr()
-			}
 			return res, fmt.Errorf("translate %s: %w", d.SourceRef, err)
 		}
 	}
-	if stopTr != nil {
-		stopTr()
-	}
+	counts := tr.snapshotCounts()
+	translating.done(fmt.Sprintf("Converted %s to SHA256: %s",
+		plural(counts.Blobs+counts.Trees+counts.Commits+counts.Tags, "object", "objects"), counts))
 
 	// Write refs ---------------------------------------------------------
+	writing := st.begin("Writing refs", nil)
 	refsWritten, err := writeRefs(dstRepo.Storer, desired, tr.mapping)
 	if err != nil {
 		return res, fmt.Errorf("write target refs: %w", err)
@@ -422,11 +628,23 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// defaults HEAD to refs/heads/master, which often doesn't exist
 	// (e.g. repos using "main"), and would then fail the --check HEAD
 	// step. See pickHEAD for the selection order.
-	if headRef := pickHEAD(refService.HeadTarget, desired); headRef != "" {
+	headRef := pickHEAD(refService.HeadTarget, desired)
+	if headRef != "" {
 		if err := dstRepo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, headRef)); err != nil {
 			return res, fmt.Errorf("set HEAD: %w", err)
 		}
+		for _, d := range desired {
+			if d.TargetRef == headRef {
+				res.Head = &Head{Ref: headRef.String(), SHA1: d.SourceHash.String(), SHA256: tr.mapping[d.SourceHash].String()}
+			}
+		}
 	}
+	res.Refs = countRefs(desired, reachable)
+	wrote := fmt.Sprintf("Wrote %s: %s", plural(refsWritten, "ref", "refs"), res.Refs)
+	if headRef != "" {
+		wrote += ". HEAD → " + headRef.String()
+	}
+	writing.done(wrote)
 
 	// The converted repo is now complete: every reachable object is
 	// written, all refs point at translated tips, and HEAD resolves.
@@ -438,11 +656,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	// the repo the user just built. Disarm the target cleanup here so those
 	// steps leave the converted repo on disk for inspection or re-run.
 	cleanupTarget = false
+	removeTempTarget = false
+	res.TargetDir = targetDir
 
-	res.Protocol = refService.Protocol
 	res.RefsConverted = refsWritten
-	res.Counts = tr.snapshotCounts()
-	res.SignaturesStripped = tr.signaturesStripped
+	res.Counts = counts
 	res.MessageRewrites = tr.messageRewrites
 	if len(tr.ambiguousMessageRefs) > 0 {
 		amb := make([]string, 0, len(tr.ambiguousMessageRefs))
@@ -454,6 +672,7 @@ func Run(ctx context.Context, req Request) (Result, error) {
 	}
 
 	if !req.SkipOriginNotes && len(tr.commits) > 0 {
+		noting := st.begin("Recording original SHA1s", nil)
 		notesRef, err := tr.writeOriginNotes(originNotesRef)
 		if err != nil {
 			return res, fmt.Errorf("write origin notes: %w", err)
@@ -462,17 +681,23 @@ func Run(ctx context.Context, req Request) (Result, error) {
 			return res, fmt.Errorf("set %s: %w", notesRef, err)
 		}
 		res.OriginNotesRef = notesRef
+		noting.done(fmt.Sprintf("Recorded the original SHA1 of %s in %s", plural(len(tr.commits), "commit", "commits"), notesRef))
 	}
 
 	if req.MappingFile != "" {
+		mapping := st.begin("Writing the SHA1 → SHA256 mapping", nil)
 		if err := tr.writeMappingFile(req.MappingFile); err != nil {
 			return res, fmt.Errorf("write mapping file: %w", err)
 		}
 		res.MappingFile = req.MappingFile
+		mapping.done("Wrote the SHA1 → SHA256 mapping to " + req.MappingFile)
 	}
 
 	if req.SignMode == SignModeTips {
-		signed, err := signBranchTips(ctx, out, req.TargetDir, req.SignKey, redactedSourceURL, desired)
+		signing := st.beginQuiet("Signing branch tips")
+		signed, err := signBranchTips(ctx, targetDir, req.SignKey, redactedSourceURL, desired, tr.lastNotesCommit, func(tag string) {
+			st.note("signing " + tag)
+		})
 		// signBranchTips returns the tags it had already created
 		// when it failed mid-iteration. Surface that partial list
 		// even on error so the caller can clean up — without it,
@@ -482,10 +707,30 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return res, fmt.Errorf("sign: %w", err)
 		}
+		signing.done(fmt.Sprintf("Signed %s under refs/tags/converted/", plural(len(signed), "branch tip", "branch tips")))
 	}
 
-	if req.Check {
-		fmt.Fprintln(out, "verifying output ...")
+	if req.Check || req.VerifyTips {
+		var tips []tip
+		total := len(tr.mapping)
+		if req.VerifyTips {
+			tips = make([]tip, 0, len(desired))
+			for _, d := range desired {
+				tips = append(tips, tip{Ref: d.TargetRef, SHA1: d.SourceHash, SHA256: tr.mapping[d.SourceHash]})
+			}
+			// verifyTips builds its own map of every object, as large as
+			// the mapping. Nothing after this point reads the mapping or
+			// the reachable set, so release both to keep peak memory near
+			// that of the conversion.
+			tr.mapping, tr.reachable, reachable = nil, nil, nil
+		}
+		verifyCounter := new(atomic.Int64)
+		verifying := st.begin("Verifying the converted repository", func() string {
+			if n := verifyCounter.Load(); n > 0 {
+				return fmt.Sprintf("%s / %s objects converted back", formatCount(int(n)), formatCount(total))
+			}
+			return ""
+		})
 		// Collect the side outputs this run actually wrote so the
 		// refs check knows which target refs to ignore. Anything not
 		// in here is assumed to be a translated source ref.
@@ -503,17 +748,22 @@ func Run(ctx context.Context, req Request) (Result, error) {
 				break
 			}
 		}
-		res.Checks = runChecks(ctx, req.TargetDir, dstRepo, refsWritten, sideOutputs, hasBranches)
-		for _, c := range res.Checks {
-			mark := "✓"
-			switch {
-			case !c.OK:
-				mark = "✗"
-			case c.Skipped:
-				mark = "○"
-			}
-			fmt.Fprintf(out, "  %s %s: %s\n", mark, c.Name, c.Detail)
+		res.Checks = runChecks(ctx, targetDir, dstRepo, refsWritten, sideOutputs, hasBranches, res.Head)
+		if req.VerifyTips {
+			res.Checks = append(res.Checks, verifyTips(ctx, dstRepo.Storer, req.CommitHeaders, tips, verifyCounter))
 		}
+		failed := 0
+		for _, c := range res.Checks {
+			if !c.OK {
+				failed++
+			}
+		}
+		if failed == 0 {
+			verifying.done("Verified the converted repository")
+		} else {
+			verifying.fail(fmt.Sprintf("Verification failed: %d of %d checks did not pass", failed, len(res.Checks)))
+		}
+		st.checks(res.Checks)
 		for _, c := range res.Checks {
 			if !c.OK {
 				// The conversion finished; a failed check is a
@@ -526,8 +776,34 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		}
 	}
 
+	if req.TargetURL != "" {
+		pushing := st.begin("Pushing to "+res.TargetURL, nil)
+		pushed, err := pushConverted(ctx, req, dstRepo.Storer, headRef, len(res.SignedTags) > 0)
+		res.pushRan = true
+		res.RefsPushed = pushed.Refs
+		res.ObjectsPushed = pushed.Objects
+		res.KeptTags = pushed.Kept
+		if err != nil {
+			return res, fmt.Errorf("push to target: %w", err)
+		}
+		msg := res.TargetURL + " already has every converted ref, nothing to push"
+		if pushed.Refs > 0 {
+			msg = fmt.Sprintf("Pushed %s and %s to %s",
+				plural(pushed.Refs, "ref", "refs"), plural(pushed.Objects, "object", "objects"), res.TargetURL)
+		}
+		if n := len(pushed.Kept); n > 0 {
+			msg += fmt.Sprintf(", kept %s from an earlier run", plural(n, "attestation tag", "attestation tags"))
+		}
+		pushing.done(msg)
+		if tempTarget {
+			_ = os.RemoveAll(targetDir)
+			res.TargetDir = ""
+		}
+	}
+
 	// Run completed successfully; the target dir is kept (cleanup was
-	// disarmed once the conversion completed above).
+	// disarmed once the conversion completed above) unless it was a
+	// temporary one for a push.
 	return res, nil
 }
 
@@ -540,7 +816,13 @@ func Run(ctx context.Context, req Request) (Result, error) {
 // stdin/stderr are inherited so gpg/ssh-agent prompts work
 // interactively. A failure short-circuits the run; tags signed before
 // the failure stay in the target repo.
-func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef) ([]string, error) {
+//
+// notesCommit is the refs/notes/sha1-origin commit this run wrote, or zero
+// when it wrote none.
+//
+// announce is called with each tag's ref name before it is signed, so a
+// passphrase prompt can be told apart from the next.
+func signBranchTips(ctx context.Context, targetDir, signKey, sourceURL string, desired map[plumbing.ReferenceName]planner.DesiredRef, notesCommit plumbing.Hash, announce func(tag string)) ([]string, error) {
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return nil, fmt.Errorf("git binary required to sign: %w", err)
@@ -560,18 +842,15 @@ func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sour
 	for _, refName := range branchNames {
 		shortName := plumbing.ReferenceName(refName).Short()
 		tagName := strings.TrimPrefix(attestationTagPrefix, "refs/tags/") + shortName
-		fmt.Fprintf(out, "signing %s ...\n", "refs/tags/"+tagName)
 
-		msg := fmt.Sprintf(
-			"SHA1 → SHA256 conversion attestation for %s.\n\n"+
-				"Source: %s\nProduced by git-sync convert-sha256.\n",
-			refName, sourceURL)
+		msg := attestationMessage(refName, sourceURL, desired[plumbing.ReferenceName(refName)].SourceHash, notesCommit)
 		args := []string{"-C", targetDir, "tag", "-s", "-m", msg}
 		if signKey != "" {
 			args = append(args, "-u", signKey)
 		}
 		args = append(args, tagName, refName)
 
+		announce("refs/tags/" + tagName)
 		cmd := exec.CommandContext(ctx, gitBin, args...)
 		// Deliberate departure from the req.Out plumbing the rest of
 		// Run uses: gpg/ssh-agent and pinentry need a real TTY for
@@ -591,6 +870,22 @@ func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sour
 	return signed, nil
 }
 
+// attestationMessage is the message of the attestation tag for refName.
+// The tag signs the SHA256 tip it points at. The message adds the SHA1
+// commit that tip was converted from, and the notes commit that maps the
+// whole history back to SHA1, so the signature covers both.
+func attestationMessage(refName, sourceURL string, sourceTip, notesCommit plumbing.Hash) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "SHA1 → SHA256 conversion attestation for %s.\n\n", refName)
+	fmt.Fprintf(&b, "Source: %s\n", sourceURL)
+	fmt.Fprintf(&b, "Source commit: %s\n", sourceTip)
+	if !notesCommit.IsZero() {
+		fmt.Fprintf(&b, "Origin notes: %s\n", notesCommit)
+	}
+	b.WriteString("Produced by git-sync convert-sha256.\n")
+	return b.String()
+}
+
 // runChecks performs lightweight verification of the converted repo.
 // Returns one Check per step. Callers print and/or fail-on-error based
 // on these. No early return so users see the full picture even when an
@@ -605,7 +900,10 @@ func signBranchTips(ctx context.Context, out io.Writer, targetDir, signKey, sour
 // false, this is a tags-only conversion and HEAD is left at the
 // PlainInit default (refs/heads/master, which won't exist); the HEAD
 // check is then a no-op rather than a guaranteed failure.
-func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refsExpected int, sideOutputs map[plumbing.ReferenceName]struct{}, hasBranches bool) []Check {
+//
+// head, when not nil, is the branch the conversion pointed HEAD at. The
+// HEAD check shows its SHA1 and SHA256 commits when HEAD resolves to it.
+func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refsExpected int, sideOutputs map[plumbing.ReferenceName]struct{}, hasBranches bool, head *Head) []Check {
 	checks := []Check{}
 
 	// 1. Config: extensions.objectformat = sha256. Parse the file
@@ -614,18 +912,18 @@ func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refs
 	cfgFile, err := os.Open(filepath.Join(targetDir, "config"))
 	switch {
 	case err != nil:
-		checks = append(checks, Check{Name: "config", OK: false, Detail: err.Error()})
+		checks = append(checks, Check{Name: checkConfig, OK: false, Detail: err.Error()})
 	default:
 		cfg := formatcfg.New()
 		decodeErr := formatcfg.NewDecoder(cfgFile).Decode(cfg)
 		_ = cfgFile.Close()
 		switch {
 		case decodeErr != nil:
-			checks = append(checks, Check{Name: "config", OK: false, Detail: fmt.Sprintf("parse config: %v", decodeErr)})
+			checks = append(checks, Check{Name: checkConfig, OK: false, Detail: fmt.Sprintf("parse config: %v", decodeErr)})
 		case !strings.EqualFold(cfg.Section("extensions").Option("objectformat"), "sha256"):
-			checks = append(checks, Check{Name: "config", OK: false, Detail: "extensions.objectformat = sha256 not set"})
+			checks = append(checks, Check{Name: checkConfig, OK: false, Detail: "extensions.objectformat = sha256 not set"})
 		default:
-			checks = append(checks, Check{Name: "config", OK: true, Detail: "extensions.objectformat = sha256"})
+			checks = append(checks, Check{Name: checkConfig, OK: true, Detail: "extensions.objectformat = sha256"})
 		}
 	}
 
@@ -634,19 +932,24 @@ func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refs
 	// HEAD to symlink to.
 	switch {
 	case !hasBranches:
-		checks = append(checks, Check{Name: "HEAD", OK: true, Skipped: true, Detail: "tags-only conversion; no branch to point at"})
+		checks = append(checks, Check{Name: checkHEAD, OK: true, Skipped: true, Detail: "tags-only conversion; no branch to point at"})
 	default:
-		head, err := repo.Reference(plumbing.HEAD, true)
+		resolved, err := repo.Reference(plumbing.HEAD, true)
 		switch {
 		case err != nil:
-			checks = append(checks, Check{Name: "HEAD", OK: false, Detail: err.Error()})
-		case head.Hash().IsZero():
-			checks = append(checks, Check{Name: "HEAD", OK: false, Detail: "resolves to zero hash"})
+			checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: err.Error()})
+		case resolved.Hash().IsZero():
+			checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: "resolves to zero hash"})
 		default:
-			if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, head.Hash()); err != nil {
-				checks = append(checks, Check{Name: "HEAD", OK: false, Detail: fmt.Sprintf("%s: %v", head.Hash(), err)})
+			hash := resolved.Hash().String()
+			if _, err := repo.Storer.EncodedObject(plumbing.AnyObject, resolved.Hash()); err != nil {
+				checks = append(checks, Check{Name: checkHEAD, OK: false, Detail: fmt.Sprintf("%s: %v", hash, err)})
 			} else {
-				checks = append(checks, Check{Name: "HEAD", OK: true, Detail: head.Hash().String()})
+				detail := hash
+				if head != nil && head.SHA256 == hash {
+					detail = fmt.Sprintf("%s\nsha1    %s\nsha256  %s", head.Ref, head.SHA1, head.SHA256)
+				}
+				checks = append(checks, Check{Name: checkHEAD, OK: true, Detail: detail})
 			}
 		}
 	}
@@ -661,7 +964,7 @@ func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refs
 	missing := ""
 	refs, err := repo.References()
 	if err != nil {
-		checks = append(checks, Check{Name: "refs", OK: false, Detail: err.Error()})
+		checks = append(checks, Check{Name: checkRefs, OK: false, Detail: err.Error()})
 	} else {
 		walkErr := refs.ForEach(func(r *plumbing.Reference) error {
 			if r.Type() != plumbing.HashReference {
@@ -681,35 +984,35 @@ func runChecks(ctx context.Context, targetDir string, repo *git.Repository, refs
 		})
 		switch {
 		case walkErr != nil:
-			checks = append(checks, Check{Name: "refs", OK: false, Detail: walkErr.Error()})
+			checks = append(checks, Check{Name: checkRefs, OK: false, Detail: walkErr.Error()})
 		case missing != "":
-			checks = append(checks, Check{Name: "refs", OK: false, Detail: missing})
+			checks = append(checks, Check{Name: checkRefs, OK: false, Detail: missing})
 		case resolved < refsExpected:
-			checks = append(checks, Check{Name: "refs", OK: false, Detail: fmt.Sprintf("only %d / %d refs resolved", resolved, refsExpected)})
+			checks = append(checks, Check{Name: checkRefs, OK: false, Detail: fmt.Sprintf("only %d / %d refs resolved", resolved, refsExpected)})
 		default:
-			checks = append(checks, Check{Name: "refs", OK: true, Detail: fmt.Sprintf("%d / %d resolve to objects", resolved, refsExpected)})
+			checks = append(checks, Check{Name: checkRefs, OK: true, Detail: fmt.Sprintf("%d / %d resolve to objects", resolved, refsExpected)})
 		}
 	}
 
 	// 4. git fsck --full (if git is on PATH).
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		checks = append(checks, Check{Name: "git fsck --full", OK: true, Skipped: true, Detail: "git not in PATH"})
+		checks = append(checks, Check{Name: checkFsck, OK: true, Skipped: true, Detail: "git not in PATH"})
 		return checks
 	}
 	cmd := exec.CommandContext(ctx, gitBin, "-C", targetDir, "fsck", "--full")
 	fsckOut, err := cmd.CombinedOutput()
 	switch {
 	case err != nil:
-		checks = append(checks, Check{Name: "git fsck --full", OK: false, Detail: fmt.Sprintf("%v\n%s", err, fsckOut)})
+		checks = append(checks, Check{Name: checkFsck, OK: false, Detail: fmt.Sprintf("%v\n%s", err, fsckOut)})
 	case fsckHasError(fsckOut):
 		// Belt-and-braces against a hypothetical git version that prints
 		// "error:" / "fatal:" lines but exits zero. Match line prefixes
 		// rather than a substring so a branch or path containing "error"
 		// in a benign dangling/warning line doesn't trip the check.
-		checks = append(checks, Check{Name: "git fsck --full", OK: false, Detail: strings.TrimSpace(string(fsckOut))})
+		checks = append(checks, Check{Name: checkFsck, OK: false, Detail: strings.TrimSpace(string(fsckOut))})
 	default:
-		checks = append(checks, Check{Name: "git fsck --full", OK: true, Detail: "clean"})
+		checks = append(checks, Check{Name: checkFsck, OK: true, Detail: "clean"})
 	}
 	return checks
 }
@@ -909,25 +1212,10 @@ func removeDirContents(dir string) {
 }
 
 func openSource(ctx context.Context, req Request, planCfg planner.PlanConfig) (gitproto.Conn, *gitproto.RefService, []*plumbing.Reference, error) {
-	ep, err := url.Parse(req.SourceURL)
+	conn, err := newSourceConn(req)
 	if err != nil {
-		// url.Parse wraps the raw URL in its error (`parse "<url>": ...`),
-		// which would leak embedded credentials (https://user:token@host)
-		// into status output, logs, and CI. Surface only the underlying reason.
-		return nil, nil, nil, fmt.Errorf("parse source URL: %w", redact.URLError(err))
+		return nil, nil, nil, err
 	}
-	if ep.Scheme != "http" && ep.Scheme != "https" {
-		return nil, nil, nil, fmt.Errorf("convert-sha256 currently supports HTTP/HTTPS sources only; got %q", ep.Scheme)
-	}
-	authMethod := auth.Resolve(auth.Endpoint{
-		Username:      req.SourceAuth.Username,
-		Token:         req.SourceAuth.Token,
-		BearerToken:   req.SourceAuth.BearerToken,
-		SkipTLSVerify: req.SourceAuth.SkipTLSVerify,
-	}, ep)
-	httpClient := &http.Client{Transport: gitproto.NewHTTPTransport(req.SourceAuth.SkipTLSVerify)}
-	conn := gitproto.NewHTTPConnWithClient(ep, "source", authMethod, httpClient)
-	conn.FollowInfoRefsRedirect = req.SourceFollowInfoRefsRedirect
 
 	mode := string(req.ProtocolMode)
 	if mode == "" {
@@ -939,7 +1227,77 @@ func openSource(ctx context.Context, req Request, planCfg planner.PlanConfig) (g
 		_ = conn.Close()
 		return nil, nil, nil, fmt.Errorf("list source refs: %w", err)
 	}
+	// The fetch reads the pack into a SHA1 store, which fails on a SHA256
+	// pack with a checksum error that does not name the cause.
+	format := svc.ObjectFormat()
+	if format == formatcfg.UnsetObjectFormat {
+		format = formatcfg.SHA1
+	}
+	if format != formatcfg.SHA1 {
+		_ = conn.Close()
+		return nil, nil, nil, fmt.Errorf("source repository uses %s objects; convert-sha256 converts sha1 repositories", format)
+	}
 	return conn, svc, refs, nil
+}
+
+// newSourceConn returns the connection to the source. See newConn.
+func newSourceConn(req Request) (gitproto.Conn, error) {
+	return newConn(req.SourceURL, req.SourceAuth, req.SourceFollowInfoRefsRedirect, "source")
+}
+
+// newTargetConn returns the connection to the repository the converted refs
+// are pushed to. See newConn.
+func newTargetConn(req Request) (gitproto.Conn, error) {
+	return newConn(req.TargetURL, req.TargetAuth, false, "target")
+}
+
+// newConn returns the connection to rawURL, labelled side ("source" or
+// "target"). The URL is parsed the way git and sync parse it, so an
+// SCP-style address such as git@host:repo.git is SSH and a bare path is a
+// local repository. HTTP and HTTPS use the native transport. SSH and local
+// repositories are not supported, and as in sync neither is handed to a
+// helper. Any other scheme, such as entire://, goes through the git remote
+// helper git-remote-<scheme>, as it does for sync. The helper is handed the
+// URL as given and owns authentication, so the auth flags and
+// --source-follow-info-refs-redirect do not apply to it.
+func newConn(rawURL string, endpointAuth gitsync.EndpointAuth, followRedirect bool, side string) (gitproto.Conn, error) {
+	ep, err := transport.ParseURL(rawURL)
+	if err != nil {
+		// The parse error can quote the raw URL, which would leak embedded
+		// credentials (https://user:token@host) into status output, logs,
+		// and CI. Surface only a reason that cannot carry the URL.
+		return nil, fmt.Errorf("parse %s URL: %w", side, redact.ParseError(err))
+	}
+	switch ep.Scheme {
+	case "http", "https":
+		// native HTTP transport, built below
+	case "ssh", "git+ssh":
+		err := fmt.Errorf("SSH %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
+		if side == "target" && !strings.Contains(rawURL, "://") && !strings.Contains(rawURL, "@") {
+			// git reads host:path as SSH, so a directory named out:2024
+			// lands here. Without a user part it is safe to repeat.
+			err = fmt.Errorf("%w. To write to a local directory with a colon in its name, start it with ./, as in ./%s", err, rawURL)
+		}
+		return nil, err
+	case "file", "":
+		return nil, fmt.Errorf("local %ss are not supported; use an HTTP(S) URL or a scheme with a git remote helper, such as entire://", side)
+	default:
+		helperPath, ok := gitproto.LookupRemoteHelper(ep.Scheme)
+		if !ok {
+			return nil, fmt.Errorf("no git-remote-%s found on PATH for a %s:// %s; it must be HTTP(S) or have a git remote helper", ep.Scheme, ep.Scheme, side)
+		}
+		return gitproto.NewHelperConn(helperPath, ep, rawURL, side), nil
+	}
+	authMethod := auth.Resolve(auth.Endpoint{
+		Username:      endpointAuth.Username,
+		Token:         endpointAuth.Token,
+		BearerToken:   endpointAuth.BearerToken,
+		SkipTLSVerify: endpointAuth.SkipTLSVerify,
+	}, ep)
+	httpClient := &http.Client{Transport: gitproto.NewHTTPTransport(endpointAuth.SkipTLSVerify)}
+	conn := gitproto.NewHTTPConnWithClient(ep, side, authMethod, httpClient)
+	conn.FollowInfoRefsRedirect = followRedirect
+	return conn, nil
 }
 
 // translator walks the SHA1 source store, rewrites object content with
@@ -951,7 +1309,7 @@ type translator struct {
 	// ctx is checked at the top of every translate() call so a Ctrl-C
 	// during a million-object conversion is responsive. It is the same
 	// context passed to Run() and is not stored to outlive its caller.
-	ctx context.Context //nolint:containedctx // translate() is recursive and not directly called by Run; threading ctx through every signature is noisier than a single field used for cancellation only.
+	ctx context.Context //nolint:containedctx // a single field used for cancellation only is less noisy than threading ctx through every signature.
 	src *filesystem.Storage
 	// dst is the SHA256-configured target store. Each translated object
 	// is built with dst.NewEncodedObject (which binds it to the target's
@@ -967,11 +1325,11 @@ type translator struct {
 	// the translation DFS in topological order.
 	reachable map[plumbing.Hash]plumbing.ObjectType
 	mapping   map[plumbing.Hash]plumbing.Hash
-	// inProgress detects cycles in the translation DFS. Real Git
-	// histories cannot form cycles (the parent/tree/tag-target edges
-	// are a DAG by construction, and SHA1 message-reference cycles are
-	// cryptographically infeasible), but a defensive guard turns
-	// surprising input into a clear error instead of a stack overflow.
+	// inProgress holds the objects on translate's stack whose
+	// references are still being converted. Meeting one again is a
+	// cycle. Parent, tree and tag-target edges cannot form one, but an
+	// abbreviated message reference can. The guard turns that into a
+	// clear error instead of an endless walk.
 	inProgress map[plumbing.Hash]struct{}
 	// commits records every translated commit's old SHA1, in DFS order,
 	// for use by writeOriginNotes. We track separately rather than walking
@@ -993,14 +1351,14 @@ type translator struct {
 	// Live counts updated atomically so the --progress ticker goroutine
 	// can sample them without racing against translation. Snapshot into
 	// a Counts struct at the end of the run.
-	blobs              atomic.Int64
-	trees              atomic.Int64
-	commitsCount       atomic.Int64
-	tags               atomic.Int64
-	signaturesStripped int
-	messageRewrites    int
-	rewriteMessages    bool
-	lastNotesCommit    plumbing.Hash
+	blobs           atomic.Int64
+	trees           atomic.Int64
+	commitsCount    atomic.Int64
+	tags            atomic.Int64
+	messageRewrites int
+	rewriteMessages bool
+	headers         translate.Headers
+	lastNotesCommit plumbing.Hash
 }
 
 func (t *translator) snapshotCounts() Counts {
@@ -1033,15 +1391,27 @@ func newTranslator(ctx context.Context, src storer.Storer, dst storer.EncodedObj
 	}, nil
 }
 
+// SubmoduleError reports a submodule gitlink in the history being
+// converted. convert-sha256 does not support submodules yet.
+type SubmoduleError struct {
+	Tree   plumbing.Hash
+	Name   string
+	Commit plumbing.Hash
+}
+
+func (e *SubmoduleError) Error() string {
+	return fmt.Sprintf("submodule %q (commit %s, in tree %s): convert-sha256 does not support submodules yet",
+		e.Name, e.Commit, e.Tree)
+}
+
 // discoverReachable walks every object reachable from roots (via tree
 // entries, commit tree+parent links, and tag targets) and returns a
 // (SHA1 → object type) map covering the full in-scope set.
 //
-// Submodule gitlinks: any submodule entry (mode 160000) fails the run
-// here, before the target bare repo is initialized — failing fast
-// keeps half-converted state off disk. Rewriting the gitlink to SHA256
-// would produce a tree the upstream .gitmodules repo can never
-// resolve, since it advertises only SHA1.
+// A submodule gitlink (mode 160000) fails the run, since submodules are not
+// supported yet. A gitlink names a commit in the repository .gitmodules
+// points at. That repository still serves SHA1 objects, so a gitlink
+// rewritten to SHA256 would name a commit no clone can fetch.
 //
 // Message-reference edges are not part of this pass; those are added
 // during translation, where the partial mapping is updated as we go.
@@ -1094,22 +1464,7 @@ func discoverReachable(ctx context.Context, src storer.Storer, roots []plumbing.
 			}
 			for _, e := range tree.Entries {
 				if e.Mode == filemode.Submodule {
-					// A submodule gitlink stores a hash that refers to a
-					// commit in a *different* repository — the one named
-					// by the matching .gitmodules URL. Even when that
-					// commit happens to be in our source store, the URL
-					// still points at an upstream SHA1 repo, so rewriting
-					// the gitlink to SHA256 produces a tree that fsck-
-					// passes but breaks `git submodule update` forever:
-					// the upstream advertises only SHA1 hashes. The only
-					// safe answer is to refuse and let the caller scope
-					// the offending ref out (or convert the submodule
-					// upstream first and re-point .gitmodules).
-					return nil, fmt.Errorf(
-						"tree %s contains a submodule gitlink %q at %s; convert-sha256 cannot rewrite submodule pointers "+
-							"because the linked-to repository would still advertise SHA1 hashes — "+
-							"exclude refs that reference it or convert the submodule repository first",
-						sha1, e.Name, e.Hash)
+					return nil, &SubmoduleError{Tree: sha1, Name: e.Name, Commit: e.Hash}
 				}
 				stack = append(stack, e.Hash)
 			}
@@ -1121,11 +1476,15 @@ func discoverReachable(ctx context.Context, src storer.Storer, roots []plumbing.
 			stack = append(stack, c.TreeHash)
 			stack = append(stack, c.ParentHashes...)
 		case plumbing.TagObject:
-			tag := &object.Tag{}
-			if err := tag.Decode(obj); err != nil {
-				return nil, fmt.Errorf("discover decode tag %s: %w", sha1, err)
+			raw, err := readObject(obj)
+			if err != nil {
+				return nil, fmt.Errorf("discover read tag %s: %w", sha1, err)
 			}
-			stack = append(stack, tag.Target)
+			target, err := translate.TagObject(raw, formatcfg.SHA1)
+			if err != nil {
+				return nil, fmt.Errorf("discover tag %s: %w", sha1, err)
+			}
+			stack = append(stack, target)
 		default:
 			return nil, fmt.Errorf("unexpected object type %v for %s during discovery", obj.Type(), sha1)
 		}
@@ -1133,51 +1492,66 @@ func discoverReachable(ctx context.Context, src storer.Storer, roots []plumbing.
 	return reachable, nil
 }
 
-// translate is intentionally recursive. Unlike discoverReachable's
-// purely-structural DFS, translate's edges are dynamic: tree entries,
-// commit parents, tag targets, *and* message-reference edges resolved
-// against the partial mapping built so far. Converting that to an
-// explicit work stack would require an "after-children" callback per
-// object type and is easy to get subtly wrong (re-encoding before all
-// referenced hashes are placed silently corrupts the message rewrite).
+// translate converts sha1 and every object it references, message
+// references included, and returns the SHA256 hash of sha1's conversion.
 //
-// Recursion depth is bounded by the longest dependency chain in the
-// source DAG — in practice the longest commit-parent chain, since
-// trees and tags add at most one frame each. Linux kernel history is
-// O(70k) commits along its deepest single-parent path; Go's growable
-// stacks comfortably absorb that (~tens of MiB). Cycle detection above
-// turns any unexpected graph shape into a clear error rather than a
-// stack-overflow crash.
+// It walks the references in post order with an explicit stack and not by
+// recursion. An object is converted only once every object it references
+// has a mapping, so a rewritten message names objects that are already
+// converted. Recursion takes stack frames for each parent, so a linear
+// history of a few hundred thousand commits could exhaust the Go stack.
 func (t *translator) translate(sha1 plumbing.Hash) (plumbing.Hash, error) {
-	// Cheap per-object cancellation check so Ctrl-C during a long
-	// conversion (kernel-scale: ~10M objects) returns promptly rather
-	// than running the whole DFS to completion.
-	if err := t.ctx.Err(); err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("translate %s: %w", sha1, err)
+	stack := []plumbing.Hash{sha1}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		// Cheap per-object cancellation check so Ctrl-C during a long
+		// conversion (kernel-scale: ~10M objects) returns promptly rather
+		// than running the whole walk to completion.
+		if err := t.ctx.Err(); err != nil {
+			clear(t.inProgress)
+			return plumbing.ZeroHash, fmt.Errorf("translate %s: %w", cur, err)
+		}
+		if _, ok := t.mapping[cur]; ok {
+			stack = stack[:len(stack)-1]
+			delete(t.inProgress, cur)
+			continue
+		}
+		missing, err := t.translateObject(cur)
+		if err != nil {
+			clear(t.inProgress)
+			return plumbing.ZeroHash, err
+		}
+		if len(missing) == 0 {
+			stack = stack[:len(stack)-1]
+			delete(t.inProgress, cur)
+			continue
+		}
+		t.inProgress[cur] = struct{}{}
+		for i := len(missing) - 1; i >= 0; i-- {
+			if _, busy := t.inProgress[missing[i]]; busy {
+				// Parent, tree and tag-target edges form a DAG, and a
+				// full-hash message reference cannot close a cycle. An
+				// abbreviated one can, so surface it instead of looping.
+				clear(t.inProgress)
+				return plumbing.ZeroHash, fmt.Errorf("translation cycle detected at %s", missing[i])
+			}
+			stack = append(stack, missing[i])
+		}
 	}
-	if newH, ok := t.mapping[sha1]; ok {
-		return newH, nil
-	}
-	if _, busy := t.inProgress[sha1]; busy {
-		// Real Git histories cannot form cycles via parent, tree, or
-		// tag-target edges (those are a DAG by construction), and
-		// SHA1 message-reference cycles are cryptographically
-		// infeasible (each commit's hash depends on its content,
-		// including any hash it embeds). A trip here would mean an
-		// unexpected graph shape; surface it instead of overflowing
-		// the stack.
-		return plumbing.ZeroHash, fmt.Errorf("translation cycle detected at %s", sha1)
-	}
-	t.inProgress[sha1] = struct{}{}
-	defer delete(t.inProgress, sha1)
+	return t.mapping[sha1], nil
+}
 
+// translateObject converts sha1 when every object it references has a
+// mapping. Otherwise it stores nothing and returns the references still to
+// convert, in the order the object names them.
+func (t *translator) translateObject(sha1 plumbing.Hash) ([]plumbing.Hash, error) {
 	obj, err := t.src.EncodedObject(plumbing.AnyObject, sha1)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("lookup %s: %w", sha1, err)
+		return nil, fmt.Errorf("lookup %s: %w", sha1, err)
 	}
 	switch obj.Type() { //nolint:exhaustive // OFSDelta/REFDelta/AnyObject/InvalidObject cannot reach a resolved storage.
 	case plumbing.BlobObject:
-		return t.translateBlob(sha1, obj)
+		return nil, t.translateBlob(sha1, obj)
 	case plumbing.TreeObject:
 		return t.translateTree(sha1, obj)
 	case plumbing.CommitObject:
@@ -1185,159 +1559,206 @@ func (t *translator) translate(sha1 plumbing.Hash) (plumbing.Hash, error) {
 	case plumbing.TagObject:
 		return t.translateTag(sha1, obj)
 	default:
-		return plumbing.ZeroHash, fmt.Errorf("unexpected object type %v for %s", obj.Type(), sha1)
+		return nil, fmt.Errorf("unexpected object type %v for %s", obj.Type(), sha1)
 	}
 }
 
-func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
-	r, err := src.Reader()
+func (t *translator) translateBlob(sha1 plumbing.Hash, src plumbing.EncodedObject) error {
+	body, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("blob reader: %w", err)
-	}
-	defer r.Close()
-	body, err := io.ReadAll(r)
-	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("blob read: %w", err)
+		return fmt.Errorf("blob %s: %w", sha1, err)
 	}
 	newHash, err := t.storeBlob(body)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("blob store: %w", err)
+		return fmt.Errorf("blob store: %w", err)
 	}
 	t.mapping[sha1] = newHash
 	t.blobs.Add(1)
-	return newHash, nil
+	return nil
 }
 
-func (t *translator) translateTree(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
-	tree := &object.Tree{}
-	if err := tree.Decode(src); err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("decode tree %s: %w", sha1, err)
-	}
-	for i, entry := range tree.Entries {
-		if entry.Mode == filemode.Submodule {
-			// Should not be reachable: discoverReachable refuses any
-			// submodule gitlink up-front. Keep this as a defensive
-			// guard so the rewrite path never silently produces a
-			// SHA256 tree whose gitlink points at a hash the
-			// .gitmodules upstream repo cannot resolve.
-			return plumbing.ZeroHash, fmt.Errorf(
-				"tree %s contains submodule gitlink %q at %s; convert-sha256 refuses to rewrite submodule pointers",
-				sha1, entry.Name, entry.Hash)
+// mapOID returns the MapFunc for one object being translated. It maps an
+// embedded object ID that already has a mapping, and adds one that does not
+// to missing. Gitlinks never reach it: discoverReachable refuses them
+// before anything is written.
+//
+// Every tree entry, parent and tag target is in t.reachable, since
+// discoverReachable followed them. A translated commit header is not
+// followed, by git or by discoverReachable, so an object it names may lie
+// outside the converted history. Nothing would keep such an object alive
+// on the target, and garbage collection could delete it, so it is refused.
+func (t *translator) mapOID(missing *[]plumbing.Hash) translate.MapFunc {
+	return func(oid plumbing.Hash, gitlink bool) (plumbing.Hash, error) {
+		if gitlink {
+			return plumbing.ZeroHash, fmt.Errorf("submodule commit %s: convert-sha256 does not support submodules yet", oid)
 		}
-		newH, err := t.translate(entry.Hash)
-		if err != nil {
-			return plumbing.ZeroHash, fmt.Errorf("tree %s entry %q: %w", sha1, entry.Name, err)
+		if _, ok := t.reachable[oid]; !ok {
+			return plumbing.ZeroHash, fmt.Errorf("%s is not reachable from a converted ref, so nothing would keep it on the target", oid)
 		}
-		tree.Entries[i].Hash = newH
+		if newHash, ok := t.mapping[oid]; ok {
+			return newHash, nil
+		}
+		// A missing object fails here, so the error names the object
+		// that references it.
+		if err := t.src.HasEncodedObject(oid); err != nil {
+			return plumbing.ZeroHash, fmt.Errorf("lookup %s: %w", oid, err)
+		}
+		*missing = append(*missing, oid)
+		return plumbing.ZeroHash, nil
 	}
-	newHash, err := t.store(tree.Encode)
+}
+
+// translateTree, translateCommit and translateTag convert an object as
+// git's object-file-convert.c does (see package translate), so signatures
+// are kept and the result converts back to the original SHA1 object. Each
+// returns the references still to convert instead when there are any.
+func (t *translator) translateTree(sha1 plumbing.Hash, src plumbing.EncodedObject) ([]plumbing.Hash, error) {
+	raw, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store tree %s: %w", sha1, err)
+		return nil, fmt.Errorf("tree %s: %w", sha1, err)
+	}
+	var missing []plumbing.Hash
+	content, err := translate.ConvertTree(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID(&missing))
+	if err != nil {
+		return nil, translate.NewObjectError(plumbing.TreeObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+	}
+	if len(missing) > 0 {
+		return missing, nil
+	}
+	newHash, err := t.storeRaw(plumbing.TreeObject, content)
+	if err != nil {
+		return nil, fmt.Errorf("store tree %s: %w", sha1, err)
 	}
 	t.mapping[sha1] = newHash
 	t.trees.Add(1)
-	return newHash, nil
+	return nil, nil
 }
 
-// stripSignatures clears a commit's or tag's signature fields, returning
-// true if either was set. Signatures sign over the original SHA1 byte
-// stream and cannot survive the rewrite. A transitional dual-hash object
-// can carry both the SHA1-form "gpgsig" (Signature) and "gpgsig-sha256"
-// (SignatureSHA256) for the same logical signature, so we clear both and
-// the caller counts the artifact once.
-func stripSignatures(sig, sigSHA256 *string) bool {
-	if *sig == "" && *sigSHA256 == "" {
-		return false
-	}
-	*sig = ""
-	*sigSHA256 = ""
-	return true
-}
-
-func (t *translator) translateCommit(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
-	c := &object.Commit{}
-	if err := c.Decode(src); err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("decode commit %s: %w", sha1, err)
-	}
-	newTree, err := t.translate(c.TreeHash)
+func (t *translator) translateCommit(sha1 plumbing.Hash, src plumbing.EncodedObject) ([]plumbing.Hash, error) {
+	raw, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("commit %s tree: %w", sha1, err)
+		return nil, fmt.Errorf("commit %s: %w", sha1, err)
 	}
-	c.TreeHash = newTree
-	for i, p := range c.ParentHashes {
-		newP, err := t.translate(p)
-		if err != nil {
-			return plumbing.ZeroHash, fmt.Errorf("commit %s parent %s: %w", sha1, p, err)
-		}
-		c.ParentHashes[i] = newP
-	}
-	if t.rewriteMessages {
-		rewritten, n, err := t.rewriteMessageRefs(c.Message, "commit", sha1)
-		if err != nil {
-			return plumbing.ZeroHash, err
-		}
-		if n > 0 {
-			c.Message = rewritten
-			t.messageRewrites += n
-		}
-	}
-	if stripSignatures(&c.Signature, &c.SignatureSHA256) {
-		t.signaturesStripped++
-	}
-	// "mergetag" extra headers embed a copy of a signed annotated tag with
-	// its own signature. Drop them too — they reference the pre-rewrite
-	// commit/tag content and cannot be re-signed here.
-	if len(c.ExtraHeaders) > 0 {
-		filtered := c.ExtraHeaders[:0]
-		for _, h := range c.ExtraHeaders {
-			if h.Key == "mergetag" {
-				t.signaturesStripped++
-				continue
-			}
-			filtered = append(filtered, h)
-		}
-		c.ExtraHeaders = filtered
-	}
-	newHash, err := t.store(c.Encode)
+	var missing []plumbing.Hash
+	content, err := translate.ConvertCommit(raw, formatcfg.SHA1, formatcfg.SHA256, t.headers, t.mapOID(&missing))
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store commit %s: %w", sha1, err)
+		return nil, translate.NewObjectError(plumbing.CommitObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+	}
+	if missing = append(missing, t.unmappedMessageRefs(content, "commit")...); len(missing) > 0 {
+		return missing, nil
+	}
+	content = t.rewriteMessage(content, "commit")
+	newHash, err := t.storeRaw(plumbing.CommitObject, content)
+	if err != nil {
+		return nil, fmt.Errorf("store commit %s: %w", sha1, err)
 	}
 	t.mapping[sha1] = newHash
 	t.commits = append(t.commits, sha1)
 	t.commitsCount.Add(1)
-	return newHash, nil
+	return nil, nil
 }
 
-func (t *translator) translateTag(sha1 plumbing.Hash, src plumbing.EncodedObject) (plumbing.Hash, error) {
-	tag := &object.Tag{}
-	if err := tag.Decode(src); err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("decode tag %s: %w", sha1, err)
-	}
-	newTarget, err := t.translate(tag.Target)
+func (t *translator) translateTag(sha1 plumbing.Hash, src plumbing.EncodedObject) ([]plumbing.Hash, error) {
+	raw, err := readObject(src)
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("tag %s target: %w", sha1, err)
+		return nil, fmt.Errorf("tag %s: %w", sha1, err)
 	}
-	tag.Target = newTarget
-	if t.rewriteMessages {
-		rewritten, n, err := t.rewriteMessageRefs(tag.Message, "tag", sha1)
-		if err != nil {
-			return plumbing.ZeroHash, err
-		}
-		if n > 0 {
-			tag.Message = rewritten
-			t.messageRewrites += n
-		}
-	}
-	if stripSignatures(&tag.Signature, &tag.SignatureSHA256) {
-		t.signaturesStripped++
-	}
-	newHash, err := t.store(tag.Encode)
+	var missing []plumbing.Hash
+	content, err := translate.ConvertTag(raw, formatcfg.SHA1, formatcfg.SHA256, t.mapOID(&missing))
 	if err != nil {
-		return plumbing.ZeroHash, fmt.Errorf("store tag %s: %w", sha1, err)
+		return nil, translate.NewObjectError(plumbing.TagObject, sha1, err) //nolint:wrapcheck // ObjectError names the object that failed.
+	}
+	if missing = append(missing, t.unmappedMessageRefs(content, "tag")...); len(missing) > 0 {
+		return missing, nil
+	}
+	content = t.rewriteMessage(content, "tag")
+	newHash, err := t.storeRaw(plumbing.TagObject, content)
+	if err != nil {
+		return nil, fmt.Errorf("store tag %s: %w", sha1, err)
 	}
 	t.mapping[sha1] = newHash
 	t.tags.Add(1)
-	return newHash, nil
+	return nil, nil
+}
+
+// messageSpan returns the bounds of the message the opt-in rewrite reads
+// in a converted commit or tag. A tag's body signature is left out. ok is
+// false when the object has no message.
+func messageSpan(content []byte, kind string) (lo, hi int, ok bool) {
+	eoh := bytes.Index(content, []byte("\n\n"))
+	if eoh < 0 {
+		return 0, 0, false
+	}
+	lo, hi = eoh+2, len(content)
+	if kind == "tag" {
+		hi = lo + translate.SignatureStart(content[lo:])
+	}
+	return lo, hi, true
+}
+
+// unmappedMessageRefs returns the commits and tags that the message of a
+// converted commit or tag names uniquely and that have no mapping yet. The
+// rewrite substitutes their SHA256 hashes, so they must be converted
+// first. That ordering lets a cross-branch reference (a cherry-pick, or a
+// revert of a sibling branch) resolve regardless of which branch ref
+// iteration processed first.
+func (t *translator) unmappedMessageRefs(content []byte, kind string) []plumbing.Hash {
+	if !t.rewriteMessages {
+		return nil
+	}
+	lo, hi, ok := messageSpan(content, kind)
+	if !ok {
+		return nil
+	}
+	var refs []plumbing.Hash
+	for _, tok := range hashPattern.FindAllString(string(content[lo:hi]), -1) {
+		if !couldBeHash(tok) {
+			continue
+		}
+		h, result := t.resolveMessageRef(tok)
+		if result != matchUnique {
+			continue
+		}
+		if _, mapped := t.mapping[h]; mapped || slices.Contains(refs, h) {
+			continue
+		}
+		refs = append(refs, h)
+	}
+	return refs
+}
+
+// rewriteMessage applies the opt-in message rewrite to a converted commit
+// or tag. A tag's body signature is left out of the rewrite.
+func (t *translator) rewriteMessage(content []byte, kind string) []byte {
+	if !t.rewriteMessages {
+		return content
+	}
+	lo, hi, ok := messageSpan(content, kind)
+	if !ok {
+		return content
+	}
+	rewritten, n := t.rewriteMessageRefs(string(content[lo:hi]))
+	if n == 0 {
+		return content
+	}
+	t.messageRewrites += n
+	out := make([]byte, 0, len(content)+len(rewritten)-(hi-lo))
+	out = append(out, content[:lo]...)
+	out = append(out, rewritten...)
+	return append(out, content[hi:]...)
+}
+
+func readObject(obj plumbing.EncodedObject) ([]byte, error) {
+	r, err := obj.Reader()
+	if err != nil {
+		return nil, fmt.Errorf("open reader: %w", err)
+	}
+	defer r.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("read: %w", err)
+	}
+	return b, nil
 }
 
 // store encodes an object into a fresh EncodedObject bound to the target
@@ -1373,19 +1794,24 @@ func (t *translator) store(encode func(plumbing.EncodedObject) error) (plumbing.
 // during conversion (blobs carry no hash references), so the bytes are
 // copied verbatim.
 func (t *translator) storeBlob(content []byte) (plumbing.Hash, error) {
+	return t.storeRaw(plumbing.BlobObject, content)
+}
+
+// storeRaw persists already encoded object content of type typ.
+func (t *translator) storeRaw(typ plumbing.ObjectType, content []byte) (plumbing.Hash, error) {
 	return t.store(func(o plumbing.EncodedObject) error {
-		o.SetType(plumbing.BlobObject)
+		o.SetType(typ)
 		o.SetSize(int64(len(content)))
 		w, err := o.Writer()
 		if err != nil {
-			return fmt.Errorf("blob writer: %w", err)
+			return fmt.Errorf("%s writer: %w", typ, err)
 		}
 		if _, err := w.Write(content); err != nil {
 			_ = w.Close()
-			return fmt.Errorf("write blob content: %w", err)
+			return fmt.Errorf("write %s content: %w", typ, err)
 		}
 		if err := w.Close(); err != nil {
-			return fmt.Errorf("close blob writer: %w", err)
+			return fmt.Errorf("close %s writer: %w", typ, err)
 		}
 		return nil
 	})
@@ -1396,11 +1822,19 @@ func (t *translator) storeBlob(content []byte) (plumbing.Hash, error) {
 // so messages that paste an uppercase or mixed-case hash (e.g. from
 // some commit graph viewers) still resolve — the lookup canonicalizes
 // to lowercase before checking the reachable set. We only rewrite a
-// match if the prefix uniquely identifies a commit or tag in the
-// reachable set, so false positives on incidental hex strings are
-// essentially impossible (a random hex would have to collide with a
-// real source SHA1).
+// match if couldBeHash accepts it and the prefix uniquely identifies a
+// commit or tag in the reachable set.
 var hashPattern = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
+
+// couldBeHash reports whether a hashPattern match is worth resolving. A
+// run of decimal digits shorter than a full SHA1 is far more often an
+// issue number, a date or a build number than an abbreviated hash. With
+// a million commits, a 7-digit number is the prefix of a commit about
+// once in 270 numbers, and every such hit would be rewritten. An
+// abbreviated hash with no letter a to f is left as written.
+func couldBeHash(tok string) bool {
+	return len(tok) == 40 || strings.ContainsAny(tok, "abcdefABCDEF")
+}
 
 // matchResult is the 3-state outcome of resolving a hex prefix in a
 // commit/tag message against the reachable set. We distinguish
@@ -1415,20 +1849,15 @@ const (
 	matchAmbiguous
 )
 
-// rewriteMessageRefs resolves the SHA1 hash references in a commit or tag
-// message and rewrites the unique in-scope ones to their full SHA256 hex,
-// in a single regex pass over msg. It first translates every referenced
-// object — adding it as an edge in the translation DFS so t.mapping holds
-// the object by the time we substitute. That ordering is what lets a
-// cross-branch reference (a cherry-pick, or a revert of a sibling branch)
-// resolve regardless of which branch ref iteration processed first; it is
-// the subtlest invariant in this file, which is why both translateCommit
-// and translateTag funnel through here instead of copying it.
+// rewriteMessageRefs rewrites the unique in-scope SHA1 hash references in
+// a commit or tag message to their full SHA256 hex, in a single regex pass
+// over msg. translate converts every object a message names uniquely
+// before the object holding the message, so t.mapping holds them here.
 //
-// kind ("commit"/"tag") and sha1 only frame a translate error. Returns the
-// rewritten message and the number of substitutions made. Ambiguous
-// prefixes are left in place and recorded in t.ambiguousMessageRefs so the
-// caller can surface a warning at the end of the run.
+// Returns the rewritten message and the number of substitutions made.
+// Ambiguous prefixes are left in place and recorded in
+// t.ambiguousMessageRefs so the caller can surface a warning at the end of
+// the run.
 //
 // Uniqueness is decided against t.reachable rather than t.mapping so that
 // abbreviated prefixes get the same verdict during translation as they
@@ -1440,52 +1869,32 @@ const (
 // to ~100k commits; slower past that. If this ever matters, build a
 // sorted-prefix index over reachable SHA1 hex strings once and binary
 // search.
-func (t *translator) rewriteMessageRefs(msg, kind string, sha1 plumbing.Hash) (string, int, error) {
+func (t *translator) rewriteMessageRefs(msg string) (string, int) {
 	spans := hashPattern.FindAllStringIndex(msg, -1)
 	if len(spans) == 0 {
-		return msg, 0, nil
+		return msg, 0
 	}
-	// Resolve every match once (resolveMessageRef is memoized), recording
-	// the unique in-scope refs to translate before any substitution.
-	type resolvedMatch struct {
-		lo, hi int
-		hash   plumbing.Hash
-		result matchResult
-	}
-	matches := make([]resolvedMatch, 0, len(spans))
-	seen := make(map[plumbing.Hash]struct{})
-	var refs []plumbing.Hash
-	for _, s := range spans {
-		hash, result := t.resolveMessageRef(msg[s[0]:s[1]])
-		matches = append(matches, resolvedMatch{lo: s[0], hi: s[1], hash: hash, result: result})
-		if result == matchUnique {
-			if _, dup := seen[hash]; !dup {
-				seen[hash] = struct{}{}
-				refs = append(refs, hash)
-			}
-		}
-	}
-	for _, ref := range refs {
-		if _, err := t.translate(ref); err != nil {
-			return "", 0, fmt.Errorf("%s %s message ref %s: %w", kind, sha1, ref, err)
-		}
-	}
-	// Rebuild msg, substituting each unique ref now present in the mapping.
 	var b strings.Builder
 	b.Grow(len(msg))
 	prev, count := 0, 0
-	for _, m := range matches {
-		b.WriteString(msg[prev:m.lo])
-		tok := msg[m.lo:m.hi]
-		switch m.result {
+	for _, s := range spans {
+		b.WriteString(msg[prev:s[0]])
+		tok := msg[s[0]:s[1]]
+		prev = s[1]
+		if !couldBeHash(tok) {
+			b.WriteString(tok)
+			continue
+		}
+		hash, result := t.resolveMessageRef(tok)
+		switch result {
 		case matchUnique:
-			if newHash, ok := t.mapping[m.hash]; ok {
+			if newHash, ok := t.mapping[hash]; ok {
 				b.WriteString(newHash.String())
 				count++
 			} else {
-				// reachable says this SHA1 is in scope but the DFS hasn't
-				// placed it. Shouldn't happen — we translated every ref
-				// above — so leave the original hex if it somehow does.
+				// translate maps every unique ref before the message that
+				// names it. Leave the original hex if one is somehow
+				// missing.
 				b.WriteString(tok)
 			}
 		case matchAmbiguous:
@@ -1494,10 +1903,9 @@ func (t *translator) rewriteMessageRefs(msg, kind string, sha1 plumbing.Hash) (s
 		case matchNone:
 			b.WriteString(tok)
 		}
-		prev = m.hi
 	}
 	b.WriteString(msg[prev:])
-	return b.String(), count, nil
+	return b.String(), count
 }
 
 // resolveCacheEntry holds a memoized (Hash, matchResult) pair from
@@ -1636,7 +2044,7 @@ func (t *translator) writeOriginNotes(refName string) (string, error) {
 	commit := &object.Commit{
 		Author:    sig,
 		Committer: sig,
-		Message:   "git-sync convert-sha256: SHA1 origin notes\n",
+		Message:   "git-sync convert-sha256: SHA1 origin notes\n" + t.headers.Trailers(),
 		TreeHash:  treeHash,
 	}
 	commitHash, err := t.store(commit.Encode)
@@ -1645,43 +2053,6 @@ func (t *translator) writeOriginNotes(refName string) (string, error) {
 	}
 	t.lastNotesCommit = commitHash
 	return refName, nil
-}
-
-// startProgressTick spawns a goroutine that, every 500 ms, rewrites a
-// single line in place on out with the string returned by render. The
-// returned stop function halts the goroutine and emits a trailing
-// newline so subsequent prints start on a fresh row.
-//
-// Only intended for TTY output: the rendered line uses '\r\x1b[K' to
-// overwrite itself, which looks fine on a terminal and ugly anywhere
-// else. Callers gate on isTTY before calling.
-func startProgressTick(out io.Writer, render func() string) func() {
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		t := time.NewTicker(500 * time.Millisecond)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				fmt.Fprintf(out, "\r\x1b[K%s", render())
-			}
-		}
-	}()
-	stopOnce := false
-	return func() {
-		if stopOnce {
-			return
-		}
-		stopOnce = true
-		close(stop)
-		<-done
-		// Last frame + newline so subsequent output is on a clean row.
-		fmt.Fprintf(out, "\r\x1b[K%s\n", render())
-	}
 }
 
 // isTTY reports whether w is a writable terminal. The --progress

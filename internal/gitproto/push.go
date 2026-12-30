@@ -16,6 +16,7 @@ import (
 
 	"entire.io/entire/git-sync/internal/sanitize"
 	"github.com/go-git/go-git/v6/plumbing"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/hash"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
@@ -221,6 +222,87 @@ func chunkRefUpdates(commands []PushCommand, limit int) [][]PushCommand {
 	return batches
 }
 
+// splitDeletes separates deletes from creates and updates, keeping the relative
+// order within each group.
+func splitDeletes(commands []PushCommand) (deletes, updates []PushCommand) {
+	for _, c := range commands {
+		if c.Delete {
+			deletes = append(deletes, c)
+		} else {
+			updates = append(updates, c)
+		}
+	}
+	return deletes, updates
+}
+
+// chunkPhase splits one phase of a split push, its deletes or its creates and
+// updates, into batches no larger than limit. Unlike chunkRefUpdates it returns
+// no batch for an empty phase, so that phase sends no request.
+func chunkPhase(commands []PushCommand, limit int) [][]PushCommand {
+	if len(commands) == 0 {
+		return nil
+	}
+	return chunkRefUpdates(commands, limit)
+}
+
+// IsRefRejection reports whether err is made up only of refs the target
+// refused, with no transport or other failure joined in. Such a push can go on
+// with its remaining refs.
+func IsRefRejection(err error) bool {
+	switch e := err.(type) { //nolint:errorlint // walks every layer of the wrap tree itself, which errors.As cannot.
+	case nil:
+		return false
+	case *RefRejectedError:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if !IsRefRejection(inner) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return IsRefRejection(e.Unwrap())
+	default:
+		return false
+	}
+}
+
+// pushDeletes sends the delete batches of a split push, ahead of its creates and
+// updates. A target checks a create against the refs it holds minus those
+// deleted in the same request. So a create of X sent before the request that
+// deletes X/y is refused.
+//
+// A delete the target refuses, such as its current branch or a protected one,
+// must not stall the rest of the mirror. So pushDeletes carries on with the
+// remaining batches, since a later delete may be the one that clears the way
+// for a create, and returns those refusals joined in rejected. The caller then
+// still sends the creates and updates. Any other error, such as a transport
+// failure, stops at once and comes back in err, and the caller sends nothing
+// more.
+func pushDeletes(
+	ctx context.Context,
+	conn Conn,
+	adv *packp.AdvRefs,
+	batches [][]PushCommand,
+	total int,
+	verbose bool,
+	statuses *pushStatusSink,
+) (rejected, err error) {
+	var refusals []error
+	for i, batch := range batches {
+		if err := pushCommandsBatch(ctx, conn, adv, batch, false, statuses); err != nil {
+			if !IsRefRejection(err) {
+				return errors.Join(refusals...), err
+			}
+			refusals = append(refusals, err)
+			continue
+		}
+		logRefUpdateBatch(conn, verbose, i+1, total, len(batch))
+	}
+	return errors.Join(refusals...), nil
+}
+
 // splitFirstBatch peels off the first batch (up to limit) so a push can carry
 // the pack with that batch and send the remainder as ref-only follow-ups. rest
 // is nil when commands already fit in a single request.
@@ -263,6 +345,20 @@ func (p *Pusher) PushObjects(ctx context.Context, commands []PushCommand, store 
 	return pushObjects(ctx, p.Conn, p.Adv, commands, store, hashes, p.MaxRefUpdates, p.Verbose, p.beginPush())
 }
 
+// ErrAtomicPushUnsupported is returned by PushObjectsAtomic when the target
+// does not advertise the atomic capability.
+var ErrAtomicPushUnsupported = errors.New("target does not support atomic pushes")
+
+// PushObjectsAtomic pushes like PushObjects, but in one receive-pack request
+// that asks the target to apply every command or none of them. It ignores
+// MaxRefUpdates, since splitting the commands would break that promise.
+func (p *Pusher) PushObjectsAtomic(ctx context.Context, commands []PushCommand, store storer.Storer, hashes []plumbing.Hash) error {
+	if !p.Adv.Capabilities.Supports(capability.Atomic) {
+		return ErrAtomicPushUnsupported
+	}
+	return pushObjectsBatch(ctx, p.Conn, p.Adv, commands, store, hashes, p.Verbose, p.beginPush(), true)
+}
+
 // buildUpdateRequest builds the receive-pack update request.
 func buildUpdateRequest(
 	adv *packp.AdvRefs,
@@ -276,13 +372,19 @@ func buildUpdateRequest(
 	if adv.Capabilities.Supports(capability.ReportStatus) {
 		req.Capabilities.Set(capability.ReportStatus)
 	}
+	// Echo the target's object-format: receive-pack treats a client that
+	// omits it as sha1 and refuses the push on a sha256 repository.
+	format := AdvRefsObjectFormat(adv)
+	if format != formatcfg.UnsetObjectFormat {
+		req.Capabilities.Set(capability.ObjectFormat, string(format))
+	}
 
 	hasDelete := false
 	hasUpdates := false
 	for _, cmd := range commands {
-		c := &packp.Command{Name: cmd.Name, Old: cmd.Old}
+		c := &packp.Command{Name: cmd.Name, Old: wireHash(cmd.Old, format)}
 		if cmd.Delete {
-			c.New = plumbing.ZeroHash
+			c.New = wireHash(plumbing.ZeroHash, format)
 			hasDelete = true
 		} else {
 			c.New = cmd.New
@@ -346,6 +448,9 @@ func annotateLeaseFailure(err error) error {
 // failure. Test for it with errors.Is(err, ErrTargetRefMoved); the concrete
 // error in the chain is a *RefRejectedError. Re-exported publicly as
 // gitsync.ErrTargetRefMoved.
+//
+// A split push that goes on past refused deletes joins every refusal into one
+// error, so a match can sit next to permanent refusals in the same error.
 var ErrTargetRefMoved = errors.New("target ref moved concurrently")
 
 // RefRejectedError is a single per-ref "ng" status returned by the target's
@@ -557,6 +662,14 @@ func sendReceivePack(
 		}
 		if statuses.fatalRejections() {
 			if err := report.Error(); err != nil {
+				// git-sync never asks for an atomic push, so a target that
+				// refused one ref still applied the others it reported "ok".
+				// Record those before failing, so a caller can tell what
+				// landed. Refusals stay unrecorded: in strict mode they are
+				// the error. An unpack failure applied nothing.
+				if report.UnpackStatus == "ok" {
+					statuses.record(report)
+				}
 				return fmt.Errorf("report-status: %w", asRefRejectedError(annotateLeaseFailure(err)))
 			}
 			// Nothing was refused and refusals are fatal, so this nil really
@@ -585,9 +698,12 @@ func sendReceivePack(
 // A push within the per-request ref-update limit (see effectiveMaxRefUpdates)
 // is a single atomic receive-pack request. A larger push is split: the
 // materialized pack — which carries every object for the whole push — rides
-// with the first batch of object-bearing commands, then the remaining refs (and
-// any deletes) move as ref-only updates because the objects are already
-// committed.
+// with the first batch of object-bearing commands, and the remaining refs move
+// as ref-only updates because the objects are already committed. Deletes go in
+// their own requests before any of that, so a create is never refused for a
+// ref that a later request would have removed (see pushDeletes). If the
+// updates then fail on their own, for example on a timeout or a pack size
+// limit, the deleted refs are already gone. The next sync converges.
 func pushObjects(
 	ctx context.Context,
 	conn Conn,
@@ -601,34 +717,30 @@ func pushObjects(
 ) error {
 	limit := effectiveMaxRefUpdates(maxRefUpdates)
 	if len(commands) <= limit {
-		return pushObjectsBatch(ctx, conn, adv, commands, store, hashes, verbose, statuses)
+		return pushObjectsBatch(ctx, conn, adv, commands, store, hashes, verbose, statuses, false)
 	}
 
-	updates := make([]PushCommand, 0, len(commands))
-	var deletes []PushCommand
-	for _, c := range commands {
-		if c.Delete {
-			deletes = append(deletes, c)
-		} else {
-			updates = append(updates, c)
-		}
+	deletes, updates := splitDeletes(commands)
+	deleteBatches := chunkPhase(deletes, limit)
+	first, rest := splitFirstBatch(updates, limit)
+	restBatches := chunkPhase(rest, limit)
+	total := len(deleteBatches) + len(restBatches)
+	if len(first) > 0 {
+		total++
 	}
-
-	if len(updates) > 0 {
-		first, rest := splitFirstBatch(updates, limit)
-		if err := pushObjectsBatch(ctx, conn, adv, first, store, hashes, verbose, statuses); err != nil {
-			return err
-		}
-		if len(rest) > 0 {
-			if err := pushCommands(ctx, conn, adv, rest, maxRefUpdates, verbose, statuses); err != nil {
-				return err
-			}
-		}
+	rejected, err := pushDeletes(ctx, conn, adv, deleteBatches, total, verbose, statuses)
+	if err != nil {
+		return errors.Join(rejected, err)
 	}
-	if len(deletes) > 0 {
-		return pushCommands(ctx, conn, adv, deletes, maxRefUpdates, verbose, statuses)
+	if len(first) == 0 {
+		return rejected
 	}
-	return nil
+	if err := pushObjectsBatch(ctx, conn, adv, first, store, hashes, verbose, statuses, false); err != nil {
+		return errors.Join(rejected, err)
+	}
+	done := len(deleteBatches) + 1
+	logRefUpdateBatch(conn, verbose, done, total, len(first))
+	return errors.Join(rejected, pushCommandBatches(ctx, conn, adv, restBatches, done, total, verbose, statuses))
 }
 
 // pushObjectsBatch encodes the selected objects into a pack and sends one
@@ -651,10 +763,14 @@ func pushObjectsBatch(
 	hashes []plumbing.Hash,
 	verbose bool,
 	statuses *pushStatusSink,
+	atomic bool,
 ) error {
 	req, _, hasUpdates, err := buildUpdateRequest(adv, commands, verbose)
 	if err != nil {
 		return err
+	}
+	if atomic {
+		req.Capabilities.Set(capability.Atomic)
 	}
 	if !hasUpdates {
 		return sendReceivePack(ctx, conn, req, nil, verbose, statuses)
@@ -675,14 +791,18 @@ func pushObjectsBatch(
 	go func() {
 		cw := &countingWriter{w: pw}
 		stopWrite := startPackWriteProgress(cw, progressDest)
-		defer stopWrite()
 		enc := packfile.NewEncoder(cw, store, useRefDeltas,
 			packfile.WithObjectSelector(precomputedSelector{objects: objects}))
+		var closeErr error
 		if _, err := enc.Encode(hashes, 10); err != nil {
-			done <- pw.CloseWithError(fmt.Errorf("encode packfile: %w", err))
-			return
+			closeErr = pw.CloseWithError(fmt.Errorf("encode packfile: %w", err))
+		} else {
+			closeErr = pw.Close()
 		}
-		done <- pw.Close()
+		// Finish the progress line before signalling done. The caller may
+		// write to the same progress writer as soon as it receives.
+		stopWrite()
+		done <- closeErr
 	}()
 
 	err = sendReceivePack(ctx, conn, req, pr, verbose, statuses)
@@ -888,6 +1008,9 @@ func pushPack(
 // commands; an explicit empty pack satisfies them and stays valid for servers
 // that tolerate the pack-less form. Delete-only pushes carry no pack, as git
 // requires.
+//
+// Commands within the per-request limit go in one request. A larger push sends
+// every delete before the creates and updates (see pushDeletes).
 func pushCommands(
 	ctx context.Context,
 	conn Conn,
@@ -897,15 +1020,41 @@ func pushCommands(
 	verbose bool,
 	statuses *pushStatusSink,
 ) error {
-	batches := chunkRefUpdates(commands, effectiveMaxRefUpdates(maxRefUpdates))
+	limit := effectiveMaxRefUpdates(maxRefUpdates)
+	if len(commands) <= limit {
+		return pushCommandBatches(ctx, conn, adv, [][]PushCommand{commands}, 0, 1, verbose, statuses)
+	}
+	deletes, updates := splitDeletes(commands)
+	deleteBatches := chunkPhase(deletes, limit)
+	updateBatches := chunkPhase(updates, limit)
+	total := len(deleteBatches) + len(updateBatches)
+	rejected, err := pushDeletes(ctx, conn, adv, deleteBatches, total, verbose, statuses)
+	if err != nil {
+		return errors.Join(rejected, err)
+	}
+	return errors.Join(rejected, pushCommandBatches(ctx, conn, adv, updateBatches, len(deleteBatches), total, verbose, statuses))
+}
+
+// pushCommandBatches sends each batch as its own ref-only request, stopping at
+// the first error. done is the number of batches of the same push already sent
+// and total the number in the whole push, both used for progress.
+func pushCommandBatches(
+	ctx context.Context,
+	conn Conn,
+	adv *packp.AdvRefs,
+	batches [][]PushCommand,
+	done, total int,
+	verbose bool,
+	statuses *pushStatusSink,
+) error {
 	for i, batch := range batches {
-		// Ref-only batches carry no useful target progress; suppress the empty
-		// sideband (verbose=false) and report completion ourselves so a large
-		// push doesn't spew a bare "target:" line per batch.
+		// Ref-only batches carry no useful target progress. So suppress the
+		// empty sideband (verbose=false) and report completion here, which
+		// keeps a large push from printing a bare "target:" line per batch.
 		if err := pushCommandsBatch(ctx, conn, adv, batch, false, statuses); err != nil {
 			return err
 		}
-		logRefUpdateBatch(conn, verbose, i+1, len(batches), len(batch))
+		logRefUpdateBatch(conn, verbose, done+i+1, total, len(batch))
 	}
 	return nil
 }
@@ -953,10 +1102,30 @@ func buildEmptyPack(algo crypto.Hash) []byte {
 // checksum matches the target's advertised object format: SHA-256 repositories
 // get a 32-byte trailer; everything else uses the 20-byte SHA-1 trailer.
 func emptyPack(adv *packp.AdvRefs) []byte {
-	if vals := adv.Capabilities.Get(capability.ObjectFormat); len(vals) > 0 && vals[0] == "sha256" {
+	if AdvRefsObjectFormat(adv) == formatcfg.SHA256 {
 		return emptyPackSHA256
 	}
 	return emptyPackSHA1
+}
+
+// zeroHashSHA256 is the null object id of a sha256 repository. plumbing.ZeroHash
+// is format-unset and encodes as 40 hex zeros, which a sha256 receive-pack
+// rejects as a malformed id.
+var zeroHashSHA256, _ = plumbing.FromHex(strings.Repeat("0", 64))
+
+// wireHash returns h as it must appear in a receive-pack command for a
+// repository of the given object format. Only the null id needs rewriting:
+// a real id already carries its own length.
+//
+// In go-git v6 an id carries its format, so a sha256 null id is not == to
+// plumbing.ZeroHash, which is format-unset. Test for a null id with IsZero,
+// never == plumbing.ZeroHash: the comparison is silently false for any id
+// read from a sha256 remote.
+func wireHash(h plumbing.Hash, format formatcfg.ObjectFormat) plumbing.Hash {
+	if format == formatcfg.SHA256 && h.IsZero() {
+		return zeroHashSHA256
+	}
+	return h
 }
 
 // progressSink returns a line-prefixing io.Writer suitable for

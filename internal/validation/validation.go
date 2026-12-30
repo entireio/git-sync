@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"entire.io/entire/git-sync/internal/redact"
 	"github.com/go-git/go-git/v6/plumbing"
 )
 
@@ -17,6 +18,21 @@ func ValidateIncludeRefPrefixes(prefixes []string) error {
 	for _, p := range prefixes {
 		if p = strings.TrimSpace(p); !strings.HasPrefix(p, "refs/") {
 			return fmt.Errorf("include ref prefix %q must start with refs/", p)
+		}
+	}
+	return nil
+}
+
+// ValidateIndependentHistoryRefPrefixes requires every entry, after trimming
+// surrounding whitespace, to start with refs/. That catches the common
+// mistakes (a blank entry, a name missing refs/) that would otherwise
+// quietly keep the full have list. It does not prove an entry can match:
+// prefixes are literal, so one like refs/foo* passes and matches only names
+// that contain the asterisk.
+func ValidateIndependentHistoryRefPrefixes(prefixes []string) error {
+	for _, p := range prefixes {
+		if p = strings.TrimSpace(p); !strings.HasPrefix(p, "refs/") {
+			return fmt.Errorf("independent history ref prefix %q must start with refs/", p)
 		}
 	}
 	return nil
@@ -50,7 +66,9 @@ func ValidateEndpoints(sourceURL, targetURL string) error {
 		return nil
 	}
 	if src == dst {
-		return fmt.Errorf("source and target must not be the same repository: %s", src)
+		// src keeps the userinfo of anything but an HTTP(S) URL, so report
+		// the redacted input instead.
+		return fmt.Errorf("source and target must not be the same repository: %s", redact.URL(strings.TrimSpace(sourceURL)))
 	}
 	return nil
 }

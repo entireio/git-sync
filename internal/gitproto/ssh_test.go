@@ -88,9 +88,143 @@ func TestSSHConnRequestInfoRefsHonorsUserConfigAndProtocolV2(t *testing.T) {
 	}
 
 	logLine := env.logLines(t)[0]
-	if got, want := logLine, "example.com\tGIT_PROTOCOL='version=2' git-upload-pack '/repo.git'"; got != want {
+	if got, want := logLine, "example.com\tgit-upload-pack '/repo.git'"; got != want {
 		t.Fatalf("ssh invocation = %q, want %q", got, want)
 	}
+	if got, want := env.optLines(t)[0], "BatchMode=yes SendEnv=GIT_PROTOCOL\tversion=2"; got != want {
+		t.Fatalf("ssh options and GIT_PROTOCOL = %q, want %q", got, want)
+	}
+}
+
+// v2 rides the ssh env; v1 doesn't.
+func TestSSHRPCProtocolEnv(t *testing.T) {
+	t.Setenv("GIT_PROTOCOL", "version=2")
+	env := newSSHShimEnvWith(t, "0000")
+	conn := newSSHTestConn(t, "ssh://example.com/repo.git", env.script)
+
+	for _, v2 := range []bool{true, false} {
+		reader, err := conn.PostRPCStreamBody(t.Context(), "git-upload-pack", strings.NewReader("body"), v2, "fetch")
+		if err != nil {
+			t.Fatalf("PostRPCStreamBody(v2=%v): %v", v2, err)
+		}
+		if _, err := io.ReadAll(reader); err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatalf("close response: %v", err)
+		}
+	}
+	if _, err := conn.RequestInfoRefs(t.Context(), "git-upload-pack", ""); err != nil {
+		t.Fatalf("RequestInfoRefs v1: %v", err)
+	}
+
+	want := []string{
+		"BatchMode=yes SendEnv=GIT_PROTOCOL\tversion=2",
+		"BatchMode=yes\t",
+		"BatchMode=yes\t",
+	}
+	if got := env.optLines(t); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("ssh options and GIT_PROTOCOL = %q, want %q", got, want)
+	}
+	for i, line := range env.logLines(t) {
+		if got, want := line, "example.com\tgit-upload-pack '/repo.git'"; got != want {
+			t.Fatalf("ssh invocation %d = %q, want %q", i+1, got, want)
+		}
+	}
+}
+
+// Auto mode negotiates v2 or falls back.
+func TestSSHAutoNegotiation(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	repo := newSSHTestRepo(t)
+	for _, tc := range []struct {
+		name   string
+		accept bool
+		want   string
+	}{
+		{"server accepts GIT_PROTOCOL", true, "v2"},
+		{"server ignores GIT_PROTOCOL", false, "v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := newSSHLocalServer(t, tc.accept)
+			conn := newSSHTestConn(t, "ssh://example.com"+repo, script)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			refs, svc, err := ListSourceRefs(ctx, conn, "auto", []string{"refs/heads/"})
+			if err != nil {
+				t.Fatalf("ListSourceRefs: %v", err)
+			}
+			if svc.Protocol != tc.want {
+				t.Fatalf("negotiated protocol = %q, want %q", svc.Protocol, tc.want)
+			}
+			if svc.HeadTarget != "refs/heads/main" {
+				t.Fatalf("HEAD target = %q, want refs/heads/main", svc.HeadTarget)
+			}
+			found := false
+			for _, ref := range refs {
+				found = found || ref.Name() == "refs/heads/main"
+			}
+			if !found {
+				t.Fatalf("refs/heads/main missing from %v", refs)
+			}
+		})
+	}
+}
+
+// newSSHTestRepo makes a one-commit repository.
+func newSSHTestRepo(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main", dir},
+		{"-C", dir, "commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.CommandContext(t.Context(), "git", args...)
+		cmd.Env = append(os.Environ(),
+			"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (output %q)", args, err, out)
+		}
+	}
+	return dir
+}
+
+// newSSHLocalServer fakes ssh and sshd.
+func newSSHLocalServer(t *testing.T, accept bool) string {
+	t.Helper()
+	// Like sshd: forward only if accepted.
+	forward := ""
+	if !accept {
+		forward = "sendenv=\"\""
+	}
+	script := filepath.Join(t.TempDir(), "ssh-local.sh")
+	content := strings.Join([]string{
+		"#!/bin/sh",
+		"sendenv=\"\"",
+		"while [ \"$1\" = \"-o\" ]; do",
+		"  if [ \"$2\" = \"SendEnv=GIT_PROTOCOL\" ]; then sendenv=1; fi",
+		"  shift 2",
+		"done",
+		"if [ \"$1\" = \"--\" ]; then shift; fi",
+		forward,
+		"if [ -z \"$sendenv\" ]; then unset GIT_PROTOCOL; fi",
+		// Reject env-prefixed commands, like GitHub.
+		"case \"$2\" in git-upload-pack\\ *) ;; *) echo \"Invalid command: $2\" >&2; exit 1;; esac",
+		"PATH=\"$(git --exec-path):$PATH\"",
+		"exec /bin/sh -c \"$2\"",
+	}, "\n")
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write ssh shim: %v", err)
+	}
+	return script
 }
 
 func TestSSHConnRequestInfoRefsSupportsSCPStyleAndPort(t *testing.T) {
@@ -178,7 +312,7 @@ func TestSSHRemoteCommandQuotesShellMetacharacters(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseURL(%q): %v", tc.raw, err)
 			}
-			got, err := sshRemoteCommand(ep, "git-upload-pack", "")
+			got, err := sshRemoteCommand(ep, "git-upload-pack")
 			if err != nil {
 				t.Fatalf("sshRemoteCommand: %v", err)
 			}
@@ -209,7 +343,7 @@ func TestSSHRemoteCommandSurvivesShellInterpretation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseURL(%q): %v", raw, err)
 			}
-			remoteCommand, err := sshRemoteCommand(ep, "git-upload-pack", "")
+			remoteCommand, err := sshRemoteCommand(ep, "git-upload-pack")
 			if err != nil {
 				t.Fatalf("sshRemoteCommand: %v", err)
 			}
@@ -250,7 +384,7 @@ func writeShellStub(t *testing.T, path, body string) {
 }
 
 func TestSSHConnPostRPCStreamBodyCanBeCalledRepeatedly(t *testing.T) {
-	env := newSSHShimEnv(t)
+	env := newSSHShimEnvWith(t, "0000")
 	conn := newSSHTestConn(t, "ssh://example.com/repo.git", env.script)
 
 	reader1, err := conn.PostRPCStreamBody(t.Context(), "git-upload-pack", strings.NewReader("first-body"), false, "fetch one")
@@ -291,6 +425,71 @@ func TestSSHConnPostRPCStreamBodyCanBeCalledRepeatedly(t *testing.T) {
 	}
 }
 
+// GitHub drops requests sent mid-advertisement.
+func TestSSHConnPostRPCStreamBodyWaitsForAdvertisement(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "strict-ssh.sh")
+	bodyFile := filepath.Join(dir, "body")
+	// The marker appears just before the closing flush-pkt, so a body read
+	// that finds it missing came before the advertisement was read.
+	marker := filepath.Join(dir, "advertised")
+	content := strings.Join([]string{
+		"#!/bin/sh",
+		"printf '0009hello'",
+		"sleep 0.2",
+		": >" + shellQuote(marker),
+		"printf '0000'",
+		"cat >" + shellQuote(bodyFile),
+		"printf 'response'",
+	}, "\n")
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write shim: %v", err)
+	}
+	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
+
+	body := &markerCheckedReader{t: t, marker: marker, Reader: strings.NewReader("request")}
+	reader, err := conn.PostRPCStreamBody(t.Context(), "git-upload-pack", body, false, "fetch")
+	if err != nil {
+		t.Fatalf("PostRPCStreamBody: %v", err)
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatalf("close response: %v", err)
+	}
+	if string(data) != "response" {
+		t.Fatalf("response = %q, want %q", data, "response")
+	}
+	sent, err := os.ReadFile(bodyFile)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(sent) != "request" {
+		t.Fatalf("request body = %q, want %q", sent, "request")
+	}
+}
+
+// markerCheckedReader fails the test if it is read before marker exists.
+type markerCheckedReader struct {
+	io.Reader
+
+	t       *testing.T
+	marker  string
+	checked bool
+}
+
+func (r *markerCheckedReader) Read(p []byte) (int, error) {
+	if !r.checked {
+		r.checked = true
+		if _, err := os.Stat(r.marker); err != nil {
+			r.t.Errorf("request body read before the advertisement finished: %v", err)
+		}
+	}
+	return r.Reader.Read(p)
+}
+
 func TestSSHConnRequestInfoRefsHonorsContext(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "ssh-sleep.sh")
@@ -314,7 +513,7 @@ func TestSSHConnRequestInfoRefsHonorsContext(t *testing.T) {
 func TestSSHConnPostRPCStreamBodyHonorsContext(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "ssh-read-sleep.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat >/dev/null\nsleep 5\n"), 0o755); err != nil {
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '0000'\ncat >/dev/null\nsleep 5\n"), 0o755); err != nil {
 		t.Fatalf("write script: %v", err)
 	}
 
@@ -322,7 +521,12 @@ func TestSSHConnPostRPCStreamBodyHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
 
+	// The deadline can expire before the shim advertises (a new script's
+	// first exec is slow on macOS), and then PostRPCStreamBody reports it.
 	reader, err := conn.PostRPCStreamBody(ctx, "git-upload-pack", strings.NewReader("body"), false, "fetch")
+	if errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
 	if err != nil {
 		t.Fatalf("PostRPCStreamBody: %v", err)
 	}
@@ -331,6 +535,42 @@ func TestSSHConnPostRPCStreamBodyHonorsContext(t *testing.T) {
 	}
 	if err := reader.Close(); err == nil || !strings.Contains(err.Error(), "context deadline exceeded") {
 		t.Fatalf("reader.Close error = %v, want context deadline exceeded", err)
+	}
+}
+
+func TestSSHConnPostRPCStreamBodyAdvertisementHonorsContext(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "ssh-partial-advert.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '0009hel'\nsleep 5\n"), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	conn := newSSHTestConn(t, "ssh://example.com/repo.git", script)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+
+	_, err := conn.PostRPCStreamBody(ctx, "git-upload-pack", strings.NewReader("body"), false, "fetch")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("PostRPCStreamBody error = %v, want context deadline exceeded", err)
+	}
+}
+
+func TestSSHRPCStreamCloseReportsContextOverCopyError(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	copyErr := make(chan error, 1)
+	copyErr <- errors.New("write |1: broken pipe")
+	stream := &sshRPCStream{
+		ctx:     ctx,
+		stdout:  closeReaderFunc(func() error { return nil }),
+		wait:    func() error { return errors.New("signal: killed") },
+		copyErr: copyErr,
+		stderr:  &sshCommandError{},
+	}
+	if err := stream.Close(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close error = %v, want context canceled", err)
 	}
 }
 
@@ -363,6 +603,7 @@ func TestRequestInfoRefsCleansUpWhenStdinCloseFails(t *testing.T) {
 type sshShimEnv struct {
 	script     string
 	logFile    string
+	optsFile   string
 	bodyPrefix string
 }
 
@@ -378,8 +619,15 @@ func (f closeReaderFunc) Close() error             { return f() }
 
 func newSSHShimEnv(t *testing.T) sshShimEnv {
 	t.Helper()
+	return newSSHShimEnvWith(t, "")
+}
+
+// advert is printed before reading stdin.
+func newSSHShimEnvWith(t *testing.T, advert string) sshShimEnv {
+	t.Helper()
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "ssh.log")
+	optsFile := filepath.Join(dir, "opts.log")
 	countFile := filepath.Join(dir, "count")
 	bodyPrefix := filepath.Join(dir, "body-")
 	script := filepath.Join(dir, "ssh-shim.sh")
@@ -392,9 +640,12 @@ func newSSHShimEnv(t *testing.T) sshShimEnv {
 		"dest=\"\"",
 		"remote=\"\"",
 		"port=\"\"",
-		"if [ \"$1\" = \"-o\" ]; then",
+		"opts=\"\"",
+		"while [ \"$1\" = \"-o\" ]; do",
+		"  opts=\"$opts $2\"",
 		"  shift 2",
-		"fi",
+		"done",
+		"printf '%s\\t%s\\n' \"${opts# }\" \"${GIT_PROTOCOL-}\" >>" + shellQuote(optsFile),
 		"if [ \"$1\" = \"-p\" ]; then",
 		"  port=\"$2\"",
 		"  shift 2",
@@ -409,13 +660,14 @@ func newSSHShimEnv(t *testing.T) sshShimEnv {
 		"fi",
 		"remote=\"$2\"",
 		"printf '%s\\t%s\\n' \"$dest\" \"$remote\" >>" + shellQuote(logFile),
+		"printf '%s' " + shellQuote(advert),
 		"cat >" + shellQuote(bodyPrefix) + "\"$count\"",
 		"printf 'response-%s' \"$count\"",
 	}, "\n")
 	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
 		t.Fatalf("write ssh shim: %v", err)
 	}
-	return sshShimEnv{script: script, logFile: logFile, bodyPrefix: bodyPrefix}
+	return sshShimEnv{script: script, logFile: logFile, optsFile: optsFile, bodyPrefix: bodyPrefix}
 }
 
 func newSSHTestConn(t *testing.T, rawURL, script string) *SSHConn {
@@ -437,11 +689,22 @@ func newSSHTestConn(t *testing.T, rawURL, script string) *SSHConn {
 
 func (e sshShimEnv) logLines(t *testing.T) []string {
 	t.Helper()
-	data, err := os.ReadFile(e.logFile)
+	return readLogLines(t, e.logFile)
+}
+
+// optLines lists "-o" values and GIT_PROTOCOL.
+func (e sshShimEnv) optLines(t *testing.T) []string {
+	t.Helper()
+	return readLogLines(t, e.optsFile)
+}
+
+func readLogLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read log: %v", err)
 	}
-	trimmed := strings.TrimSpace(string(data))
+	trimmed := strings.TrimRight(string(data), "\n")
 	if trimmed == "" {
 		return nil
 	}

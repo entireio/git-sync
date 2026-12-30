@@ -18,10 +18,30 @@ import (
 // but is not a *RefRejectedError. So prefer errors.Is when you only need the
 // cause, and treat a successful errors.As(*RefRejectedError) as best-effort.
 //
+// A push that goes on past refused refs joins every refusal into one error. So
+// errors.Is(err, ErrTargetRefMoved) is true when any one of them is a
+// concurrent move, while others in the same error may be permanent, such as a
+// refused delete of a protected branch. A match means the run is worth
+// retrying, not that every refusal in it was benign.
+//
 // This is the supported way to distinguish a racing concurrent push from a
 // genuine push failure; prefer it over inspecting the error message text, which
 // is free-form and server-specific.
 var ErrTargetRefMoved = gitproto.ErrTargetRefMoved
+
+// ErrObjectFormatMismatch is returned (wrapped) when the source and target
+// repositories use different object formats, for example a sha1 source and a
+// sha256 target. git-sync relays the source's object ids and packs unchanged
+// and cannot convert between formats, so the run stops once both formats are
+// known, before anything is fetched. The error names both formats. Retrying
+// does not help: the target must be recreated in the source's format. Test for
+// it with errors.Is.
+var ErrObjectFormatMismatch = gitproto.ErrObjectFormatMismatch
+
+// ErrUnsupportedObjectFormat is returned (wrapped) when the source or target
+// advertises an object format other than sha1 or sha256. Test for it with
+// errors.Is.
+var ErrUnsupportedObjectFormat = gitproto.ErrUnsupportedObjectFormat
 
 // RefRejectedError is a single per-ref "ng" status returned by the target's
 // receive-pack report-status, reachable with errors.As. Ref is the rejected ref

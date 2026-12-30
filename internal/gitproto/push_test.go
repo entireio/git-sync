@@ -88,25 +88,6 @@ func TestProgressSinkNilWhenNotVerbose(t *testing.T) {
 	}
 }
 
-func TestOpenV2PackStreamCloseClosesBody(t *testing.T) {
-	body := &trackingReadCloser{
-		ReadCloser: io.NopCloser(bytes.NewBufferString(
-			FormatPktLine("packfile\n"),
-		)),
-	}
-
-	rc, err := openV2PackStream(body, false, nil)
-	if err != nil {
-		t.Fatalf("openV2PackStream: %v", err)
-	}
-	if err := rc.Close(); err != nil {
-		t.Fatalf("close pack stream: %v", err)
-	}
-	if !body.closed {
-		t.Fatal("expected underlying body to be closed")
-	}
-}
-
 // fakeReceivePackServer returns an httptest.Server that responds to
 // git-receive-pack POST requests. If reportErr is non-empty, the
 // report-status will indicate failure.
@@ -474,6 +455,47 @@ func TestBuildUpdateRequest(t *testing.T) {
 	}
 }
 
+// A sha256 receive-pack refuses a push that omits object-format, and parses a
+// null id as 64 hex zeros; plumbing.ZeroHash encodes as 40.
+func TestBuildUpdateRequestSHA256Target(t *testing.T) {
+	adv := &packp.AdvRefs{}
+	adv.Capabilities.Set(capability.ReportStatus)
+	adv.Capabilities.Set(capability.DeleteRefs)
+	adv.Capabilities.Set(capability.ObjectFormat, "sha256")
+
+	newHash := plumbing.NewHash(strings.Repeat("a", 64))
+	oldHash := plumbing.NewHash(strings.Repeat("b", 64))
+	req, _, _, err := buildUpdateRequest(adv, []PushCommand{
+		{Name: "refs/heads/main", Old: plumbing.ZeroHash, New: newHash},
+		{Name: "refs/heads/old", Old: oldHash, Delete: true},
+	}, false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"sha256"}, req.Capabilities.Get(capability.ObjectFormat))
+
+	var buf bytes.Buffer
+	require.NoError(t, req.Encode(&buf))
+	zero := strings.Repeat("0", 64)
+	require.Contains(t, buf.String(), zero+" "+newHash.String()+" refs/heads/main")
+	require.Contains(t, buf.String(), oldHash.String()+" "+zero+" refs/heads/old")
+}
+
+// A sha1 target keeps the 40-hex null id and gets no object-format unless it
+// advertised one.
+func TestBuildUpdateRequestSHA1TargetUnchanged(t *testing.T) {
+	adv := &packp.AdvRefs{}
+	adv.Capabilities.Set(capability.ReportStatus)
+
+	req, _, _, err := buildUpdateRequest(adv, []PushCommand{
+		{Name: "refs/heads/main", New: plumbing.NewHash(strings.Repeat("a", 40))},
+	}, false)
+	require.NoError(t, err)
+	require.False(t, req.Capabilities.Supports(capability.ObjectFormat))
+
+	var buf bytes.Buffer
+	require.NoError(t, req.Encode(&buf))
+	require.Contains(t, buf.String(), strings.Repeat("0", 40)+" "+strings.Repeat("a", 40)+" refs/heads/main")
+}
+
 func TestBuildUpdateRequestDeleteWithoutCapability(t *testing.T) {
 	adv := &packp.AdvRefs{}
 	// No delete-refs capability.
@@ -744,6 +766,7 @@ func TestAsRefRejectedError_ToleratesPointerCommandStatusErr(t *testing.T) {
 type recordedPush struct {
 	commands int
 	pack     []byte
+	atomic   bool
 }
 
 // pushRecorder is a receive-pack server that records every request, so a test
@@ -773,7 +796,9 @@ func (rec *pushRecorder) server(t *testing.T) *httptest.Server {
 		}
 
 		rec.mu.Lock()
-		rec.pushes = append(rec.pushes, recordedPush{commands: len(req.Commands), pack: rest})
+		rec.pushes = append(rec.pushes, recordedPush{
+			commands: len(req.Commands), pack: rest, atomic: req.Capabilities.Supports(capability.Atomic),
+		})
 		rec.mu.Unlock()
 
 		w.WriteHeader(http.StatusOK)
@@ -1099,6 +1124,35 @@ func TestPusherWithoutOnRejectionKeepsRejectionsFatal(t *testing.T) {
 	}
 }
 
+// A strict push fails on the first "ng", but the push is not atomic: the
+// target still applied the refs it reported "ok", and LastOutcome must say so.
+func TestPusherStrictFailureRecordsAppliedRefs(t *testing.T) {
+	main := plumbing.ReferenceName("refs/heads/main")
+	other := plumbing.ReferenceName("refs/heads/other")
+	var mu sync.Mutex
+	deny := main
+	srv := refReportServer(t, &mu, &deny, "deny creating a protected branch")
+	defer srv.Close()
+
+	adv := &packp.AdvRefs{}
+	adv.Capabilities.Set(capability.ReportStatus)
+	pusher := NewPusher(connForServer(t, srv), adv, false)
+
+	hash := plumbing.NewHash("1111111111111111111111111111111111111111")
+	if err := pusher.PushCommands(t.Context(), []PushCommand{
+		{Name: main, Old: plumbing.ZeroHash, New: hash},
+		{Name: other, Old: plumbing.ZeroHash, New: hash},
+	}); err == nil {
+		t.Fatal("a per-ref ng must stay fatal when the caller installed no OnRejection")
+	}
+	if outcome, _ := pusher.LastOutcome(other); outcome != RefOutcomeApplied {
+		t.Errorf("LastOutcome(%s) = %v, want applied: the target reported ok", other, outcome)
+	}
+	if outcome, _ := pusher.LastOutcome(main); outcome != RefOutcomeUnknown {
+		t.Errorf("LastOutcome(%s) = %v, want unknown: strict mode does not record refusals", main, outcome)
+	}
+}
+
 func TestPusherOutcomeUnknownWhenReportOmitsRef(t *testing.T) {
 	main := plumbing.ReferenceName("refs/heads/main")
 	other := plumbing.ReferenceName("refs/heads/other")
@@ -1139,5 +1193,63 @@ func TestPusherOutcomeUnknownWhenReportOmitsRef(t *testing.T) {
 	}
 	if outcome, reason := pusher.LastOutcome(other); outcome != RefOutcomeUnknown {
 		t.Errorf("LastOutcome(%s) = (%v, %q), want unknown: the target never mentioned it", other, outcome, reason)
+	}
+}
+
+func TestPushObjectsAtomicSendsOneAtomicRequest(t *testing.T) {
+	t.Parallel()
+
+	rec := &pushRecorder{}
+	srv := rec.server(t)
+	defer srv.Close()
+	adv := &packp.AdvRefs{}
+	adv.Capabilities.Set(capability.Atomic)
+	pusher := NewPusher(connForServer(t, srv), adv, false)
+	pusher.MaxRefUpdates = 1
+
+	if err := pusher.PushObjectsAtomic(t.Context(), makeCreateCommands(3), memory.NewStorage(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.pushes) != 1 || rec.pushes[0].commands != 3 || !rec.pushes[0].atomic {
+		t.Fatalf("pushes = %+v, want one atomic request with all 3 commands", rec.pushes)
+	}
+}
+
+func TestPushObjectsAtomicRequiresCapability(t *testing.T) {
+	t.Parallel()
+
+	pusher := NewPusher(nil, &packp.AdvRefs{}, false)
+	err := pusher.PushObjectsAtomic(t.Context(), makeCreateCommands(1), memory.NewStorage(), nil)
+	if !errors.Is(err, ErrAtomicPushUnsupported) {
+		t.Fatalf("got %v, want ErrAtomicPushUnsupported", err)
+	}
+}
+
+func TestIsRefRejection(t *testing.T) {
+	t.Parallel()
+
+	rejected := &RefRejectedError{Ref: "refs/heads/main", Reason: "deletion of the current branch prohibited"}
+	other := errors.New("target receive-pack: connection reset")
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "other error", err: other, want: false},
+		{name: "rejection", err: rejected, want: true},
+		{name: "wrapped rejection", err: fmt.Errorf("report-status: %w", rejected), want: true},
+		{name: "joined rejections", err: errors.Join(rejected, fmt.Errorf("report-status: %w", rejected)), want: true},
+		{name: "rejection joined with other error", err: errors.Join(rejected, other), want: false},
+		{name: "wrapped mixed join", err: fmt.Errorf("delete target refs: %w", errors.Join(rejected, other)), want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := IsRefRejection(tt.err); got != tt.want {
+				t.Fatalf("IsRefRejection(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
 	}
 }

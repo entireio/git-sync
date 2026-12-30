@@ -109,6 +109,11 @@ func newSyncLikeCmd(name, short string, dryRun bool, defaultMode gitsync.Operati
 	}
 	cmd.MarkFlagsMutuallyExclusive("force-with-lease", "force-blind")
 	cmd.Flags().BoolVar(&req.Policy.Prune, "prune", false, "delete managed target refs that no longer exist on source")
+	cmd.Flags().BoolVar(&req.Policy.Atomic, "atomic", false, "sha256 to sha1 sync only: push every ref update and its origin notes in one atomic request; ignores --target-max-ref-updates and requires a target that supports atomic pushes")
+	cmd.Flags().BoolVar(&req.Policy.RetranslateTags, "retranslate-tags", false, "sha256 to sha1 sync only: translate tags the target already has and record the origin notes their commits lack; the tags are never changed")
+	cmd.Flags().BoolVar(&req.Policy.TrustOriginNotes, "trust-origin-notes", false, "sha256 to sha1 sync only: build on commits refs/notes/sha1-origin records even when they do not convert back to the noted SHA1 commit, as after a convert-sha256 before v0.11.0 or with --rewrite-messages")
+	cmd.Flags().StringSliceVar(&req.Policy.CopyCommitHeaders, "copy-commit-header", nil, "sha256 to sha1 sync only: copy this commit header, which git does not convert, byte for byte (repeatable; change-id is always copied)")
+	cmd.Flags().StringSliceVar(&req.Policy.TranslateCommitHeaders, "translate-commit-header", nil, "sha256 to sha1 sync only: translate the single object ID this commit header holds, as for a parent (repeatable)")
 	// Tag inclusion is now handled at the library level (AllRefs implies
 	// it in BuildDesiredRefs). Replicate keeps strict failure semantics —
 	// its contract is "target refs match source," so BestEffort is not
@@ -132,6 +137,7 @@ func newSyncLikeCmd(name, short string, dryRun bool, defaultMode gitsync.Operati
 	cmd.Flags().Int64Var(&req.Options.BootstrapFallbackMaxPackBytes, "bootstrap-fallback-max-pack-bytes", 0, "local byte ceiling for indivisible bootstrap checkpoints with no known server limit (0 disables fallback)")
 	cmd.Flags().IntVar(&req.Options.TargetMaxRefUpdates, "target-max-ref-updates", 0, "max ref-update commands per receive-pack request; 0 uses the default (env GITSYNC_MAX_REF_UPDATES_PER_PUSH or 5000). Raise for entire-server targets (up to 25000); lower for providers that reject large ref pushes")
 	cmd.Flags().StringVar(&req.Options.BootstrapStrategy, "bootstrap-strategy", "", "checkpoint chain ordering for bootstrap: \"first-parent\" (default) or \"topo\". Use \"topo\" for merge-heavy repos where individual first-parent steps drag in unboundedly large side branches; requires the target to allow non-fast-forward updates on the refs/gitsync/ namespace")
+	cmd.Flags().IntVar(&req.Options.MaxHaves, "max-haves", 0, "cap on the target ref tips each fetch offers the source as haves; 0 (default) offers them all. Set it (256 is what git fetch uses) when a target with thousands of refs makes the source slow to answer; the source may then resend objects the target already holds")
 	addProtocolFlag(cmd, &protocolVal)
 	cmd.Flags().BoolVarP(&req.Options.Verbose, "verbose", "v", false, "verbose logging")
 

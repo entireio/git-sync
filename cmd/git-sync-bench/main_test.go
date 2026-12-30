@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"strings"
 	"testing"
 
 	"entire.io/entire/git-sync/unstable"
@@ -109,4 +114,78 @@ func TestNormalizeRepoURL(t *testing.T) {
 	if got != "https://example.com/repo.git" {
 		t.Fatalf("unexpected url: %s", got)
 	}
+}
+
+// The report is printed even when every run fails, so a credential in the
+// source URL's userinfo must not reach it in either output format.
+func TestRunReportDoesNotLeakCredentials(t *testing.T) {
+	const secret = "s3cr3t-token-value"
+	sourceURL := "http://user:" + secret + "@127.0.0.1:1/repo.git"
+
+	tests := []struct {
+		name  string
+		extra []string
+	}{
+		{name: "text"},
+		{name: "json", extra: []string{"--json"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"--source-url", sourceURL, "--work-dir", t.TempDir(), "--repeat", "1"}, tt.extra...)
+			var runErr error
+			stdout, stderr, err := captureOutput(func() {
+				runErr = run(context.Background(), args)
+			})
+			if err != nil {
+				t.Fatalf("capture output: %v", err)
+			}
+			if runErr == nil {
+				t.Fatal("expected the run against an unreachable source to fail")
+			}
+			if !strings.Contains(stdout, "127.0.0.1:1/repo.git") {
+				t.Fatalf("expected the report on stdout, got:\n%s", stdout)
+			}
+			stderr += fmt.Sprintf("error: %v\n", runErr)
+
+			if strings.Contains(stdout, secret) {
+				t.Errorf("stdout leaks the credential:\n%s", stdout)
+			}
+			if strings.Contains(stderr, secret) {
+				t.Errorf("stderr leaks the credential:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// captureOutput runs fn with os.Stdout and os.Stderr redirected and returns
+// what it wrote to each.
+func captureOutput(fn func()) (string, string, error) {
+	oldOut, oldErr := os.Stdout, os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return "", "", err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		return "", "", err
+	}
+	os.Stdout, os.Stderr = outW, errW
+	defer func() { os.Stdout, os.Stderr = oldOut, oldErr }()
+
+	var outBuf, errBuf bytes.Buffer
+	outDone := make(chan error, 1)
+	errDone := make(chan error, 1)
+	go func() { _, err := io.Copy(&outBuf, outR); outDone <- err }()
+	go func() { _, err := io.Copy(&errBuf, errR); errDone <- err }()
+
+	fn()
+	_ = outW.Close()
+	_ = errW.Close()
+	if err := <-outDone; err != nil {
+		return "", "", err
+	}
+	if err := <-errDone; err != nil {
+		return "", "", err
+	}
+	return outBuf.String(), errBuf.String(), nil
 }

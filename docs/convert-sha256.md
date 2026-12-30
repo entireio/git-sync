@@ -1,14 +1,14 @@
 # SHA1 → SHA256 Conversion
 
-`git-sync convert-sha256` is a one-off migration command that fetches a pack
-from a SHA1 HTTP source and writes a new SHA256 bare repository on disk.
-Every reachable object is re-hashed under SHA256 and tree, commit, and tag
-references are rewritten accordingly. The command does not push to a
-remote, does not modify the source, and is meant to run once per repo.
-SHA256 hashes have no relation to the original SHA1 hashes beyond a
-mapping the command can optionally emit.
+`git-sync convert-sha256` is a one-off migration: it fetches a SHA1
+repository, re-hashes every reachable object under SHA256, and writes the
+result to a new bare repository on disk, to an existing SHA256 remote, or
+both. The source is never modified.
 
 ## Quick Start
+
+Convert into a local bare repository (the directory must be missing or
+empty):
 
 ```bash
 git-sync convert-sha256 \
@@ -16,349 +16,444 @@ git-sync convert-sha256 \
   /path/to/out.git
 ```
 
-The target directory must not exist or must be empty. The result is a bare
-repository with `extensions.objectformat = sha256` and a
-`refs/notes/sha1-origin` ref recording each commit's pre-conversion SHA1.
-
-Scope is fixed: every branch and every tag on the source is always
-converted. Pass `--all-refs` to also include `refs/notes/*` and other
-custom namespaces; pair with `--exclude-ref-prefix` to subtract specific
-namespaces. Server-internal pull/merge-request refs (`refs/pull/*`,
-`refs/pull-requests/*`, `refs/merge-requests/*`) are excluded even under
-`--all-refs` — see [Sharp Edges](#sharp-edges). Pass `--include-pull-refs`
-to convert them anyway.
-
-For a private source, pass the token via the environment so it isn't
-exposed in `ps`:
+Convert and push to an empty SHA256 repository on a host:
 
 ```bash
-GITSYNC_SOURCE_TOKEN=ghp_xxx git-sync convert-sha256 \
-  https://github.com/source-org/private-repo.git \
-  /path/to/out.git
+GITSYNC_TARGET_TOKEN=xxx git-sync convert-sha256 \
+  https://github.com/source-org/source-repo.git \
+  https://git.example/new-sha256-repo.git
 ```
+
+A target containing `://` is a URL; anything else is a directory. Pass
+`--target-dir` as well to keep a local copy. Credentials go through the
+environment so they stay out of `ps`: `GITSYNC_SOURCE_TOKEN` and
+`GITSYNC_TARGET_TOKEN`, or the matching `--source-*` and `--target-*` flags.
+
+Either end can also be any URL whose scheme has a `git-remote-<scheme>`
+helper on `PATH`, such as `entire://` with `git-remote-entire` from the
+Entire CLI. The helper handles authentication, so the auth flags do not
+apply, and `--protocol v1` is refused for a helper source. See
+[Remote-helper schemes](usage.md#remote-helper-schemes). SSH is not
+supported.
+
+Every branch and every tag is always converted. `--all-refs` adds
+`refs/notes/*` and other namespaces, and `--exclude-ref-prefix` subtracts
+from those. Pull and merge-request refs stay out even under `--all-refs`
+(see [Sharp Edges](#sharp-edges)) unless `--include-pull-refs` is passed.
+
+The output has `extensions.objectformat = sha256` and a
+`refs/notes/sha1-origin` ref recording each commit's original SHA1.
 
 ## What It Does
 
-1. Probes the source via smart HTTP and lists every in-scope ref.
-2. Fetches a single self-contained pack via `upload-pack` into a
-   temporary on-disk SHA1 bare repo (cleaned up at the end unless
-   `--keep-source-objects` is passed).
-3. Discovers every reachable object — walking trees, commits, and tags
-   — and records each one's SHA1 and object type. Submodule gitlinks
-   are checked here; unresolvable ones fail-fast before any output is
-   written.
-4. Initializes the target as a bare SHA256 repository
-   (`git init --object-format=sha256` equivalent).
-5. Translates every reachable object in topological order via memoized
-   DFS:
-   - **Blobs**: re-hashed under SHA256; content unchanged.
-   - **Trees**: each entry's hash translated.
-   - **Commits**: `tree` and `parent` hashes translated; GPG signatures
-     and `mergetag` headers dropped; in-scope SHA1 references in the
-     message are translated first and then substituted.
-   - **Tags**: target hash translated; signatures dropped; message
-     hashes rewritten the same way.
-6. Writes refs at the translated tip hashes; points HEAD at the
-   source's advertised HEAD when it was converted, else `main`/`master`,
-   else the first branch alphabetically (a tags-only conversion leaves
-   HEAD at the init default); builds `refs/notes/sha1-origin` (unless
-   `--no-origin-notes`); emits the `--write-mapping` TSV (if requested).
+1. Lists the in-scope source refs and fetches one self-contained pack
+   into a temporary SHA1 store (kept with `--keep-source-objects`).
+2. Walks every reachable object. A submodule gitlink fails the run here,
+   before any output is written.
+3. Initializes a bare SHA256 repository and translates every object in
+   dependency order:
+   - **Blobs** are re-hashed, content unchanged.
+   - **Trees** get each entry's hash translated.
+   - **Commits** get `tree` and `parent` translated and the tag in a
+     `mergetag` header converted. `gpgsig` and `gpgsig-sha256` are kept.
+   - **Tags** get their target translated. A body signature over the SHA1
+     form moves into a `gpgsig` header.
+
+   This is git's own conversion for `extensions.compatObjectFormat`
+   (`object-file-convert.c`), so every object converts back to its SHA1
+   original byte for byte and its signatures keep verifying against that
+   form. A commit header git does not know fails the run, since it might
+   embed a hash, unless it is listed (see
+   [Unknown commit headers](#unknown-commit-headers)).
+4. Writes the refs and points HEAD at the source's HEAD, else
+   `main`/`master`, else the first branch. Writes the side outputs below.
+5. With `--check`, verifies the result (see
+   [Verifying the Output](#verifying-the-output)).
+6. With a target URL, pushes (see [Pushing](#pushing)).
+
+## Pushing
+
+With a target URL, git-sync checks before converting anything that the
+target is reachable and stores SHA256 objects, so a wrong URL, missing
+credentials or a SHA1 repository fail in seconds. After the conversion,
+and after `--check` and signing when requested, it pushes every converted
+ref with all objects, the default branch first, so a host that has no
+default branch yet picks it.
+
+- Only refs the target lacks are created. A ref already there at the same
+  object is skipped, so rerunning after a failed push resumes it, since
+  the conversion is deterministic. The exception is the
+  `refs/tags/converted/*` tags `--sign-mode tips` mints: each run signs
+  with a new timestamp, so a rerun keeps the tags the target already has.
+- A ref the target holds at another object fails the run before anything
+  is pushed. Nothing on the target is ever replaced or deleted, so refs
+  the host writes for itself, such as Entire's `refs/gittuf/*`, survive.
+  Converting from an `entire://` source under `--all-refs` should pass
+  `--exclude-ref-prefix refs/gittuf/`, since the new repository writes
+  its own.
+- Without `--target-dir`, the conversion goes to a temporary directory,
+  removed after a successful push. If the push fails, it stays on disk
+  and `--json`'s `targetDir` names it.
+
+To push a local conversion by hand, use explicit refspecs, default branch
+first. Avoid `git push --mirror` unless the target is empty: it deletes
+every target ref the conversion lacks.
+
+```bash
+git -C /path/to/out.git push <url> refs/heads/main:refs/heads/main
+git -C /path/to/out.git push <url> 'refs/heads/*:refs/heads/*' \
+  'refs/tags/*:refs/tags/*' 'refs/notes/sha1-origin:refs/notes/sha1-origin'
+```
 
 ## Side Outputs
 
-The conversion deliberately decouples SHA1 from SHA256 — two runs of
-this tool against the same source produce SHA256 hashes that share
-nothing with the originals. Three on-ramps help bridge the gap.
+SHA256 hashes share nothing with the SHA1 ones. These outputs bridge the
+gap.
 
-### Inline message rewriting (default on)
-
-Commit and tag messages are scanned for 7-to-40-character hex runs.
-When a run uniquely matches a commit or tag SHA1 in the reachable set,
-it is replaced with the full SHA256 hex:
-
-```
-Reverts: a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0    →    full SHA256
-Cherry-picked from a1b2c3d                            →    full SHA256
-```
-
-Two properties make this robust:
-
-- **Uniqueness is decided against the reachable set, not the in-flight
-  mapping.** The discovery pass enumerates every reachable SHA1 before
-  any encoding starts, so abbreviated prefixes get the same verdict
-  regardless of how far the translation has progressed. Ambiguous
-  prefixes are left unrewritten and reported (warning on stderr +
-  `--json`'s `ambiguousMessageRefs`); look them up in the mapping file.
-- **Cross-branch references resolve.** Each in-scope SHA1 mentioned in
-  a message is added as a dependency edge in the translation DFS, so
-  the referenced commit is translated before the referencing commit is
-  encoded. A cherry-pick from a sibling branch resolves just as
-  reliably as a revert of an ancestor.
-
-False positives are essentially impossible: a run is substituted only
-if its prefix uniquely matches a commit or tag in scope. Blob and tree
-hashes are excluded from the match set. Disable with
-`--no-rewrite-messages` if you prefer untouched messages.
-
-### Origin notes ref (default on)
-
-`refs/notes/sha1-origin` holds, for each translated commit, the
-pre-conversion SHA1 keyed by the new SHA256:
+**`refs/notes/sha1-origin`** (on by default, `--no-origin-notes` to skip)
+holds each commit's original SHA1, keyed by its new hash. Only commits get
+notes.
 
 ```bash
-git -C /path/to/out.git notes --ref=sha1-origin show <sha256>
-# prints the original SHA1
-
-git -C /path/to/out.git log --notes=sha1-origin
-# shows the original SHA1 below each commit's body
+git -C out.git notes --ref=sha1-origin show <sha256>   # original SHA1
+git -C out.git log --notes=sha1-origin
 ```
 
-Notes attach meaningfully only to commits; blobs, trees, and tags are
-not represented. Disable with `--no-origin-notes`.
+**`--write-mapping <path>`** writes a TSV of every translated object,
+`sha1<TAB>sha256`, sorted by SHA1. Use it to rewrite SHA1 references in
+external systems such as issue trackers or deploy manifests.
 
-### Sidecar mapping file (opt in via `--write-mapping`)
+**`--rewrite-messages`** replaces 7-to-40-character hex runs in commit and
+tag messages with the full SHA256 hash when the run uniquely matches a
+commit or tag in the converted set, across branches. A run shorter than 40
+characters must hold a letter a to f, so issue numbers and dates stay as
+written. Ambiguous prefixes are
+left alone and reported on stderr and in `--json`'s
+`ambiguousMessageRefs`. Off by default, because a rewritten object no
+longer converts back to its SHA1 original and its signatures stop
+verifying.
 
-`--write-mapping <path>` emits a TSV with one line per translated
-object, sorted by SHA1:
-
-```
-# sha1   sha256
-00027b675386b21c4ca05316145671fb7034d251   d80415fa21bebb...
-000bb155604d06f1c48fc7feb4b025d991ef3366   a23cf98db5abfa...
-...
-```
-
-Useful for bulk rewriting external systems: feed the file to a script
-that walks Jira tickets, PR bodies, deploy manifests, or any other
-system that holds frozen SHA1 references.
-
-### Branch-tip attestation tags (opt in via `--sign-mode tips`)
-
-`--sign-mode` defaults to `none` (sign nothing). `--sign-mode tips`
-shells out to `git tag -s converted/<branch> <tip>` for every
-converted branch after the conversion completes. Each resulting
-signed annotated tag is a cryptographic attestation by the converter
-that the entire reachable history of that branch — every parent, tree,
-and blob — is what the converter saw at conversion time. Anyone can
-verify the chain afterwards with `git verify-tag refs/tags/converted/<branch>`.
-
-The mechanism is the standard one: parent hashes are part of each
-commit's bytes, so the tip's hash transitively commits to the whole
-history. Signing the tip attests every ancestor.
-
-Important nuance: the signature is by the *converter*, not by the
-original authors (whose own signatures are necessarily lost — see
-"GPG signatures are stripped" under Sharp Edges). The attestation
-chain becomes "*X attests this is the conversion they produced*"
-rather than "*the original authors wrote this commit*". For internal
-mirrors or single-identity repos that's a strict improvement over
-unsigned-everywhere; for broad public repos it is weaker than the
-pre-conversion chain.
-
-Signing uses the target repo's git signing config (`user.signingkey`,
-`gpg.format`) by default — same as `git commit -S` or a normal
-`git tag -s`. Override with `--sign-key <id>`, which is passed to
-`git tag -s -u <id>`. SSH signing (`gpg.format = ssh`) and OpenPGP
-both work because we shell out to `git`.
-
-Requires the `git` binary on `PATH`. Signing failures (no key
-configured, gpg/ssh-agent unavailable, etc.) abort the run after the
-conversion has already completed — the target repo is left in a
-valid converted state, just without the attestation tags. Re-run
-`git tag -s converted/<branch> <tip>` manually once the signing
-identity is set up.
+**`--sign-mode tips`** runs `git tag -s converted/<branch> <tip>` for every
+converted branch. Each tag is the converter's attestation of that branch's
+whole SHA256 history, verifiable with `git verify-tag`. The tag message
+names the SHA1 commit the tip came from and the `refs/notes/sha1-origin`
+commit, so the signature covers both. Original author
+signatures cover only the SHA1 form. Signing uses the target's git signing
+config (`user.signingkey`, `gpg.format`, OpenPGP or SSH), or
+`--sign-key <id>`. It needs `git` on `PATH`. A signing failure aborts the
+run after the conversion, leaving a valid repository without the tags.
 
 ## Flags
 
 ```
---source-url                       source repository URL
---source-token                     source password/token (prefer env)
---source-username                  source basic auth username (default git)
---source-bearer-token              source bearer token
---source-insecure-skip-tls-verify  skip TLS verification (testing only)
---source-follow-info-refs-redirect follow /info/refs cross-host redirects
---target-dir                       SHA256 bare repo directory (must be empty)
+--source-url, --target-dir, --target-url   endpoints (or positional args)
+--source-token, --source-username, --source-bearer-token,
+--source-insecure-skip-tls-verify          source auth
+--source-follow-info-refs-redirect         follow /info/refs cross-host redirects
+--target-token, --target-username, --target-bearer-token,
+--target-insecure-skip-tls-verify          target auth (push only)
 
---all-refs                         also include refs/* outside heads/tags
-                                   (notes, custom namespaces; excludes
-                                   pull/merge-request refs by default)
---exclude-ref-prefix               subtract refs by prefix; repeatable
---include-pull-refs                with --all-refs, also convert
-                                   refs/pull/*, refs/pull-requests/*,
-                                   refs/merge-requests/* (off by default)
+--all-refs                 also convert refs/* outside heads/tags
+--exclude-ref-prefix       subtract refs by prefix; repeatable
+--include-pull-refs        with --all-refs, also convert pull/merge-request refs
 
---protocol                         protocol mode (auto, v1, v2)
---write-mapping                    write SHA1 → SHA256 TSV to this path
---no-rewrite-messages              skip inline hash rewrites in messages
---no-origin-notes                  skip refs/notes/sha1-origin
---check                            verify the output (config, HEAD, refs, git fsck)
---sign-mode                        signing mode: none (default) or tips
-                                   (sign each branch tip as
-                                   refs/tags/converted/<branch> via `git tag -s`)
---sign-key                         signing key id passed to `git tag -s -u <key>`
---keep-source-objects              leave the temp SHA1 store on disk
---progress                         live per-phase object counts (TTY only)
---json                             machine-readable output
---verbose, -v                      verbose logging
+--protocol                 auto, v1, v2
+--write-mapping <path>     write the SHA1 → SHA256 TSV
+--rewrite-messages         rewrite SHA1 hashes in messages (breaks round trip)
+--copy-commit-header <h>   copy header h byte for byte; repeatable
+--translate-commit-header <h>  map the one object ID header h holds; repeatable
+--no-origin-notes          skip refs/notes/sha1-origin
+--check                    verify config, HEAD, refs and git fsck
+--verify-tips              also convert every ref tip back to SHA1 and compare
+                           with the source (implies --check)
+--sign-mode none|tips      sign each branch tip as refs/tags/converted/<branch>
+--sign-key <id>            key for git tag -s -u
+--keep-source-objects      keep the temporary SHA1 store and conversion
+--progress                 live object counts beside the running phase (TTY only)
+-q, --quiet                no per-step status lines, only the summary
+--json, --verbose
 ```
 
-There are no `--branch`, `--tags`, or `--map` flags: scope is fixed to
-every branch and every tag on the source.
-
-Environment fallbacks: `GITSYNC_SOURCE_TOKEN`, `GITSYNC_SOURCE_USERNAME`,
-`GITSYNC_SOURCE_BEARER_TOKEN`, `GITSYNC_SOURCE_INSECURE_SKIP_TLS_VERIFY`,
-`GITSYNC_SOURCE_FOLLOW_INFO_REFS_REDIRECT`, `GITSYNC_PROTOCOL`.
+Every auth flag has a `GITSYNC_*` environment fallback, such as
+`GITSYNC_SOURCE_TOKEN` or `GITSYNC_TARGET_BEARER_TOKEN`, as does
+`--protocol` (`GITSYNC_PROTOCOL`).
 
 ## Sharp Edges
 
-**GPG signatures are stripped.** A signature is bytes signed over the
-commit's pre-conversion content (including the SHA1 hashes in `tree`
-and `parent` lines). After rewriting, the bytes no longer match the
-signature, so verification would always fail; the command drops them
-and prints a count. Signed annotated tags lose their signature the
-same way. `mergetag` headers on merge commits — which embed a signed
-tag with its own signature — are removed entirely, since the embedded
-tag references original SHA1s and the signature was computed over
-those original bytes.
+**Signatures sign the SHA1 form.** They are kept and verify against the SHA1
+form, which converting back reproduces. `git verify-commit` in the SHA256
+repository looks for a `gpgsig-sha256` signature, which only commits made
+after the cutover carry. Earlier versions of this command stripped
+signatures and `mergetag` headers and rewrote messages, so their output
+does not convert back; `refs/notes/sha1-origin` still records the origin.
 
-**Submodule gitlinks must resolve in-repo.** Tree entries with mode
-`160000` reference a commit in another repository, but a SHA1 hash
-cannot be embedded in a SHA256 tree. The command fails-fast in the
-discovery pass — before the target bare repo is initialized — naming
-the offending tree, entry, and hash. Convert the submodule repository
-first so its commit hashes are available in SHA256.
+**Submodules are not supported yet.** Any submodule gitlink in the
+converted history fails the run before anything is written, and the error
+names the submodule. A gitlink names a commit in the repository
+`.gitmodules` points at, which still serves SHA1 objects, so a gitlink
+rewritten to SHA256 would name a commit no clone can fetch.
 
-**Replace refs and source notes refs become detached.**
-`refs/replace/<sha1>` encodes a SHA1 in the ref name, so the name
-doesn't match under SHA256 and the replacement never triggers.
-`refs/notes/*` trees from the source (copied under `--all-refs`)
-encode the target object's hash as the entry name, so notes survive
-as data but no longer attach to their original commits. Use the
-tool's own `refs/notes/sha1-origin` for the inverse lookup.
+**Replace refs and source notes detach.** `refs/replace/<sha1>` and the
+entries of source `refs/notes/*` trees are named by SHA1 hashes, so they no
+longer attach to anything. Use `refs/notes/sha1-origin` instead.
 
-**Foreign pull/merge-request refs are excluded by default.** Even under
-`--all-refs`, the command skips `refs/pull/*` (GitHub/Gitea/Forgejo),
-`refs/pull-requests/*` (Bitbucket), and `refs/merge-requests/*` (GitLab).
-These server-internal namespaces hold code proposed from forks and other
-branches — content foreign to the repository's own history until it is
-reviewed and merged. The converted repo is typically mirrored onward with
-`git push --mirror`, and a destination forge may not treat those
-namespaces as read-only PR refs; it can surface them as ordinary refs and
-thereby republish unreviewed code as if it were part of the repository.
-The run prints how many such refs it dropped. Pass `--include-pull-refs`
-to convert them anyway (e.g. for a faithful archival mirror you control).
+**Pull/merge-request refs are excluded by default.** `refs/pull/*`,
+`refs/pull-requests/*` and `refs/merge-requests/*` hold unreviewed code
+proposed from forks. A destination host may expose them as ordinary refs,
+republishing that code as part of the repository. The run prints how many
+it dropped.
+
+### Unknown commit headers
+
+git converts only the commit headers it knows, and refuses any other, since
+one might embed an object ID. git-sync does the same, except:
+
+- `change-id`, written by jj, is always copied. Its value uses only the
+  letters k to z, so it never holds a hash.
+- `--copy-commit-header <h>` copies `h` byte for byte, continuation lines
+  included. Use it only for a header whose value never holds a hash.
+- `--translate-commit-header <h>` maps a header whose value is one object
+  ID, as for `parent`. The object it names must be reachable from a
+  converted ref, or the run fails. git does not follow these headers,
+  so no ref would keep such an object on the target.
+
+A listed commit still converts back to its SHA1 original byte for byte,
+provided the way back is given the same lists. Pass the same flags to
+`sync` when [keeping the SHA1 repository](#keeping-the-sha1-repository-as-a-reference).
+The notes commit of `refs/notes/sha1-origin` records the lists, one
+`Copy-Commit-Header:` or `Translate-Commit-Header:` line per header, and
+`sync` fails when it is given other lists.
+git's own conversion still refuses these commits, so a repository with
+`extensions.compatObjectFormat` cannot map them.
+`refs/notes/sha1-origin` and `--write-mapping` record them anyway.
 
 ## Operational Notes
 
-**One-off, not incremental.** Each run produces a fresh SHA256 repo
-from scratch — there is no "fetch the new SHA1 commits and append to
-the existing SHA256 repo" mode. Realistic use: convert once, then
-make the converted repo the new canonical store. The conversion is
-fully deterministic: branch hashes, tag hashes, **and** the
-`refs/notes/sha1-origin` ref are all identical across runs against the
-same source state. The notes wrapper commit's timestamp is pinned to
-the Unix epoch — or to `SOURCE_DATE_EPOCH` when that environment
-variable is set — rather than `time.Now()`, so even the notes ref
-reproduces byte-for-byte.
+**One-off and deterministic.** There is no incremental mode. Runs against
+the same source state produce identical hashes, including the notes ref,
+whose commit time is the Unix epoch or `SOURCE_DATE_EPOCH`.
 
-**Loose-object storage.** Every translated object is written as a
-loose file under `objects/<aa>/<rest>` — no pack file is produced.
-Correct, but slow on filesystems that dislike millions of small files.
-Run `git -C <target> gc --aggressive` afterwards to pack the converted
-repo down to a single packfile.
+**Loose objects.** The local conversion is written as loose objects. Run
+`git gc --aggressive` on it to pack it.
 
-**Memory linear in reachable object count.** Two `map[Hash]…`
-structures stay live for the whole run: `reachable` (SHA1 → object
-type, built by discovery) and `mapping` (SHA1 → SHA256, built by
-translation). At cobra scale (~5k objects), kilobytes; at Linux kernel
-scale (~16M objects), roughly 2 GB peak.
+**Memory grows with object count.** Two maps keyed by object hash live for
+the whole run: about 2 GB at Linux kernel scale (~16M objects). Each object
+is decoded twice, once to discover the reachable set and once to translate.
 
-**Discovery adds a ~1.5× decode pass.** Every reachable object is
-decoded twice: once in discovery (no encoding) and once in translation
-(decode + encode). The cost buys consistent uniqueness verdicts for
-message rewriting and submodule fail-fast.
+**Abbreviated hashes in messages are a linear scan** under
+`--rewrite-messages`, fine up to about 100k commits.
 
-**Abbreviated-prefix lookup is a linear scan.** Each abbreviated SHA1
-in a message triggers an O(reachable) scan to check uniqueness. Fine
-to ~100k commits; slower past that. A sorted-prefix index would make
-it O(log N), an easy optimization if someone hits the wall.
+## Output
+
+Each step prints one line on stderr when it ends, marked `✓` or `✗`, with
+the time it took. On a terminal the running step is shown in place with a
+spinner, and `--progress` adds live object counts to it. The lines are
+coloured unless `NO_COLOR` is set. Piped or redirected output gets the
+outcome lines only, without control sequences. `--quiet` drops these lines
+and keeps the summary below. Errors are still reported.
+
+```
+✓ Found 154 refs to convert on https://github.com/go-git/go-git.git, skipping 1,872 pull/merge-request refs (0.4s)
+✓ Fetched 154 refs over protocol v2 (1.6s)
+✓ Found 32,658 objects reachable from them (0.7s)
+✓ Converted 32,658 objects to SHA256: 13,790 blobs, 14,162 trees, 4,706 commits, 0 annotated tags (4.5s)
+✓ Wrote 154 refs: 54 branches, 100 tags (100 lightweight). HEAD → refs/heads/main
+✓ Recorded the original SHA1 of 4,706 commits in refs/notes/sha1-origin (0.2s)
+✓ Verified the converted repository (2.5s)
+    ✓ config           extensions.objectformat = sha256
+    ✓ HEAD             refs/heads/main
+                       sha1    9dd271421a590a82245357b60786f783de67678d
+                       sha256  db9f2ac621f043c7ac33b987b91193b7ee428236d5adbe696934e88c5a387ae0
+    ✓ refs             154 / 154 resolve to objects
+    ✓ git fsck --full  clean
+    ✓ tips             154 / 154 convert back to their source SHA1
+✓ Pushed 155 refs and 32,658 objects to entire://example.test/org/repo (8.4s)
+```
+
+A summary of what the run produced follows on stdout, or as JSON with
+`--json`, where `head` holds HEAD's branch with its SHA1 and SHA256 tips:
+
+```
+source   https://github.com/go-git/go-git.git (protocol v2)
+target   entire://example.test/org/repo
+objects  13,790 blobs, 14,162 trees, 4,706 commits, 0 annotated tags
+refs     154 converted: 54 branches, 100 tags (100 lightweight)
+         155 pushed
+HEAD     refs/heads/main
+         sha1    9dd271421a590a82245357b60786f783de67678d
+         sha256  db9f2ac621f043c7ac33b987b91193b7ee428236d5adbe696934e88c5a387ae0
+notes    refs/notes/sha1-origin maps each commit to its SHA1: git notes --ref=sha1-origin show <sha256>
+skipped  1,872 pull/merge-request refs (refs/pull/*, refs/pull-requests/*, refs/merge-requests/*). Pass --include-pull-refs to convert them.
+```
+
+Only annotated tags are objects, so a lightweight tag, a ref naming a
+commit, shows up in the refs row but not in the objects row. `--json`
+carries the same split in `refs`. The pushed count includes
+`refs/notes/sha1-origin`. `--verbose` prints the
+protocol detail of the fetch and the push, and turns off the in-place line.
 
 ## Verifying the Output
 
-Pass `--check` and the command runs four sanity checks against the
-converted repo at the end of the run, printing one line each:
+`--check` lists one line per check under the verification step and fails
+the run on any failure. The refs count excludes the side outputs. fsck is
+skipped when `git` is not on `PATH`. Results are also in `--json`'s
+`checks`.
 
-```
-verifying output ...
-  ✓ config: extensions.objectformat = sha256
-  ✓ HEAD: ffe9fff421b77f2dcc049a95b3b8ba7b9da8976dd61bcf35e9fe2d993babc470
-  ✓ refs: 37 / 37 resolve to objects
-  ✓ git fsck --full: clean
-```
+`--check` alone does not compare the result with the source.
+`--verify-tips` does: it converts every converted ref tip back to SHA1 and
+checks that it is the source tip. Each object is converted back from what
+the SHA256 repository holds, the objects it names first, and the mapping
+built during the conversion is not consulted. A tip therefore matches only
+when its whole history converts back to the source byte for byte. It reads
+every object once more, so on a large repository it takes about as long as
+the conversion, and it holds one entry per object in memory, as the
+conversion did. It implies `--check` and cannot be combined with
+`--rewrite-messages`, whose rewritten objects no longer convert back.
 
-The checks are:
+It converts back with the same code that converted, so it catches objects
+that were stored, mapped or pointed at wrongly, but not a fault that code
+makes the same way in both directions. The second check below relies on
+git alone, so it is the independent one. git-sync's end-to-end tests run
+it.
 
-1. **config** — `extensions.objectformat = sha256` is present in
-   `<target>/config`.
-2. **HEAD** — resolves to a non-zero hash and that object exists in
-   the store.
-3. **refs** — every written ref resolves to an object in the store.
-   Side outputs this run created — `refs/notes/sha1-origin` and any
-   `--sign-mode tips` attestation tags — are counted separately, so the
-   reported total matches `RefsConverted`.
-4. **git fsck --full** — the external `git` binary runs a full
-   integrity check. Skipped (and reported as such) when `git` isn't
-   on `PATH`; the conversion still succeeds.
+Two manual checks cover the same ground, and the second relies on git
+alone.
 
-If any check fails the command exits non-zero. The full per-check
-results are also in `--json`'s `checks` array. Without `--check` no
-verification runs and the run completes as soon as the conversion
-itself finishes.
-
-You can also run the checks by hand on a converted repo, with or
-without `--check`:
+**Every source ref points at the right object.** Map each converted ref
+back through the `--write-mapping` file and diff it with the source:
 
 ```bash
-git -C /path/to/out.git fsck --full                     # zero errors expected
-git -C /path/to/out.git config extensions.objectformat  # prints sha256
-git -C /path/to/out.git log --oneline -5                # SHA256 hashes
-git -C /path/to/out.git log --notes=sha1-origin -5      # with original SHA1
+git ls-remote --refs <source-url> 'refs/heads/*' 'refs/tags/*' |
+  LC_ALL=C sort -k2 > source.refs
+git -C out.git for-each-ref --format='%(objectname) %(refname)' \
+  refs/heads refs/tags | LC_ALL=C sort -k2 > converted.refs
+awk 'NR == FNR { if ($0 !~ /^#/) sha1[$2] = $1; next } { print sha1[$1], $2 }' \
+  mapping.tsv converted.refs | diff -u source.refs -
 ```
 
-To use the result as a working repo:
+**Every object converts back.** Copy the objects into a repository where
+git records the SHA1 form of everything it writes, then compare with the
+mapping. Git converts an object only once the objects it names are
+present, hence the retry loop. Any output line is a failure:
 
 ```bash
-git clone /path/to/out.git /path/to/checkout
+git init -q --bare --object-format=sha256 roundtrip.git
+git -C roundtrip.git config extensions.compatObjectFormat sha1
+pending=$(git -C out.git cat-file --batch-all-objects \
+  --batch-check='%(objectname) %(objecttype)')
+while [ -n "$pending" ]; do
+  retry=$(echo "$pending" | while read -r oid type; do
+    git -C out.git cat-file "$type" "$oid" |
+      git -C roundtrip.git hash-object -w -t "$type" --stdin >/dev/null 2>&1 ||
+      echo "$oid $type"
+  done)
+  [ "$retry" = "$pending" ] && { echo "cannot convert: $retry"; break; }
+  pending=$retry
+done
+grep -v '^#' mapping.tsv | while read -r sha1 sha256; do
+  [ "$(git -C roundtrip.git rev-parse --output-object-format=sha1 "$sha256")" = "$sha1" ] ||
+    echo "$sha256 does not convert back to $sha1"
+done
 ```
 
-To serve it from a host that accepts SHA256:
+A mismatch means the repository was converted with `--rewrite-messages` or
+by a version that stripped signatures. `mise run test:convert-sha256` runs
+both checks, end to end, against a pushed conversion.
+
+## Keeping the SHA1 Repository as a Reference
+
+After the cutover, the SHA1 repository can follow the SHA256 one as a
+read-only reference. Make the SHA256 repository the one people push to,
+let only the git-sync identity write to the SHA1 one, and run an ordinary
+`sync`:
 
 ```bash
-git -C /path/to/out.git push --mirror <new-remote-url>
+git-sync sync --branch main --tags \
+  https://git.example/new-sha256-repo.git \
+  https://github.com/source-org/source-repo.git
 ```
+
+git-sync sees a SHA256 source and a SHA1 target and translates objects as
+git does for `extensions.compatObjectFormat`, so the SHA1 side gets the
+commits a developer would have made there directly.
+
+**Pre-cutover history keeps its original hashes.** Output of the current
+converter converts back on its own. For older conversions, or ones made
+with `--rewrite-messages`, git-sync uses `refs/notes/sha1-origin` from the
+SHA256 repository, so push that ref with it. The target must therefore be
+the repository the SHA256 one was converted from: before pushing, and in a
+plan or dry run, git-sync offers the target the pre-cutover commits the new
+history builds on, as haves, and stops naming any it does not acknowledge.
+Where an older conversion normalized tree modes (such as `100011` to
+`100644`), git-sync pushes the SHA1 translation of the affected trees.
+
+**Notes are checked before new commits build on them.** Anyone who can
+push `refs/notes/sha1-origin` could otherwise make new SHA1 commits extend
+any commit the SHA1 repository holds, or make a stale branch look up to
+date or a diverged one look like a fast-forward. Each noted commit that new
+history builds on, a gitlink included, and each commit a note names as
+the source of a SHA1 branch tip, must convert back to the SHA1 commit
+its note names, or the sync fails. A note on an object other than a commit
+is ignored. Commits from a `convert-sha256` before v0.11.0, or made with
+`--rewrite-messages`, do not convert back. For those repositories pass
+`--trust-origin-notes`, and let only trusted identities push the notes
+ref. A note in `refs/notes/sha256-origin` that does not convert back is
+ignored, and its commit is translated again.
+
+**What it writes is recorded.** `refs/notes/sha256-origin` on the SHA1
+repository maps each commit git-sync wrote to its SHA256 origin, so nothing
+is translated twice. The ref is one parentless commit that each sync
+replaces, so the SHA1 repository must allow non-fast-forward updates to
+`refs/notes/*`.
+
+**`--atomic` lands refs and notes together** in one atomic push, ignoring
+`--target-max-ref-updates`. Without it, the server may take a branch but
+refuse its notes, or the reverse. The next sync repairs either case.
+`--atomic` fails up front when the server lacks atomic push support.
+
+**Tags are immutable.** Tags the SHA1 repository already has are left
+alone, history unfetched. New tags are translated. `--retranslate-tags`
+writes notes for existing tags whose notes push failed, without moving the
+tags; use it for repair runs only, as it translates every tag's history.
+
+**A direct write to the SHA1 repository blocks the sync.** A branch there
+that is not a translation of a SHA256 commit, or not an ancestor of the new
+tip, fails the run. Force flags and best-effort runs are not supported.
+
+Translation details:
+
+- Commits keep `gpgsig` and `gpgsig-sha256`. A tag's SHA256 body signature
+  moves into a `gpgsig-sha256` header, and a `gpgsig` header becomes its
+  body signature. `git verify-commit` on the SHA1 side needs a `gpgsig`
+  signature, which git writes for commits made with
+  `extensions.compatObjectFormat = sha1`.
+- Hashes in messages are copied unchanged.
+- `--copy-commit-header` and `--translate-commit-header` accept the
+  commit headers git does not convert, as for `convert-sha256`. Give them
+  the lists the conversion was given. A sync refuses other lists when the
+  notes record them. Releases before this one recorded none.
+- Submodule gitlinks fail the sync.
+- `refs/tags/converted/*` attestation tags are never synced.
+
+Limits: only `sync` of branches and tags is supported. `replicate`,
+`bootstrap`, `--prune`, `--all-refs` and force flags are refused. Each run
+fetches the full history of the synced refs into memory, bounded by
+`--materialized-max-objects`, and of `refs/notes/sha256-origin` from the
+target. The push sends only what the SHA1 repository lacks.
 
 ## Implementation Notes
 
-The pipeline runs in four phases (pack fetch → discovery → target init →
-translation), with refs and side outputs written at the end. Submodule
-errors surface in discovery, before the target repo is materialized.
+Translation is a memoized recursive DFS over tree, parent, tag-target and
+message-reference edges, so every hash an object names is mapped before the
+object is encoded. An `inProgress` set turns an impossible cycle into an
+error rather than a stack overflow.
 
-Translation is a memoized recursive DFS. Tree, parent, tag-target, and
-message-reference edges are all part of the DFS, so the mapping is
-populated by the time any object's bytes are encoded. A defensive
-`inProgress` set guards against cycles; real Git histories can't form
-them (parent/tree/tag-target edges are a DAG, and SHA1 message-
-reference cycles are cryptographically infeasible), but a trip into
-the guard becomes a hard error rather than a stack overflow.
+Objects are built with the target store's `NewEncodedObject`, which binds
+the SHA256 hasher, so the returned hash and the loose-object path are both
+SHA256. A unit test re-hashes every loose object against its filename to
+catch a regression (go-git `v6.0.0-alpha.3` hardcoded SHA1 in its object
+writer).
 
-Translated objects are written with go-git's `SetEncodedObject`. Each
-one is built through the target store's `NewEncodedObject`, which binds
-it to the store's SHA256 hasher, so both the returned hash and the
-on-disk loose path are computed under SHA256. (Earlier revisions wrote
-loose objects by hand: `go-git/v6@v6.0.0-alpha.3`'s
-`plumbing/format/objfile.Writer` hardcoded SHA1 in its hasher and would
-have placed every translated object at a SHA1-derived path. That was
-fixed upstream in `v6.0.0-alpha.4`, which derives the hash format from
-the store config.) A unit test recomputes `sha256` of every loose
-object's decompressed content and compares it against the filename to
-guard against a regression.
+The push uses git-sync's own receive-pack client. The first request carries
+a pack of every object with the default branch, and the remaining refs
+follow as ref-only updates, batched by the default ref-update limit.

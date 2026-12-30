@@ -11,19 +11,51 @@ import (
 	"entire.io/entire/git-sync/internal/validation"
 )
 
+// RecommendedMaxHaves is the cap to give SyncPolicy.MaxHaves when one is
+// wanted. It is the limit git fetch uses.
+const RecommendedMaxHaves = syncer.RecommendedMaxHaves
+
 // Options configures a Client. It is intentionally small in the first public cut.
 type Options struct {
 	HTTPClient *http.Client
 	Auth       AuthProvider
 	// BootstrapLogger receives one structured diagnostic per checkpoint upload,
-	// including failures, independently of verbose protocol logging. Nil disables
-	// these diagnostics. Bytes read are not proof of bytes accepted by the target.
+	// including failures, one per GitHub repository-size lookup (warning
+	// level when the size could not be read), and the bootstrap planning and
+	// progress lines (Info for progress, Warn for pushes the target refused
+	// or timed out and for leftover resume markers, Debug for per-branch
+	// detail), independently of
+	// verbose protocol logging. Records carry the caller's context.
+	// Nil disables these diagnostics. Bytes read are not proof of bytes
+	// accepted by the target.
 	BootstrapLogger *slog.Logger
 	// BootstrapFallbackMaxPackBytes bounds indivisible checkpoint uploads when
 	// the target has not announced a limit. Positive values disable projection
 	// and the batching margin for these uploads only. Non-positive disables the
 	// fallback. This is local policy, not evidence of the target's capacity.
 	BootstrapFallbackMaxPackBytes int64
+	// OnProgress, when non-nil, is called each time a bootstrap landed
+	// something on the target: a checkpoint advanced a temp ref, or a ref was
+	// created. It is the signal a caller uses to tell a slow bootstrap from a
+	// stuck one, and to extend a time budget while work keeps landing.
+	//
+	// Bootstrap only, including the batched bootstrap a replicate falls back
+	// to when the target refuses its pack; incremental, materialized and
+	// plain replicate pushes do not report through it. A create is reported
+	// once the target confirmed it: an "ok" in its per-ref status, even when
+	// the push failed as a whole, or, for a branch create that status left in
+	// doubt or refused, the branch at the pushed hash in the target's ref
+	// listing. That listing cannot tell which run created the branch, so two
+	// overlapping runs can both report it. Only branch creates are checked
+	// against the listing: against a target that sends no per-ref status,
+	// other creates (one-shot, branch groups, subsumed branches, tags and
+	// other refs) are never reported. Deleting bootstrap scaffolding is not
+	// progress and is not reported.
+	//
+	// Called synchronously from the goroutine driving the sync, after the
+	// target confirmed the update; implementations must return quickly and
+	// must not call back into the Client. Nil disables it.
+	OnProgress func(ProgressEvent)
 }
 
 // Client provides the public orchestration API for git-sync.
@@ -32,11 +64,40 @@ type Client struct {
 	auth                          AuthProvider
 	bootstrapLogger               *slog.Logger
 	bootstrapFallbackMaxPackBytes int64
+	onProgress                    func(ProgressEvent)
 }
 
 // New constructs a new Client.
 func New(opts Options) *Client {
-	return &Client{httpClient: opts.HTTPClient, auth: opts.Auth, bootstrapLogger: opts.BootstrapLogger, bootstrapFallbackMaxPackBytes: opts.BootstrapFallbackMaxPackBytes}
+	return &Client{
+		httpClient: opts.HTTPClient, auth: opts.Auth, bootstrapLogger: opts.BootstrapLogger,
+		bootstrapFallbackMaxPackBytes: opts.BootstrapFallbackMaxPackBytes,
+		onProgress:                    opts.OnProgress,
+	}
+}
+
+// syncerProgress adapts Options.OnProgress to the syncer's event type. Nil
+// stays nil, so the strategy skips the per-event work entirely.
+func syncerProgress(fn func(ProgressEvent)) func(syncer.ProgressEvent) {
+	if fn == nil {
+		return nil
+	}
+	return func(e syncer.ProgressEvent) {
+		fn(ProgressEvent{Kind: progressKind(e.Kind), Ref: e.Ref.String(), Hash: hashString(e.Hash)})
+	}
+}
+
+// progressKind maps the syncer's progress kind to the public one. A switch
+// rather than a cast, so the exhaustive linter flags a kind added to the
+// strategy without a public counterpart.
+func progressKind(k syncer.ProgressKind) ProgressKind {
+	switch k {
+	case syncer.ProgressTempRefAdvanced:
+		return ProgressTempRefAdvanced
+	case syncer.ProgressRefCreated:
+		return ProgressRefCreated
+	}
+	return ProgressKind(k)
 }
 
 // Probe inspects a source remote and optional target remote.
@@ -153,6 +214,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest, dryRun bo
 		Target:                        syncerEndpoint(req.Target, targetAuth),
 		BootstrapLogger:               c.bootstrapLogger,
 		BootstrapFallbackMaxPackBytes: c.bootstrapFallbackMaxPackBytes,
+		OnProgress:                    syncerProgress(c.onProgress),
 		HTTPClient:                    c.httpClient,
 		Branches:                      append([]string(nil), req.Scope.Branches...),
 		Mappings:                      validationMappings(req.Scope.Mappings),
@@ -160,6 +222,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest, dryRun bo
 		ExcludeRefPrefixes:            append([]string(nil), req.Scope.ExcludeRefPrefixes...),
 		ExcludeRefs:                   append([]string(nil), req.Scope.ExcludeRefs...),
 		IncludeRefPrefixes:            append([]string(nil), req.Scope.IncludeRefPrefixes...),
+		IndependentHistoryRefPrefixes: append([]string(nil), req.Scope.IndependentHistoryRefPrefixes...),
 		IncludeTags:                   req.Policy.IncludeTags,
 		DryRun:                        dryRun,
 		ShowStats:                     req.CollectStats,
@@ -168,11 +231,17 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest, dryRun bo
 		ForceBlind:                    req.Policy.ForceBlind,
 		Prune:                         req.Policy.Prune,
 		BestEffort:                    req.Policy.BestEffort,
+		Atomic:                        req.Policy.Atomic,
+		RetranslateTags:               req.Policy.RetranslateTags,
+		TrustOriginNotes:              req.Policy.TrustOriginNotes,
+		CopyCommitHeaders:             req.Policy.CopyCommitHeaders,
+		TranslateCommitHeaders:        req.Policy.TranslateCommitHeaders,
 		AllowEmptySource:              req.Policy.AllowEmptySource,
 		AllowEmptyScope:               req.Policy.AllowEmptyScope,
 		SourceAssertedEmpty:           req.Policy.SourceAssertedEmpty,
 		TargetAssertedEmpty:           req.Policy.TargetAssertedEmpty,
 		ProtocolMode:                  string(req.Policy.Protocol),
+		MaxHaves:                      req.Policy.MaxHaves,
 		MaterializedMaxObjects:        syncer.DefaultMaterializedMaxObjects,
 	}, nil
 }
@@ -228,6 +297,9 @@ func validateSyncFields(source, target Endpoint, scope RefScope, policy SyncPoli
 	// edge that covers the callers which bypass this one.
 	if err := validation.ValidateIncludeRefPrefixes(scope.IncludeRefPrefixes); err != nil {
 		return fmt.Errorf("validate include ref prefixes: %w", err)
+	}
+	if err := validation.ValidateIndependentHistoryRefPrefixes(scope.IndependentHistoryRefPrefixes); err != nil {
+		return fmt.Errorf("validate independent history ref prefixes: %w", err)
 	}
 	if policy.AllowEmptyScope && len(scope.IncludeRefPrefixes) == 0 {
 		return errors.New("AllowEmptyScope requires Scope.IncludeRefPrefixes; without a scope to be empty the policy has nothing to act on")

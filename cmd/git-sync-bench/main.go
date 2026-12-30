@@ -16,6 +16,7 @@ import (
 	git "github.com/go-git/go-git/v6"
 
 	"entire.io/entire/git-sync"
+	"entire.io/entire/git-sync/internal/redact"
 	"entire.io/entire/git-sync/internal/validation"
 	"entire.io/entire/git-sync/unstable"
 )
@@ -177,13 +178,17 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 
+	// The report is printed, so it holds a copy of the config whose source
+	// URL has its credentials removed. The runs keep using cfg.
+	reportCfg := cfg
+	reportCfg.SourceURL = redact.URL(cfg.SourceURL)
 	report := benchmarkReport{
 		Scenario:    sc,
-		SourceURL:   cfg.SourceURL,
+		SourceURL:   reportCfg.SourceURL,
 		Repeat:      repeat,
 		KeepTargets: keepTargets,
 		WorkDir:     workDir,
-		Config:      cfg,
+		Config:      reportCfg,
 		Runs:        make([]runSummary, 0, repeat),
 	}
 

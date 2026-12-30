@@ -1,7 +1,7 @@
 [tools]
 # Please also keep the version aligned in the go.mod file
-go = { version = '1.26.6', postinstall = "go install github.com/go-delve/delve/cmd/dlv@latest && go install gotest.tools/gotestsum@latest" }
-golangci-lint = '2.11.4'
+go = { version = '1.27.5', postinstall = "go install github.com/go-delve/delve/cmd/dlv@latest && go install gotest.tools/gotestsum@latest" }
+golangci-lint = '2.15.0'
 shellcheck = 'latest'
 
 [tasks.fmt]
@@ -20,7 +20,17 @@ run = "go test -race ./..."
 
 [tasks."test:git-http-backend"]
 description = "Run optional git-http-backend integration tests"
-run = "GITSYNC_E2E_GIT_HTTP_BACKEND=1 go test ./internal/syncer -run 'TestRun_GitHTTPBackendSync|TestBootstrap_GitHTTPBackendSync' -v"
+run = "GITSYNC_E2E_GIT_HTTP_BACKEND=1 go test ./internal/syncer -run 'TestRun_GitHTTPBackendSync|TestBootstrap_GitHTTPBackend|TestReplicate_GitHTTPBackend' -count=1 -v"
+
+[tasks."test:git-http-backend:sha256"]
+# -count=1 on both backend tasks: only the git subprocess reads GIT_DEFAULT_HASH,
+# so Go's test cache would otherwise replay one format's result for the other.
+description = "Run the git-http-backend integration tests with SHA-256 repositories"
+run = "GIT_DEFAULT_HASH=sha256 GITSYNC_E2E_GIT_HTTP_BACKEND=1 go test ./internal/syncer -run 'TestRun_GitHTTPBackendSync|TestBootstrap_GitHTTPBackend|TestReplicate_GitHTTPBackend' -count=1 -v"
+
+[tasks."test:convert-sha256"]
+description = "Run the convert-sha256 end-to-end tests against git-http-backend"
+run = "GITSYNC_E2E_SHA256_HTTP_BACKEND=1 go test ./cmd/git-sync/internal/sha256convert -count=1 -v"
 
 [tasks."test:ssh-docker"]
 description = "Run optional Docker-based SSH integration test"

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -668,6 +669,92 @@ func TestRun_Fetch_SourceFollowInfoRefsRedirectFlag(t *testing.T) {
 	if got, ok := result["fetchedObjects"].(float64); !ok || got == 0 {
 		t.Fatalf("expected fetched objects from redirected source, got %#v", result["fetchedObjects"])
 	}
+}
+
+// Neither the command output nor the error that main writes to stderr may
+// carry the credentials from a URL's userinfo, whichever check rejects it.
+func TestRun_RejectedURLDoesNotLeakCredentials(t *testing.T) {
+	const secret = "s3cr3t-token-value"
+	// go-git rejects a scheme-relative URL with an absolute URL in its query
+	// with a plain error that quotes the whole input.
+	malformedURL := "//user:" + secret + "@example.invalid/repo.git?next=https://example.invalid/"
+	sshURL := "ssh://user:" + secret + "@example.invalid/repo.git"
+	helperURL := "entire://user:" + secret + "@example.invalid/repo.git"
+	httpsURL := "https://user:" + secret + "@example.invalid/repo.git"
+	const targetURL = "http://127.0.0.1:1/target.git"
+	const otherURL = "http://127.0.0.1:1/other.git"
+
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "malformed source convert-sha256", args: []string{"convert-sha256", malformedURL, filepath.Join(t.TempDir(), "out")}},
+		{name: "malformed source sync", args: []string{"sync", malformedURL, targetURL}},
+		{name: "malformed source replicate", args: []string{modeReplicate, malformedURL, targetURL}},
+		{name: "malformed source fetch", args: []string{"fetch", malformedURL}},
+		{name: "malformed source probe", args: []string{"probe", malformedURL}},
+		{name: "same ssh endpoint sync", args: []string{"sync", sshURL, sshURL}},
+		{name: "same helper endpoint replicate", args: []string{modeReplicate, helperURL, helperURL}},
+		{name: "same helper endpoint plan", args: []string{"plan", helperURL, helperURL}},
+		{name: "same helper endpoint bootstrap", args: []string{"bootstrap", helperURL, helperURL}},
+		{name: "extra positional sync", args: []string{"sync", "--source-url", targetURL, "--target-url", otherURL, httpsURL}},
+		{name: "extra positional convert-sha256", args: []string{"convert-sha256", "--source-url", targetURL, "--target-dir", t.TempDir(), httpsURL}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var runErr error
+			stdout, stderr, err := captureOutput(func() {
+				runErr = run(context.Background(), tt.args)
+			})
+			if err != nil {
+				t.Fatalf("capture output: %v", err)
+			}
+			if runErr == nil {
+				t.Fatal("expected a malformed source URL to be rejected")
+			}
+			stderr += fmt.Sprintf("error: %v\n", runErr)
+
+			if strings.Contains(stdout, secret) {
+				t.Errorf("stdout leaks the credential:\n%s", stdout)
+			}
+			if strings.Contains(stderr, secret) {
+				t.Errorf("stderr leaks the credential:\n%s", stderr)
+			}
+		})
+	}
+}
+
+// captureOutput runs fn with os.Stdout and os.Stderr redirected and returns
+// what it wrote to each.
+func captureOutput(fn func()) (string, string, error) {
+	oldOut, oldErr := os.Stdout, os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return "", "", err
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		return "", "", err
+	}
+	os.Stdout, os.Stderr = outW, errW
+	defer func() { os.Stdout, os.Stderr = oldOut, oldErr }()
+
+	var outBuf, errBuf bytes.Buffer
+	outDone := make(chan error, 1)
+	errDone := make(chan error, 1)
+	go func() { _, err := io.Copy(&outBuf, outR); outDone <- err }()
+	go func() { _, err := io.Copy(&errBuf, errR); errDone <- err }()
+
+	fn()
+	_ = outW.Close()
+	_ = errW.Close()
+	if err := <-outDone; err != nil {
+		return "", "", err
+	}
+	if err := <-errDone; err != nil {
+		return "", "", err
+	}
+	return outBuf.String(), errBuf.String(), nil
 }
 
 func captureStdout(fn func() error) (string, error) {

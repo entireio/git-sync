@@ -15,19 +15,28 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-git/go-billy/v6/memfs"
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
+	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/filemode"
 	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
+	"github.com/go-git/go-git/v6/plumbing/format/packfile"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	gogitstorer "github.com/go-git/go-git/v6/plumbing/storer"
 	"github.com/go-git/go-git/v6/storage/filesystem"
+	"github.com/go-git/go-git/v6/storage/memory"
 
+	gitsync "entire.io/entire/git-sync"
+	"entire.io/entire/git-sync/internal/gitproto"
 	"entire.io/entire/git-sync/internal/planner"
+	"entire.io/entire/git-sync/internal/syncertest"
+	"entire.io/entire/git-sync/internal/translate"
 )
 
 // TestTranslator builds a small SHA1 source repo with blobs, trees, commits,
@@ -81,7 +90,7 @@ func TestTranslator(t *testing.T) {
 		Message:    "annotated tag\n",
 		TargetType: plumbing.CommitObject,
 		Target:     c2Hash,
-		Signature:  "-----BEGIN PGP SIGNATURE-----\nfake tag sig\n-----END PGP SIGNATURE-----",
+		Signature:  "-----BEGIN PGP SIGNATURE-----\nfake tag sig\n-----END PGP SIGNATURE-----\n",
 	}
 	tagHash := writeObject(t, srcRepo.Storer, tag.Encode)
 
@@ -101,9 +110,6 @@ func TestTranslator(t *testing.T) {
 	wantCounts := Counts{Blobs: 1, Trees: 1, Commits: 2, Tags: 1}
 	if got := tr.snapshotCounts(); got != wantCounts {
 		t.Errorf("counts: got %+v, want %+v", got, wantCounts)
-	}
-	if tr.signaturesStripped != 2 {
-		t.Errorf("signatures stripped: got %d, want 2 (commit + tag)", tr.signaturesStripped)
 	}
 
 	// Idempotency: translating the same hash again must reuse the mapping
@@ -135,9 +141,6 @@ func TestTranslator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read translated tag: %v", err)
 	}
-	if tagObj.Signature != "" {
-		t.Errorf("translated tag still carries a signature: %q", tagObj.Signature)
-	}
 	if tagObj.Target != tr.mapping[c2Hash] {
 		t.Errorf("translated tag target: got %s, want %s", tagObj.Target, tr.mapping[c2Hash])
 	}
@@ -146,14 +149,21 @@ func TestTranslator(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read translated commit: %v", err)
 	}
-	if commit.Signature != "" {
-		t.Errorf("translated commit still carries a signature: %q", commit.Signature)
-	}
 	if len(commit.ParentHashes) != 1 || commit.ParentHashes[0] != tr.mapping[c1Hash] {
 		t.Errorf("translated commit parents: got %v, want [%s]", commit.ParentHashes, tr.mapping[c1Hash])
 	}
 	if commit.TreeHash != tr.mapping[treeHash] {
 		t.Errorf("translated commit tree: got %s, want %s", commit.TreeHash, tr.mapping[treeHash])
+	}
+
+	// Signatures survive: converting back to SHA1 the way git does must
+	// reproduce the signed source objects byte for byte.
+	back := translate.New(dstRepo.Storer, memory.NewStorage(), formatcfg.SHA256, formatcfg.SHA1, nil)
+	if got, err := back.Translate(newTagHash); err != nil || got != tagHash {
+		t.Errorf("signed tag round trip: got %s (%v), want %s", got, err, tagHash)
+	}
+	if got, _ := back.Lookup(tr.mapping[c1Hash]); got != c1Hash {
+		t.Errorf("signed commit round trip: got %s, want %s", got, c1Hash)
 	}
 }
 
@@ -268,12 +278,14 @@ func TestTranslator_RewritesCrossBranchReferences(t *testing.T) {
 	// cB has no parent in common with cA — they are siblings under
 	// no ancestor, exactly the case where ancestor-only inline
 	// rewriting would have failed.
+	// cA's first eight digits are all decimal, which couldBeHash leaves
+	// alone. The first ten hold a letter.
 	cAHex := cA.String()
 	cB := writeObject(t, srcRepo.Storer, (&object.Commit{
 		Author:    sig,
 		Committer: sig,
 		Message: fmt.Sprintf("branch B tip\n\nCherry-picked from %s\nsee short %s\n",
-			cAHex, cAHex[:8]),
+			cAHex, cAHex[:10]),
 		TreeHash: treeB,
 	}).Encode)
 
@@ -500,6 +512,7 @@ func TestTranslator_WriteMappingFile(t *testing.T) {
 // directly. This exercises the same code path the production
 // pipeline takes.
 func TestTranslator_AmbiguousMessageRefWarning(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
 	dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
@@ -511,10 +524,7 @@ func TestTranslator_AmbiguousMessageRefWarning(t *testing.T) {
 	tr.reachable[one] = plumbing.CommitObject
 	tr.reachable[two] = plumbing.CommitObject
 
-	out, count, err := tr.rewriteMessageRefs("see commit deadbee for details\n", "commit", plumbing.ZeroHash)
-	if err != nil {
-		t.Fatalf("rewriteMessageRefs: %v", err)
-	}
+	out, count := tr.rewriteMessageRefs("see commit deadbee for details\n")
 	if count != 0 {
 		t.Errorf("ambiguous prefix should not be rewritten; got count=%d", count)
 	}
@@ -532,6 +542,7 @@ func TestTranslator_AmbiguousMessageRefWarning(t *testing.T) {
 // rejected during discovery (fail-fast), before any object is written
 // to the target.
 func TestTranslator_UnresolvableSubmodule(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src.git")
 
@@ -549,11 +560,13 @@ func TestTranslator_UnresolvableSubmodule(t *testing.T) {
 	})
 
 	_, err = discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{treeHash}, nil)
-	if err == nil {
-		t.Fatal("expected discoverReachable to fail on unresolvable submodule, got nil")
+	var subErr *SubmoduleError
+	if !errors.As(err, &subErr) {
+		t.Fatalf("got %v, want a SubmoduleError", err)
 	}
-	if !strings.Contains(err.Error(), "submodule") {
-		t.Errorf("error should mention submodule; got: %v", err)
+	want := SubmoduleError{Tree: treeHash, Name: "sub", Commit: external}
+	if *subErr != want {
+		t.Errorf("got %+v, want %+v", *subErr, want)
 	}
 }
 
@@ -563,6 +576,7 @@ func TestTranslator_UnresolvableSubmodule(t *testing.T) {
 // SHA256, but .gitmodules still points at an upstream SHA1 repo, so
 // `git submodule update` would fail in clones of the converted repo.
 func TestTranslator_VendoredSubmoduleStillRefused(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src.git")
 
@@ -588,11 +602,9 @@ func TestTranslator_VendoredSubmoduleStillRefused(t *testing.T) {
 	})
 
 	_, err = discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{outerTree}, nil)
-	if err == nil {
-		t.Fatal("expected discoverReachable to refuse vendored submodule, got nil")
-	}
-	if !strings.Contains(err.Error(), "submodule") {
-		t.Errorf("error should mention submodule; got: %v", err)
+	var subErr *SubmoduleError
+	if !errors.As(err, &subErr) || subErr.Commit != innerSHA1 {
+		t.Fatalf("got %v, want a SubmoduleError for %s", err, innerSHA1)
 	}
 }
 
@@ -730,7 +742,7 @@ func TestRun_GitHTTPBackend(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -763,11 +775,12 @@ func TestRun_GitHTTPBackend(t *testing.T) {
 
 	mappingPath := filepath.Join(root, "mapping.tsv")
 	res, err := Run(context.Background(), Request{
-		SourceURL:   srv.URL + "/source.git",
-		TargetDir:   dstDir,
-		MappingFile: mappingPath,
-		Check:       true,
-		Out:         io.Discard,
+		SourceURL:       srv.URL + "/source.git",
+		TargetDir:       dstDir,
+		MappingFile:     mappingPath,
+		RewriteMessages: true,
+		Check:           true,
+		Out:             io.Discard,
 	})
 	if err != nil {
 		t.Fatalf("convert-sha256 run: %v", err)
@@ -877,7 +890,7 @@ func TestRun_GitHTTPBackend_KeepsTargetOnPostConversionFailure(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -945,11 +958,11 @@ func TestRun_GitHTTPBackend_Sign(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 	sshKeygenBin, err := exec.LookPath("ssh-keygen")
 	if err != nil {
-		t.Skipf("ssh-keygen not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "ssh-keygen not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -967,31 +980,7 @@ func TestRun_GitHTTPBackend_Sign(t *testing.T) {
 	mustGit(t, worktree, "remote", "add", "origin", srcBare)
 	mustGit(t, worktree, "push", "origin", "HEAD:refs/heads/main")
 
-	// Generate an ephemeral ed25519 SSH key for signing.
-	keyPath := filepath.Join(root, "signkey")
-	keygen := exec.CommandContext(t.Context(), sshKeygenBin, "-q", "-t", "ed25519", "-N", "", "-f", keyPath, "-C", "test@example.com")
-	if out, err := keygen.CombinedOutput(); err != nil {
-		t.Fatalf("ssh-keygen: %v\n%s", err, out)
-	}
-
-	// Write a global gitconfig that points git at SSH signing using the
-	// ephemeral key, and route GIT_CONFIG_GLOBAL at it so signBranchTips'
-	// subprocess inherits the config.
-	globalCfg := filepath.Join(root, "global.gitconfig")
-	if err := os.WriteFile(globalCfg, []byte(fmt.Sprintf(`
-[user]
-	name = Conversion Test
-	email = test@example.com
-	signingkey = %s
-[gpg]
-	format = ssh
-`, keyPath)), 0o600); err != nil {
-		t.Fatalf("write global gitconfig: %v", err)
-	}
-	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
-	// Disable any system gitconfig so the test isn't influenced by host
-	// signing config.
-	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+	configureSSHSigning(t, sshKeygenBin, root)
 
 	srv := newCGIBackend(t, gitBin, root)
 	defer srv.Close()
@@ -1021,6 +1010,14 @@ func TestRun_GitHTTPBackend_Sign(t *testing.T) {
 	if !strings.Contains(tagShow, "SHA1 → SHA256 conversion attestation") {
 		t.Errorf("expected signed tag message to contain attestation text:\n%s", tagShow)
 	}
+	sourceTip := strings.TrimSpace(mustGitOutput(t, srcBare, "rev-parse", "refs/heads/main"))
+	if !strings.Contains(tagShow, "Source commit: "+sourceTip+"\n") {
+		t.Errorf("signed tag message does not name the SHA1 source tip %s:\n%s", sourceTip, tagShow)
+	}
+	notesCommit := strings.TrimSpace(mustGitOutput(t, dstDir, "rev-parse", originNotesRef))
+	if !strings.Contains(tagShow, "Origin notes: "+notesCommit+"\n") {
+		t.Errorf("signed tag message does not name the notes commit %s:\n%s", notesCommit, tagShow)
+	}
 
 	// Tag's target should be the branch tip (the SHA256 hash of the
 	// converted main).
@@ -1041,7 +1038,7 @@ func TestRun_GitHTTPBackend_PullRefs(t *testing.T) {
 	}
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
-		t.Skipf("git binary not available: %v", err)
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
 	}
 
 	root := t.TempDir()
@@ -1103,6 +1100,38 @@ func TestRun_GitHTTPBackend_PullRefs(t *testing.T) {
 	if refs := mustGitOutput(t, inclDir, "for-each-ref", "--format=%(refname)"); !strings.Contains(refs, "refs/pull/1/head") {
 		t.Errorf("--include-pull-refs did not convert the pull ref:\n%s", refs)
 	}
+}
+
+// configureSSHSigning points git at SSH signing with an ephemeral key, through
+// GIT_CONFIG_GLOBAL, so signBranchTips' git subprocess signs with it. It sets
+// environment variables, so its callers do not run in parallel.
+func configureSSHSigning(t *testing.T, sshKeygenBin, root string) {
+	t.Helper()
+	// Generate an ephemeral ed25519 SSH key for signing.
+	keyPath := filepath.Join(root, "signkey")
+	keygen := exec.CommandContext(t.Context(), sshKeygenBin, "-q", "-t", "ed25519", "-N", "", "-f", keyPath, "-C", "test@example.com")
+	if out, err := keygen.CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen: %v\n%s", err, out)
+	}
+
+	// Write a global gitconfig that points git at SSH signing using the
+	// ephemeral key, and route GIT_CONFIG_GLOBAL at it so signBranchTips'
+	// subprocess inherits the config.
+	globalCfg := filepath.Join(root, "global.gitconfig")
+	if err := os.WriteFile(globalCfg, []byte(fmt.Sprintf(`
+[user]
+	name = Conversion Test
+	email = test@example.com
+	signingkey = %s
+[gpg]
+	format = ssh
+`, keyPath)), 0o600); err != nil {
+		t.Fatalf("write global gitconfig: %v", err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", globalCfg)
+	// Disable any system gitconfig so the test isn't influenced by host
+	// signing config.
+	t.Setenv("GIT_CONFIG_SYSTEM", "/dev/null")
 }
 
 func mustGit(t *testing.T, dir string, args ...string) {
@@ -1462,6 +1491,53 @@ func TestCheckSideOutputCollision(t *testing.T) {
 // TestDiscoverReachable_HonorsCtxCancellation confirms discovery
 // returns promptly when its context is canceled before it starts,
 // matching the per-object check translate() already does.
+// TestTranslator_HeaderOnlyTag converts a tag holding nothing but its object
+// line, which git's convert_tag_object accepts.
+func TestTranslator_HeaderOnlyTag(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	srcRepo, err := git.PlainInit(filepath.Join(root, "src.git"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstRepo, err := git.PlainInit(filepath.Join(root, "dst.git"), true, git.WithObjectFormat(formatcfg.SHA256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := writeBlob(t, srcRepo.Storer, []byte("x\n"))
+	obj := srcRepo.Storer.NewEncodedObject()
+	obj.SetType(plumbing.TagObject)
+	w, err := obj.Writer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("object " + blob.String() + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tag, err := srcRepo.Storer.SetEncodedObject(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reachable, err := discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{tag}, nil)
+	if err != nil {
+		t.Fatalf("discoverReachable: %v", err)
+	}
+	if reachable[blob] != plumbing.BlobObject {
+		t.Fatalf("tagged blob not discovered: %v", reachable)
+	}
+	tr, err := newTranslator(t.Context(), srcRepo.Storer, dstRepo.Storer, false, reachable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.translate(tag); err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+}
+
 func TestDiscoverReachable_HonorsCtxCancellation(t *testing.T) {
 	root := t.TempDir()
 	srcDir := filepath.Join(root, "src.git")
@@ -1497,7 +1573,7 @@ func TestRunChecks_FsckSkippedWhenGitMissing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
-	checks := runChecks(t.Context(), dir, repo, 0, nil, false)
+	checks := runChecks(t.Context(), dir, repo, 0, nil, false, nil)
 	var fsck Check
 	for _, c := range checks {
 		if c.Name == "git fsck --full" {
@@ -1656,7 +1732,7 @@ func TestRunChecks_TagOnlyConversionSkipsHEAD(t *testing.T) {
 		t.Fatalf("init SHA256 target: %v", err)
 	}
 
-	checks := runChecks(t.Context(), dir, repo, 0, nil, false)
+	checks := runChecks(t.Context(), dir, repo, 0, nil, false, nil)
 	var head Check
 	for _, c := range checks {
 		if c.Name == "HEAD" {
@@ -1772,5 +1848,510 @@ func TestPickHEAD(t *testing.T) {
 				t.Fatalf("pickHEAD = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestNewSourceConn swaps gitproto.RemoteHelperLookPath, so it cannot run in
+// parallel with other tests that resolve remote helpers.
+func TestNewSourceConn(t *testing.T) {
+	// Helpers for ssh, file and the SCP-style host must not divert SSH or
+	// local sources from being refused.
+	helpers := map[string]string{
+		"entire":  "/opt/bin/git-remote-entire",
+		"ssh":     "/opt/bin/git-remote-ssh",
+		"file":    "/opt/bin/git-remote-file",
+		"example": "/opt/bin/git-remote-example",
+	}
+	prev := gitproto.RemoteHelperLookPath
+	gitproto.RemoteHelperLookPath = func(scheme string) (string, bool) {
+		path, ok := helpers[scheme]
+		return path, ok
+	}
+	t.Cleanup(func() { gitproto.RemoteHelperLookPath = prev })
+
+	tests := []struct {
+		name       string
+		sourceURL  string
+		wantHelper string
+		wantHTTP   bool
+		wantErr    string
+	}{
+		{name: "https", sourceURL: "https://example.com/org/repo.git", wantHTTP: true},
+		{name: "http", sourceURL: "http://example.com/org/repo.git", wantHTTP: true},
+		{name: "entire helper", sourceURL: "entire://example.com/org/repo", wantHelper: "/opt/bin/git-remote-entire"},
+		{name: "scheme without helper", sourceURL: "foo://example.com/org/repo", wantErr: "git-remote-foo"},
+		{name: "ssh", sourceURL: "ssh://git@example.com/org/repo.git", wantErr: "SSH sources are not supported"},
+		{name: "scp-style ssh with user", sourceURL: "git@example.com:org/repo.git", wantErr: "SSH sources are not supported"},
+		{name: "scp-style ssh without user", sourceURL: "example:org/repo.git", wantErr: "SSH sources are not supported"},
+		{name: "local path", sourceURL: "/srv/git/repo.git", wantErr: "local sources are not supported"},
+		{name: "file url", sourceURL: "file:///srv/git/repo.git", wantErr: "local sources are not supported"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := newSourceConn(Request{SourceURL: tt.sourceURL})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("newSourceConn(%q) error = %v, want one naming %q", tt.sourceURL, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("newSourceConn(%q): %v", tt.sourceURL, err)
+			}
+			switch c := conn.(type) {
+			case *gitproto.HTTPConn:
+				if !tt.wantHTTP {
+					t.Fatalf("newSourceConn(%q) = HTTP connection, want helper %q", tt.sourceURL, tt.wantHelper)
+				}
+			case *gitproto.HelperConn:
+				if c.HelperPath != tt.wantHelper {
+					t.Fatalf("helper path = %q, want %q", c.HelperPath, tt.wantHelper)
+				}
+				if c.RawURL != tt.sourceURL {
+					t.Fatalf("helper URL = %q, want the URL as given, %q", c.RawURL, tt.sourceURL)
+				}
+			default:
+				t.Fatalf("newSourceConn(%q) = %T", tt.sourceURL, conn)
+			}
+		})
+	}
+}
+
+// TestRun_RemoteHelper converts a source reached through a git remote helper.
+// git's own git-remote-http stands in for git-remote-entire: both speak
+// stateless-connect, which is all HelperConn relies on. The stand-in is told
+// the git http-backend URL, and the entire:// URL it is also handed is
+// ignored. It swaps gitproto.RemoteHelperLookPath, so it does not run in
+// parallel.
+func TestRun_RemoteHelper(t *testing.T) {
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skipf("set %s=1 to run the convert-sha256 git-http-backend integration test", gitHTTPBackendEnv)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		syncertest.SkipOrFailInCI(t, "git binary not available: %v", err)
+	}
+
+	root := t.TempDir()
+	srcBare := filepath.Join(root, "source.git")
+	worktree := filepath.Join(root, "work")
+	dstDir := filepath.Join(root, "target.git")
+
+	mustGit(t, root, "init", "--bare", srcBare)
+	mustGit(t, root, "init", "-b", "main", worktree)
+	mustGit(t, worktree, "config", "user.name", "convert-sha256 test")
+	mustGit(t, worktree, "config", "user.email", "test@example.com")
+	mustWrite(t, filepath.Join(worktree, "README"), "hello\n")
+	mustGit(t, worktree, "add", "README")
+	mustGit(t, worktree, "commit", "-m", "initial")
+	mustGit(t, worktree, "tag", "-a", "v1", "-m", "first tag")
+	mustGit(t, worktree, "remote", "add", "origin", srcBare)
+	mustGit(t, worktree, "push", "origin", "HEAD:refs/heads/main", "v1")
+
+	srv := newCGIBackend(t, gitBin, root)
+	defer srv.Close()
+
+	helper := filepath.Join(root, "git-remote-entire")
+	script := fmt.Sprintf("#!/bin/sh\nexec %q remote-http \"$1\" %q\n", gitBin, srv.URL+"/source.git")
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+	prev := gitproto.RemoteHelperLookPath
+	gitproto.RemoteHelperLookPath = func(scheme string) (string, bool) {
+		return helper, scheme == "entire"
+	}
+	t.Cleanup(func() { gitproto.RemoteHelperLookPath = prev })
+
+	res, err := Run(context.Background(), Request{
+		SourceURL: "entire://example.test/org/source",
+		TargetDir: dstDir,
+		Check:     true,
+		Out:       io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("convert-sha256 run: %v", err)
+	}
+	if res.RefsConverted != 2 {
+		t.Errorf("refs converted = %d, want 2 (main + v1)", res.RefsConverted)
+	}
+	for _, c := range res.Checks {
+		if !c.OK {
+			t.Errorf("check %s failed: %s", c.Name, c.Detail)
+		}
+	}
+	if got := strings.TrimSpace(mustGitOutput(t, dstDir, "log", "-1", "--format=%s", "refs/heads/main")); got != "initial" {
+		t.Errorf("converted main tip subject = %q, want %q", got, "initial")
+	}
+}
+
+func TestTranslator_TranslatedHeaderOutsideHistory(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
+	dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
+
+	blob := writeBlob(t, srcRepo.Storer, []byte("hi\n"))
+	tree := writeTree(t, srcRepo.Storer, []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: blob}})
+	sig := object.Signature{Name: "Test", Email: "t@example.com", When: time.Unix(1700000000, 0).UTC()}
+	parent := writeObject(t, srcRepo.Storer, (&object.Commit{Author: sig, Committer: sig, Message: "p\n", TreeHash: tree}).Encode)
+	stray := writeBlob(t, srcRepo.Storer, []byte("only x-base names me\n"))
+
+	for _, tt := range []struct {
+		name    string
+		base    plumbing.Hash
+		wantErr bool
+	}{
+		{name: "in history", base: parent},
+		{name: "outside history", base: stray, wantErr: true},
+	} {
+		raw := rawCommit(tree.String(), parent.String(), "x-base "+tt.base.String()+"\n", "child")
+		child := writeObject(t, srcRepo.Storer, func(o plumbing.EncodedObject) error {
+			o.SetType(plumbing.CommitObject)
+			w, err := o.Writer()
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(raw); err != nil {
+				return err
+			}
+			return w.Close()
+		})
+		reachable, err := discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{child}, nil)
+		if err != nil {
+			t.Fatalf("%s: discoverReachable: %v", tt.name, err)
+		}
+		tr := mustTranslator(t, srcRepo.Storer, dstRepo.Storer, false, reachable)
+		tr.headers = translate.Headers{Translate: []string{"x-base"}}
+
+		_, err = tr.translate(child)
+		switch {
+		case tt.wantErr && (err == nil || !strings.Contains(err.Error(), "not reachable from a converted ref")):
+			t.Errorf("%s: translate = %v, want a refusal of the unreachable x-base", tt.name, err)
+		case !tt.wantErr && err != nil:
+			t.Errorf("%s: translate: %v", tt.name, err)
+		}
+	}
+}
+
+func TestRunChecks_HEADShowsBothCommits(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	repo := initSHA256(t, dir)
+	blob := writeBlob(t, repo.Storer, []byte("hi\n"))
+	tree := writeTree(t, repo.Storer, []object.TreeEntry{{Name: "f", Mode: filemode.Regular, Hash: blob}})
+	sig := object.Signature{Name: "Test", Email: "t@example.com", When: time.Unix(1700000000, 0).UTC()}
+	commit := writeObject(t, repo.Storer, (&object.Commit{Author: sig, Committer: sig, Message: "c\n", TreeHash: tree}).Encode)
+	if err := repo.Storer.SetReference(plumbing.NewHashReference("refs/heads/main", commit)); err != nil {
+		t.Fatalf("set main: %v", err)
+	}
+	if err := repo.Storer.SetReference(plumbing.NewSymbolicReference(plumbing.HEAD, "refs/heads/main")); err != nil {
+		t.Fatalf("set HEAD: %v", err)
+	}
+	sha1 := strings.Repeat("a", 40)
+
+	for _, tt := range []struct {
+		name string
+		head *Head
+		want string
+	}{
+		{"no recorded head", nil, commit.String()},
+		{"recorded head", &Head{Ref: "refs/heads/main", SHA1: sha1, SHA256: commit.String()},
+			"refs/heads/main\nsha1    " + sha1 + "\nsha256  " + commit.String()},
+		{"head at another commit", &Head{Ref: "refs/heads/main", SHA1: sha1, SHA256: strings.Repeat("b", 64)}, commit.String()},
+	} {
+		for _, c := range runChecks(t.Context(), dir, repo, 1, nil, true, tt.head) {
+			if c.Name == checkHEAD && (!c.OK || c.Detail != tt.want) {
+				t.Errorf("%s: HEAD check = %+v, want OK with detail %q", tt.name, c, tt.want)
+			}
+		}
+	}
+}
+
+func TestNewTargetConn_SCPHint(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		target   string
+		wantHint bool
+	}{
+		{"out:2024", true},
+		{"git@example.com:org/repo.git", false},
+		{"ssh://example.com/org/repo.git", false},
+	}
+	for _, tt := range tests {
+		_, err := newTargetConn(Request{TargetURL: tt.target})
+		if err == nil || !strings.Contains(err.Error(), "SSH targets are not supported") {
+			t.Fatalf("newTargetConn(%q) = %v, want an SSH refusal", tt.target, err)
+		}
+		if got := strings.Contains(err.Error(), "./"+tt.target); got != tt.wantHint {
+			t.Errorf("newTargetConn(%q) = %v, hint shown %v, want %v", tt.target, err, got, tt.wantHint)
+		}
+	}
+}
+
+func TestRun_GitHTTPBackend_RefusesSHA256Source(t *testing.T) {
+	t.Parallel()
+	if os.Getenv(gitHTTPBackendEnv) == "" {
+		t.Skipf("set %s=1 to run the convert-sha256 git-http-backend integration test", gitHTTPBackendEnv)
+	}
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skipf("git binary not available: %v", err)
+	}
+
+	root := t.TempDir()
+	srcBare := filepath.Join(root, "source.git")
+	worktree := filepath.Join(root, "work")
+	dstDir := filepath.Join(root, "target.git")
+	mustGit(t, root, "init", "--bare", "--object-format=sha256", srcBare)
+	mustGit(t, root, "init", "--object-format=sha256", "-b", "main", worktree)
+	mustGit(t, worktree, "config", "user.name", "convert-sha256 test")
+	mustGit(t, worktree, "config", "user.email", "test@example.com")
+	mustWrite(t, filepath.Join(worktree, "README"), "hello\n")
+	mustGit(t, worktree, "add", "README")
+	mustGit(t, worktree, "commit", "-m", "initial")
+	mustGit(t, worktree, "push", srcBare, "HEAD:refs/heads/main")
+
+	srv := newCGIBackend(t, gitBin, root)
+	defer srv.Close()
+
+	for _, mode := range []gitsync.ProtocolMode{gitsync.ProtocolV1, gitsync.ProtocolV2} {
+		_, err = Run(t.Context(), Request{SourceURL: srv.URL + "/source.git", TargetDir: dstDir, ProtocolMode: mode, Out: io.Discard})
+		if err == nil || !strings.Contains(err.Error(), "source repository uses sha256 objects") {
+			t.Fatalf("convert a SHA256 source over %s: got %v, want a refusal naming sha256", mode, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dstDir, "objects")); !os.IsNotExist(statErr) {
+			t.Errorf("target %s holds a repository after the refusal over %s", dstDir, mode)
+		}
+	}
+}
+
+func TestRewriteMessageRefs_IgnoresDecimalNumbers(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
+	dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
+	reachable := map[plumbing.Hash]plumbing.ObjectType{
+		plumbing.NewHash("1234567890123456789012345678901234567890"): plumbing.CommitObject,
+		plumbing.NewHash("7654321abcdef0123456789abcdef0123456789a"): plumbing.CommitObject,
+	}
+	tr, err := newTranslator(t.Context(), srcRepo.Storer, dstRepo.Storer, true, reachable)
+	if err != nil {
+		t.Fatalf("newTranslator: %v", err)
+	}
+
+	for _, msg := range []string{
+		"Fixes issue 1234567\n",
+		"Released on 20240101, build 12345678\n",
+		"Ticket 7654321 and 1234567890\n",
+	} {
+		got, n := tr.rewriteMessageRefs(msg)
+		if got != msg || n != 0 {
+			t.Errorf("rewriteMessageRefs(%q) = %q with %d rewrites, want it unchanged", msg, got, n)
+		}
+	}
+}
+
+func TestCouldBeHash(t *testing.T) {
+	t.Parallel()
+
+	for tok, want := range map[string]bool{
+		"1234567":  false,
+		"20240101": false,
+		"1234567a": true,
+		"abcdef0":  true,
+		"ABCDEF0":  true,
+		"1234567890123456789012345678901234567890": true,
+		"123456789012345678901234567890123456789":  false,
+	} {
+		if got := couldBeHash(tok); got != want {
+			t.Errorf("couldBeHash(%q) = %v, want %v", tok, got, want)
+		}
+	}
+}
+
+func TestAttestationMessage_NamesSourceCommitAndNotes(t *testing.T) {
+	t.Parallel()
+
+	sourceTip := plumbing.NewHash("1111111111111111111111111111111111111111")
+	notes := plumbing.NewHash(strings.Repeat("2", 64))
+
+	got := attestationMessage("refs/heads/main", "https://example.com/r.git", sourceTip, notes)
+	want := "SHA1 → SHA256 conversion attestation for refs/heads/main.\n\n" +
+		"Source: https://example.com/r.git\n" +
+		"Source commit: " + sourceTip.String() + "\n" +
+		"Origin notes: " + notes.String() + "\n" +
+		"Produced by git-sync convert-sha256.\n"
+	if got != want {
+		t.Errorf("attestation message:\ngot  %q\nwant %q", got, want)
+	}
+
+	got = attestationMessage("refs/heads/main", "https://example.com/r.git", sourceTip, plumbing.ZeroHash)
+	if strings.Contains(got, "Origin notes") || !strings.Contains(got, "Source commit: "+sourceTip.String()) {
+		t.Errorf("attestation message without origin notes: got %q", got)
+	}
+}
+
+func TestTranslator_WriteOriginNotesRecordsHeaders(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		headers translate.Headers
+		want    string
+	}{
+		{translate.Headers{}, "git-sync convert-sha256: SHA1 origin notes\n"},
+		{
+			translate.Headers{Copy: []string{"x-review"}, Translate: []string{"x-base"}},
+			"git-sync convert-sha256: SHA1 origin notes\n\nCopy-Commit-Header: x-review\nTranslate-Commit-Header: x-base\n",
+		},
+	} {
+		root := t.TempDir()
+		srcRepo := initSHA1(t, filepath.Join(root, "src.git"))
+		dstRepo := initSHA256(t, filepath.Join(root, "dst.git"))
+		tree := writeTree(t, srcRepo.Storer, nil)
+		sig := object.Signature{Name: "Test", Email: "t@example.com", When: time.Unix(1700000000, 0).UTC()}
+		c := writeObject(t, srcRepo.Storer, (&object.Commit{Author: sig, Committer: sig, Message: "c\n", TreeHash: tree}).Encode)
+		reachable, err := discoverReachable(t.Context(), srcRepo.Storer, []plumbing.Hash{c}, nil)
+		if err != nil {
+			t.Fatalf("discoverReachable: %v", err)
+		}
+		tr := mustTranslator(t, srcRepo.Storer, dstRepo.Storer, false, reachable)
+		tr.headers = tc.headers
+		if _, err := tr.translate(c); err != nil {
+			t.Fatalf("translate: %v", err)
+		}
+		if _, err := tr.writeOriginNotes(originNotesRef); err != nil {
+			t.Fatalf("writeOriginNotes: %v", err)
+		}
+		notes, err := object.GetCommit(dstRepo.Storer, tr.lastNotesCommit)
+		if err != nil {
+			t.Fatalf("read notes commit: %v", err)
+		}
+		if notes.Message != tc.want {
+			t.Errorf("notes message with %+v: got %q, want %q", tc.headers, notes.Message, tc.want)
+		}
+	}
+}
+
+// TestTranslator_LongLinearHistory is not parallel: SetMaxStack sets a
+// limit for the whole process. The limit is far below what one stack frame
+// chain per commit would take, in the conversion and in --verify-tips.
+func TestTranslator_LongLinearHistory(t *testing.T) {
+	const commits = 200_000
+	built := memory.NewStorage()
+	srcTip := writeLinearHistory(t, built, commits)
+	want := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	wantTip := writeLinearHistory(t, want, commits)
+	// The source is packed in memory. Loose objects would cost a file
+	// each on disk, and memfs renames take time linear in its size.
+	src := filesystem.NewStorage(memfs.New(), cache.NewObjectLRUDefault())
+	packObjects(t, built, src)
+
+	defer debug.SetMaxStack(debug.SetMaxStack(16 << 20))
+	reachable, err := discoverReachable(t.Context(), src, []plumbing.Hash{srcTip}, nil)
+	if err != nil {
+		t.Fatalf("discoverReachable: %v", err)
+	}
+	dst := memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256))
+	tr := mustTranslator(t, src, dst, true, reachable)
+	got, err := tr.translate(srcTip)
+	if err != nil {
+		t.Fatalf("translate: %v", err)
+	}
+	if got != wantTip {
+		t.Fatalf("translated tip: got %s, want %s", got, wantTip)
+	}
+	if n := len(tr.commits); n != commits {
+		t.Errorf("translated commits: got %d, want %d", n, commits)
+	}
+	check := verifyTips(t.Context(), dst, translate.Headers{}, []tip{{Ref: "refs/heads/main", SHA1: srcTip, SHA256: got}}, nil)
+	if !check.OK {
+		t.Errorf("verify tips: %s", check.Detail)
+	}
+}
+
+func writeLinearHistory(t *testing.T, store interface {
+	NewEncodedObject() plumbing.EncodedObject
+	SetEncodedObject(obj plumbing.EncodedObject) (plumbing.Hash, error)
+}, commits int,
+) plumbing.Hash {
+	t.Helper()
+	tree := writeTree(t, store, nil)
+	var head plumbing.Hash
+	for range commits {
+		raw := "tree " + tree.String() + "\n"
+		if !head.IsZero() {
+			raw += "parent " + head.String() + "\n"
+		}
+		raw += "author a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\nc\n"
+		head = writeObject(t, store, func(o plumbing.EncodedObject) error {
+			o.SetType(plumbing.CommitObject)
+			o.SetSize(int64(len(raw)))
+			w, err := o.Writer()
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write([]byte(raw)); err != nil {
+				return err
+			}
+			return w.Close()
+		})
+	}
+	return head
+}
+
+func packObjects(t *testing.T, from *memory.Storage, to *filesystem.Storage) {
+	t.Helper()
+	var hashes []plumbing.Hash
+	iter, err := from.IterEncodedObjects(plumbing.AnyObject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := iter.ForEach(func(o plumbing.EncodedObject) error {
+		hashes = append(hashes, o.Hash())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := to.PackfileWriter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := packfile.NewEncoder(w, from, false).Encode(hashes, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTranslator_MissingObjectNamesReferrer(t *testing.T) {
+	t.Parallel()
+	src := filesystem.NewStorage(memfs.New(), cache.NewObjectLRUDefault())
+	tree := writeTree(t, memory.NewStorage(), nil)
+	raw := "tree " + tree.String() + "\n" +
+		"author a <a@example.com> 1700000000 +0000\ncommitter a <a@example.com> 1700000000 +0000\n\nc\n"
+	commit := writeObject(t, src, func(o plumbing.EncodedObject) error {
+		o.SetType(plumbing.CommitObject)
+		o.SetSize(int64(len(raw)))
+		w, err := o.Writer()
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte(raw)); err != nil {
+			return err
+		}
+		return w.Close()
+	})
+	reachable := map[plumbing.Hash]plumbing.ObjectType{commit: plumbing.CommitObject, tree: plumbing.TreeObject}
+	tr := mustTranslator(t, src, memory.NewStorage(memory.WithObjectFormat(formatcfg.SHA256)), false, reachable)
+
+	_, err := tr.translate(commit)
+	var oe *translate.ObjectError
+	if !errors.As(err, &oe) || oe.Hash != commit {
+		t.Fatalf("translate: got %v, want an error naming commit %s", err, commit)
+	}
+	if !errors.Is(err, plumbing.ErrObjectNotFound) {
+		t.Errorf("translate: got %v, want it to wrap %v", err, plumbing.ErrObjectNotFound)
 	}
 }

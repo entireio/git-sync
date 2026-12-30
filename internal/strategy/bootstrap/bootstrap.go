@@ -5,15 +5,16 @@ package bootstrap
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"io"
 	"log/slog"
-	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	git "github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -21,42 +22,56 @@ import (
 	"entire.io/entire/git-sync/internal/convert"
 	"entire.io/entire/git-sync/internal/gitproto"
 	"entire.io/entire/git-sync/internal/planner"
-	"entire.io/entire/git-sync/internal/useragent"
+	"entire.io/entire/git-sync/internal/sanitize"
 )
 
 const (
-	defaultTargetMaxPackBytes  = 512 * 1024 * 1024
-	githubLargeRepoThresholdKB = 1536 * 1024
+	defaultTargetMaxPackBytes = 512 * 1024 * 1024
+	relayModeBootstrap        = "bootstrap"
 )
 
 var bodyLimitPattern = regexp.MustCompile(`body exceeded size limit ([0-9]+)`)
-
-// GitHubRepoAPIBaseURL is the base for GitHub API calls (replaceable in tests).
-var GitHubRepoAPIBaseURL = "https://api.github.com"
 
 // Params holds the inputs for a bootstrap execution.
 type Params struct {
 	SourceConn    gitproto.Conn
 	SourceService interface {
-		FetchPack(ctx context.Context, conn gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
-		FetchCommitParents(ctx context.Context, conn gitproto.Conn, ref gitproto.DesiredRef, haves []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error)
+		FetchPack(ctx context.Context, conn gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error)
+		FetchCommitParents(ctx context.Context, conn gitproto.Conn, wants []plumbing.Hash, haves []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error)
 		SupportsBootstrapBatch() bool
 	}
 	TargetPusher interface {
 		PushPack(ctx context.Context, cmds []gitproto.PushCommand, pack io.ReadCloser) error
 		PushCommands(ctx context.Context, cmds []gitproto.PushCommand) error
 	}
-	DesiredRefs map[plumbing.ReferenceName]planner.DesiredRef
-	TargetRefs  map[plumbing.ReferenceName]plumbing.Hash
+	// SourceObjectFormat is the source's object format, which every pack
+	// fetched from it and pushed on is in. UnsetObjectFormat means sha1.
+	SourceObjectFormat formatcfg.ObjectFormat
+	DesiredRefs        map[plumbing.ReferenceName]planner.DesiredRef
+	TargetRefs         map[plumbing.ReferenceName]plumbing.Hash
 	// SourceHeadTarget is the source ref that HEAD points to, when advertised.
 	// Empty if unknown. When set, batched bootstrap plans this branch first and
 	// uses its commit-graph reachability as a cutoff for subsequent branches.
 	SourceHeadTarget plumbing.ReferenceName
-	MaxPackBytes     int64
-	TargetMaxPack    int64
-	Verbose          bool
-	Logger           *slog.Logger
-	PushLogger       *slog.Logger
+	// TrunkTargetRef is the target ref SourceHeadTarget syncs to, taken from
+	// the run's whole desired set. It is set even when that ref is already on
+	// the target and so missing from DesiredRefs, as on a resumed bootstrap.
+	// It is empty when the source's HEAD branch is not synced.
+	TrunkTargetRef plumbing.ReferenceName
+	MaxPackBytes   int64
+	TargetMaxPack  int64
+	Verbose        bool
+	// Logger is the -v log: the CLI's human-readable stderr stream. Nil when
+	// verbose is off.
+	Logger *slog.Logger
+	// PushLogger is the caller's structured diagnostics sink (a library
+	// embedder's BootstrapLogger). It receives the per-checkpoint upload
+	// diagnostics, the GitHub size lookup and every planning line, verbose or
+	// not, so a run that stalls before its first push still leaves a trail.
+	PushLogger *slog.Logger
+	// diag is Logger and PushLogger behind one handler, built once by
+	// Execute. See diagnostics.
+	diag *slog.Logger
 	// Strategy selects the chain ordering for batched bootstrap. Empty
 	// or "first-parent" walks the first-parent backbone (default,
 	// matches historical behaviour). "topo" includes every reachable
@@ -126,6 +141,39 @@ type Params struct {
 	// with no announced target limit. It never overrides a measured cutoff.
 	// Non-positive disables the fallback. MaxPackBytes still bounds source reads.
 	FallbackMaxPackBytes int64
+	// RejectedPush is the error from a single-pack push of these refs that the
+	// caller already tried and the target refused. When it is a body limit or
+	// a push deadline, Execute starts in batched mode instead of sending the
+	// same pack again. Any other error is returned as the push failure.
+	RejectedPush error
+	// SourceRefCount is the number of refs the source advertised: every name
+	// with a hash in the listing the caller requested, under the ref prefixes
+	// it asked for (protocol v2 narrows the listing server-side; v1 always
+	// sends everything), before --branch, --map, exclusions or tag policy
+	// narrow it to the desired set. It is a measure of the repository's ref
+	// load rather than of this run's work, which is why it is reported
+	// alongside the GitHub size lookup and on Result.Planning. Zero when the
+	// caller does not know it, and then omitted.
+	SourceRefCount int
+	// OnProgress, when non-nil, is called each time the target took an
+	// update this run pushed: a checkpoint advanced a temp ref, or a ref was
+	// created. It lets a caller tell a slow bootstrap from a stuck one.
+	//
+	// A temp-ref advance is reported on the rule the run itself advances its
+	// checkpoint on: the push returned nil and the target did not refuse the
+	// temp ref. A create is reported only when the target confirmed it, in
+	// the push's per-ref status or, for a branch create that status left in
+	// doubt, in the ref listing that settles it at the end of the branch
+	// phase. A create that landed in a push that failed as a whole is
+	// reported too, and each ref's create is reported at most once per run.
+	// The ref listing cannot tell which run created a branch, so when two
+	// runs overlap, both may report the same create.
+	// Deletes (stale or finished resume markers) are not progress and are
+	// never reported.
+	//
+	// Called synchronously from the goroutine driving Execute, after the
+	// push returned; implementations must return quickly.
+	OnProgress func(ProgressEvent)
 }
 
 // ErrCheckpointExceedsTargetLimit reports a single commit whose pack the
@@ -209,6 +257,9 @@ type Result struct {
 	BatchCount        int
 	PlannedBatchCount int
 	TempRefs          []string
+	// Planning is populated as planning runs and returned with every error,
+	// so a run its deadline stopped still says how far planning got.
+	Planning PlanningStats
 }
 
 type plannedBatch struct {
@@ -221,19 +272,29 @@ type plannedBatch struct {
 	// fetch, the temp ref, and the pack push — emitting only a single ref
 	// create command.
 	subsumed bool
+	// group, when non-empty, makes this entry a shared pack for several small
+	// branches instead of one branch's checkpoints. See pushBranchGroups.
+	group []plannedBatch
 }
 
 // Execute runs the bootstrap strategy (one-shot or batched).
 func Execute(ctx context.Context, p Params, relayReason string) (Result, error) {
+	p.diag = newDiagnostics(p.Logger, p.PushLogger)
+	p.OnProgress = createdOnce(p.OnProgress)
+	// Known before anything can fail, so every return below carries it.
+	planning := PlanningStats{SourceRefs: p.SourceRefCount}
 	if p.TargetPusher == nil {
-		return Result{Relay: true, RelayMode: "bootstrap", RelayReason: relayReason}, errors.New("bootstrap strategy requires TargetPusher")
+		return Result{Relay: true, RelayMode: relayModeBootstrap, RelayReason: relayReason, Planning: planning}, errors.New("bootstrap strategy requires TargetPusher")
 	}
 
 	// GitHub large-repo preflight
 	if batchLimit, ok := githubBatchLimit(ctx, p); ok {
 		p.TargetMaxPack = batchLimit
-		p.log("bootstrap github preflight selected batched mode",
-			"target_max_pack_bytes", p.TargetMaxPack)
+	}
+
+	if p.RejectedPush != nil && p.TargetMaxPack <= 0 && !batchAfterPushError(ctx, &p, p.RejectedPush) {
+		return Result{Relay: true, RelayMode: relayModeBootstrap, RelayReason: relayReason, Planning: planning},
+			fmt.Errorf("push target refs: %w", actionableTargetPushError(p, p.RejectedPush))
 	}
 
 	planTargetRefs := p.TargetRefs
@@ -242,11 +303,19 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	}
 	plans, err := planner.BuildBootstrapPlans(p.DesiredRefs, planTargetRefs)
 	if err != nil {
-		return Result{}, fmt.Errorf("build bootstrap plans: %w", err)
+		return Result{Planning: planning}, fmt.Errorf("build bootstrap plans: %w", err)
+	}
+	// One-shot plans no checkpoints, so it reports only what it was given.
+	// executeBatched recounts BranchesTotal from its own branch set.
+	for _, plan := range plans {
+		if plan.Kind == planner.RefKindBranch {
+			planning.BranchesTotal++
+		}
 	}
 
 	result := Result{
-		Plans: plans, Relay: true, RelayMode: "bootstrap", RelayReason: relayReason,
+		Plans: plans, Relay: true, RelayMode: relayModeBootstrap, RelayReason: relayReason,
+		Planning: planning,
 	}
 
 	if p.TargetMaxPack > 0 {
@@ -254,7 +323,7 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	}
 
 	// One-shot bootstrap
-	p.log("bootstrap fetching refs from source", "ref_count", len(plans))
+	p.log(ctx, "bootstrap fetching refs from source", "ref_count", len(plans))
 	gpDesired := convert.DesiredRefs(p.DesiredRefs)
 	// Target refs ride along as fetch haves. On the designed path — a truly
 	// empty target — the map is empty and this changes nothing; when the
@@ -274,14 +343,14 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	// Prune is the cleaner instead: isLiveBootstrapMarker classifies the
 	// marker as stale exactly when the branch really is present, so the cost
 	// of being right is one extra run.
-	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, gpDesired, p.TargetRefs)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, gpDesired, planner.OrderedHaves(p.TargetRefs, planner.PlannedHaveRefs(plans), p.defaultBranch()))
 	if err != nil {
 		return result, fmt.Errorf("fetch source pack: %w", err)
 	}
 	packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
 	packReader = gitproto.CloseOnce(packReader)
 
-	p.log("bootstrap pushing refs to target", "ref_count", len(plans))
+	p.log(ctx, "bootstrap pushing refs to target", "ref_count", len(plans))
 	if p.OnPhase != nil {
 		p.OnPhase("pushing pack")
 	}
@@ -289,32 +358,51 @@ func Execute(ctx context.Context, p Params, relayReason string) (Result, error) 
 	pushErr := p.TargetPusher.PushPack(ctx, cmds, packReader)
 	_ = packReader.Close()
 	if pushErr != nil {
-		autoBatch, ok := autoTargetMaxPackBytes(p, pushErr)
-		if !ok {
+		// The pusher splits ref updates across requests, so an earlier
+		// request can land creates before a later one fails. Those are
+		// progress whatever happens next.
+		p.progressAppliedCreates(cmds)
+		if !batchAfterPushError(ctx, &p, pushErr) {
 			return result, fmt.Errorf("push target refs: %w", actionableTargetPushError(p, pushErr))
-		}
-		reason := "target rejected pack"
-		if isTargetPushDeadlineError(pushErr) {
-			reason = "target push timed out"
-		}
-		p.log("bootstrap retrying with batched mode after batchable push failure",
-			"target_max_pack_bytes", autoBatch, "reason", reason)
-		p.notice(fmt.Sprintf("%s — switching to batched mode (limit %s)",
-			reason, gitproto.HumanBytes(autoBatch)))
-		p.TargetMaxPack = autoBatch
-		// Remember what the target actually said, separately from the (smaller)
-		// batching budget derived from it. Without this the announced figure is
-		// consumed by autoTargetMaxPackBytes and lost, leaving the batch loop
-		// unable to tell "too big for the server" from "too big for the budget
-		// we chose".
-		if announced := targetBodyLimit(pushErr); announced > p.AnnouncedTargetLimit {
-			p.AnnouncedTargetLimit = announced
 		}
 		return executeBatched(ctx, p, plans, result)
 	}
 
+	// One pack carried every create, so each confirmed ref is progress. In
+	// push order, which is the order a caller would see them land.
+	for _, cmd := range cmds {
+		p.progressCreated(cmd.Name, cmd.New)
+	}
 	result.Pushed = len(plans)
 	return result, nil
+}
+
+// batchAfterPushError switches p to batched mode after the target refused a
+// single-pack push with err. It reports false when err is not one batching can
+// fix, or the source cannot serve batched bootstrap.
+func batchAfterPushError(ctx context.Context, p *Params, err error) bool {
+	autoBatch, ok := autoTargetMaxPackBytes(*p, err)
+	if !ok {
+		return false
+	}
+	reason := "target rejected pack"
+	if isTargetPushDeadlineError(err) {
+		reason = "target push timed out"
+	}
+	p.log(ctx, "bootstrap retrying with batched mode after batchable push failure",
+		"target_max_pack_bytes", autoBatch, "reason", reason)
+	p.notice(fmt.Sprintf("%s — switching to batched mode (limit %s)",
+		reason, gitproto.HumanBytes(autoBatch)))
+	p.TargetMaxPack = autoBatch
+	// Remember what the target actually said, separately from the (smaller)
+	// batching budget derived from it. Without this the announced figure is
+	// consumed by autoTargetMaxPackBytes and lost, leaving the batch loop
+	// unable to tell "too big for the server" from "too big for the budget
+	// we chose".
+	if announced := targetBodyLimit(err); announced > p.AnnouncedTargetLimit {
+		p.AnnouncedTargetLimit = announced
+	}
+	return true
 }
 
 // hoistSourceHeadPlan moves the plan whose source ref matches the
@@ -408,13 +496,28 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		}
 		planRefs = append(planRefs, p.DesiredRefs[plan.TargetRef])
 	}
-	tailDesired := convert.DesiredRefsForPlans(p.DesiredRefs, tailPlans)
 
-	var batches []plannedBatch
+	var (
+		batches []plannedBatch
+		// deferred holds the branches after the trunk. They are planned only
+		// once the trunk's batches have run, so a run that times out still
+		// leaves the trunk on the target (ENT-3617).
+		deferred *deferredBranches
+	)
+	// Reset rather than kept from the one-shot attempt: these are the
+	// branches this route plans, and a count from before the switch would
+	// mix the two.
+	result.Planning.BranchesTotal = len(planRefs)
+	result.Planning.BranchesPlanned = 0
+	result.Planning.BranchesSubsumed = 0
 	if len(planRefs) > 0 {
-		p.log("bootstrap batch planning checkpoints", "branch_ref_count", len(planRefs))
+		p.log(ctx, "bootstrap batch planning checkpoints", "branch_ref_count", len(planRefs))
 		var err error
-		batches, err = planBatches(ctx, p, planRefs)
+		started := time.Now()
+		batches, deferred, err = planBatches(ctx, p, planRefs, &result.Planning)
+		// Before the error check: a deadline inside the commit-graph fetch is
+		// the case this duration exists to show.
+		result.Planning.PlanningDuration += time.Since(started)
 		if err != nil {
 			return result, err
 		}
@@ -460,7 +563,39 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 	// cutoff branch 1 demonstrated.
 	budgetFromObservation := false
 
-	for _, batch := range batches {
+	for i := 0; ; i++ {
+		if i == len(batches) && deferred != nil {
+			started := time.Now()
+			more, err := planAfterTrunk(ctx, p, *deferred, selfImposedBudget, &result.Planning)
+			result.Planning.PlanningDuration += time.Since(started)
+			deferred = nil
+			if err != nil {
+				return result, err
+			}
+			batches = append(batches, more...)
+		}
+		if i >= len(batches) {
+			break
+		}
+		batch := batches[i]
+		if len(batch.group) > 0 {
+			next, err := pushBranchGroups(ctx, p, batch.group, groupPushState{
+				completedRefs:   completedRefs,
+				budget:          &selfImposedBudget,
+				fromObservation: &budgetFromObservation,
+				bytesPerObject:  &calibratedBytesPerObject,
+				announced:       &p.AnnouncedTargetLimit,
+				fetchLimit:      fetchLimit,
+			}, &result)
+			if err != nil {
+				return result, err
+			}
+			// A branch too big to share a pack runs next on its own
+			// checkpoints, where its chain can be subdivided, ahead of the
+			// groups still pending.
+			batches = slices.Insert(batches, i+1, next...)
+			continue
+		}
 		if batch.subsumed {
 			cmds := []gitproto.PushCommand{{
 				Name: batch.Plan.TargetRef,
@@ -468,6 +603,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				New:  batch.Plan.SourceHash,
 			}}
 			if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
+				p.progressAppliedCreates(cmds)
 				return result, fmt.Errorf("create subsumed branch ref for %s: %w", batch.Plan.TargetRef, err)
 			}
 			// Same rule as the cutover below — only a create the target
@@ -479,7 +615,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			// trip, and under-reporting work this run cannot confirm is the
 			// same direction as everything else here.
 			if confirmed, doubt := p.createConfirmed(batch.Plan.TargetRef); !confirmed {
-				p.log("bootstrap batch subsumed branch create unconfirmed; not counted",
+				p.log(ctx, "bootstrap batch subsumed branch create unconfirmed; not counted",
 					"branch", batch.Plan.TargetRef.String(),
 					"source_hash", planner.ShortHash(batch.Plan.SourceHash),
 					"reason", doubt)
@@ -487,14 +623,15 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			}
 			completedRefs[batch.Plan.TargetRef] = batch.Plan.SourceHash
 			result.BatchCount++
-			p.log("bootstrap batch subsumed branch finalized",
+			p.progress(ProgressRefCreated, batch.Plan.TargetRef, batch.Plan.SourceHash)
+			p.debug(ctx, "bootstrap batch subsumed branch finalized",
 				"branch", batch.Plan.TargetRef.String(),
 				"source_hash", planner.ShortHash(batch.Plan.SourceHash))
 			continue
 		}
 		result.PlannedBatchCount += len(batch.Checkpoints)
 		result.TempRefs = append(result.TempRefs, batch.TempRef.String())
-		p.log("bootstrap batch branch plan",
+		p.log(ctx, "bootstrap batch branch plan",
 			"branch", batch.Plan.TargetRef.String(),
 			"temp_ref", batch.TempRef.String(),
 			"planned_batches", len(batch.Checkpoints),
@@ -519,7 +656,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				if len(remaining) > 0 {
 					numBatches := estimateBatchCount(int64(len(remaining)), p.TargetMaxPack)
 					batch.Checkpoints = evenCheckpoints(remaining, numBatches)
-					p.log("bootstrap batch resuming from stale temp ref",
+					p.log(ctx, "bootstrap batch resuming from stale temp ref",
 						"branch", batch.Plan.TargetRef.String(),
 						"resume_hash", planner.ShortHash(batch.ResumeHash),
 						"remaining_commits", len(remaining),
@@ -531,10 +668,11 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		}
 		if err != nil && !batch.ResumeHash.IsZero() {
 			// Temp ref hash not in the chain at all — truly stale. Delete and start fresh.
-			p.log("bootstrap batch clearing stale temp ref",
+			p.log(ctx, "bootstrap batch clearing stale temp ref",
 				"branch", batch.Plan.TargetRef.String(),
 				"temp_ref", batch.TempRef.String(),
 				"stale_hash", planner.ShortHash(batch.ResumeHash))
+			// No progress event: a delete lands nothing.
 			delCmds := []gitproto.PushCommand{{Name: batch.TempRef, Old: batch.ResumeHash, Delete: true}}
 			if delErr := p.TargetPusher.PushCommands(ctx, delCmds); delErr != nil {
 				return result, fmt.Errorf("delete stale temp ref %s: %w (original: %w)", batch.TempRef, delErr, err)
@@ -582,7 +720,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			if p.OnPhase != nil {
 				p.OnPhase(fmt.Sprintf("pack %d/%d", idx+1, len(batch.Checkpoints)))
 			}
-			p.log("bootstrap batch push checkpoint",
+			p.log(ctx, "bootstrap batch push checkpoint",
 				"branch", batch.Plan.TargetRef.String(),
 				"batch", idx+1,
 				"batch_total", len(batch.Checkpoints),
@@ -642,7 +780,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 						oldRemaining := len(batch.Checkpoints[idx:])
 						newCount := len(expanded)
 						perPack := estimated / int64(newCount)
-						p.log("bootstrap batch subdividing before push (pack header estimate)",
+						p.log(ctx, "bootstrap batch subdividing before push (pack header estimate)",
 							"branch", batch.Plan.TargetRef.String(),
 							"old_remaining", oldRemaining,
 							"new_remaining", newCount,
@@ -666,7 +804,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 					continue // retry at same idx with new (smaller) checkpoint
 				}
 			}
-			p.log("bootstrap batch push attempting",
+			p.log(ctx, "bootstrap batch push attempting",
 				"branch", batch.Plan.TargetRef.String(),
 				"batch", idx+1,
 				"batch_total", len(batch.Checkpoints),
@@ -676,7 +814,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				"calibrated_bytes_per_object", calibratedBytesPerObject)
 
 			cmds := convert.PlansToPushCommands(stagePlans, false)
-			observer := newPackStreamObserver(packReader)
+			observer := newPackStreamObserver(packReader, p.SourceObjectFormat)
 			// The abort budget for a span we cannot split is the target's
 			// number, not ours. TargetMaxPack exists so a doomed push wastes
 			// little and the temp ref advances often — both of which need a
@@ -698,7 +836,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				indivisible
 			if atAnnounced {
 				budget = p.AnnouncedTargetLimit
-				p.log("bootstrap batch pushing indivisible checkpoint at announced target limit",
+				p.log(ctx, "bootstrap batch pushing indivisible checkpoint at announced target limit",
 					"branch", batch.Plan.TargetRef.String(),
 					"batch", idx+1,
 					"self_imposed_budget", selfImposedBudget,
@@ -761,7 +899,11 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				// of time receiving it (408/504 deadline). All three are fixed
 				// the same way: subdivide so each push is smaller and faster.
 				subdivide := abortedEarly || isBatchableTargetPushError(pushErr)
-				p.log("bootstrap batch push failed",
+				level, msg := pushSetbackLevel(pushErr, subdivide && len(batch.chain) > 0), "bootstrap batch push failed"
+				if level == slog.LevelInfo {
+					msg = "bootstrap batch push stopped at byte budget"
+				}
+				p.logAt(ctx, level, msg,
 					"branch", batch.Plan.TargetRef.String(),
 					"batch", idx+1,
 					"batch_total", len(batch.Checkpoints),
@@ -773,7 +915,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 					"total_objects_in_pack", totalObjects,
 					"aborted_early", abortedEarly,
 					"will_subdivide", subdivide && len(batch.chain) > 0,
-					"error", pushErr.Error())
+					"error", sanitize.Line(pushErr.Error()))
 				if subdivide && len(batch.chain) > 0 {
 					parsedLimit := targetBodyLimit(pushErr)
 					// Keep the announced figure even when the run never made a
@@ -818,7 +960,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 						calibrationDenom = effObjectsSent
 					}
 					if updated := calibrateBytesPerObject(sentBytes, calibrationDenom, calibratedBytesPerObject); updated > 0 {
-						p.log("bootstrap batch calibrated bytes-per-object",
+						p.log(ctx, "bootstrap batch calibrated bytes-per-object",
 							"branch", batch.Plan.TargetRef.String(),
 							"previous_bytes_per_object", calibratedBytesPerObject,
 							"observed_bytes_per_object", updated,
@@ -864,7 +1006,11 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 					if len(expanded) > len(batch.Checkpoints[idx:]) {
 						oldRemaining := len(batch.Checkpoints[idx:])
 						newCount := len(expanded)
-						p.log("bootstrap batch subdividing after target size rejection",
+						msg := "bootstrap batch subdividing after target size rejection"
+						if !isBatchableTargetPushError(pushErr) {
+							msg = "bootstrap batch subdividing after stopping at byte budget"
+						}
+						p.logAt(ctx, pushSetbackLevel(pushErr, true), msg,
 							"branch", batch.Plan.TargetRef.String(),
 							"old_remaining", oldRemaining,
 							"new_remaining", newCount,
@@ -873,7 +1019,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 							"limit_bytes", limit,
 							"factor", factor,
 							"aborted_early", abortedEarly,
-							"error", pushErr.Error())
+							"error", sanitize.Line(pushErr.Error()))
 						limitText := ""
 						if limit > 0 {
 							limitText = fmt.Sprintf(" (target limit %s)", gitproto.HumanBytes(limit))
@@ -902,10 +1048,12 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 					// against our own smaller budget: a larger budget or a
 					// server config change could still mirror this repo.
 					if indivisible && (isTargetBodyLimitError(pushErr) || (atAnnounced && abortedEarly)) {
+						progressAppliedBranchCreate(p, cmds, batch.TempRef)
 						return result, fmt.Errorf("push bootstrap batch for %s: %w: %w",
 							batch.Plan.TargetRef, ErrCheckpointExceedsTargetLimit, pushErr)
 					}
 				}
+				progressAppliedBranchCreate(p, cmds, batch.TempRef)
 				return result, fmt.Errorf("push bootstrap batch for %s: %w", batch.Plan.TargetRef, pushErr)
 			}
 			_ = packReader.Close()
@@ -924,16 +1072,18 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			// that silence as a refusal would fail every batched bootstrap
 			// against it.
 			if reason, refused := p.refRefused(batch.TempRef); refused {
+				progressAppliedBranchCreate(p, cmds, batch.TempRef)
 				return result, fmt.Errorf("push bootstrap batch for %s: target refused %s: %s",
 					batch.Plan.TargetRef, batch.TempRef, reason)
 			}
-			p.log("bootstrap batch checkpoint complete",
+			p.log(ctx, "bootstrap batch checkpoint complete",
 				"branch", batch.Plan.TargetRef.String(),
 				"batch", idx+1,
 				"batch_total", len(batch.Checkpoints))
 			current = checkpoint
 			pushedCheckpoints = append(pushedCheckpoints, checkpoint)
 			result.BatchCount++
+			p.progress(ProgressTempRefAdvanced, batch.TempRef, checkpoint)
 
 			// Recombine: subdivision is a one-way ratchet, so the fine
 			// granularity needed for one heavy commit sticks around for
@@ -947,7 +1097,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			if dropCount := recombineDropCount(sentBytes, p.TargetMaxPack, len(batch.Checkpoints)-idx-2); dropCount > 0 {
 				dropped := batch.Checkpoints[idx+1]
 				batch.Checkpoints = append(batch.Checkpoints[:idx+1], batch.Checkpoints[idx+1+dropCount:]...)
-				p.log("bootstrap batch recombining after small push",
+				p.log(ctx, "bootstrap batch recombining after small push",
 					"branch", batch.Plan.TargetRef.String(),
 					"sent_bytes", sentBytes,
 					"target_limit_bytes", p.TargetMaxPack,
@@ -964,6 +1114,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		if batch.ResumeHash == batch.Plan.SourceHash && p.TargetRefs[batch.Plan.TargetRef].IsZero() {
 			cmds := []gitproto.PushCommand{{Name: batch.Plan.TargetRef, Old: plumbing.ZeroHash, New: batch.Plan.SourceHash}}
 			if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
+				p.progressAppliedCreates(cmds)
 				return result, fmt.Errorf("resume bootstrap cutover for %s: %w", batch.Plan.TargetRef, err)
 			}
 			createPushed = true
@@ -991,6 +1142,9 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		confirmed, doubt := true, ""
 		if createPushed {
 			confirmed, doubt = p.createConfirmed(batch.Plan.TargetRef)
+			if confirmed {
+				p.progress(ProgressRefCreated, batch.Plan.TargetRef, batch.Plan.SourceHash)
+			}
 		}
 		if !confirmed {
 			// Held back rather than decided here: whether the branch is on the
@@ -1003,7 +1157,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 				resumeHash: current, createHash: batch.Plan.SourceHash, doubt: doubt,
 			})
 			completedRefs[batch.TempRef] = current
-			p.log("bootstrap batch branch create unconfirmed; deferring marker cleanup",
+			p.log(ctx, "bootstrap batch branch create unconfirmed; deferring marker cleanup",
 				"branch", batch.Plan.TargetRef.String(),
 				"temp_ref", batch.TempRef.String(),
 				"resume_hash", planner.ShortHash(current),
@@ -1012,6 +1166,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			continue
 		}
 
+		// No progress event: deleting scaffolding lands nothing.
 		cmds := []gitproto.PushCommand{{Name: batch.TempRef, Old: current, Delete: true}}
 		if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
 			return result, fmt.Errorf("delete bootstrap temp ref for %s: %w", batch.Plan.TargetRef, err)
@@ -1020,7 +1175,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 			// Not fatal — the branch is there, which is what the operator
 			// asked for — but the scaffolding outlived it, and on the
 			// bootstrap route prune is not available to reap it.
-			p.log("bootstrap temp ref delete refused; marker left on target",
+			p.warn(ctx, "bootstrap temp ref delete refused; marker left on target",
 				"branch", batch.Plan.TargetRef.String(),
 				"temp_ref", batch.TempRef.String(),
 				"reason", reason)
@@ -1029,7 +1184,7 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 		}
 		completedRefs[batch.Plan.TargetRef] = batch.Plan.SourceHash
 		completedRefs[batch.TempRef] = batch.Plan.SourceHash
-		p.log("bootstrap batch branch finalized", "branch", batch.Plan.TargetRef.String())
+		p.log(ctx, "bootstrap batch branch finalized", "branch", batch.Plan.TargetRef.String())
 	}
 
 	// Settled here rather than after the tail phase: the last create has
@@ -1038,37 +1193,45 @@ func executeBatched( //nolint:maintidx // complex batch logic is inherently bran
 	// in which another run can pick the marker up and start resuming from it.
 	resolvePendingMarkers(ctx, p, pending)
 
-	// Tail phase: tags and other-kind refs (issue #1)
+	// Tail phase: tags and other-kind refs (issue #1). They go out in groups
+	// that fit the target, as grouped branches do: a target can hold more
+	// refs of their own history, such as checkpoints, than one push carries.
 	if len(tailPlans) > 0 {
-		p.log("bootstrap batch pushing tail refs after branch batches", "tail_count", len(tailPlans))
-		if p.OnPhase != nil {
-			p.OnPhase(tailPhaseLabel(tailPlans))
+		p.log(ctx, "bootstrap batch pushing tail refs after branch batches", "tail_count", len(tailPlans))
+		members := make([]plannedBatch, len(tailPlans))
+		for i, plan := range tailPlans {
+			members[i] = plannedBatch{BootstrapBatch: planner.BootstrapBatch{Plan: plan}}
 		}
 		// completedRefs, not a fresh pass over `batches`: it is the map this
 		// run maintains as what the target demonstrably holds — branch tips
 		// whose creates were confirmed, and the temp refs still anchoring the
 		// ones that were not. Re-deriving from the plans here would claim the
 		// creates the cutover deliberately withheld.
-		tailTargetRefs := planner.CopyRefHashMap(completedRefs)
-		packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, tailDesired, tailTargetRefs)
-		if err != nil {
-			if errors.Is(err, git.NoErrAlreadyUpToDate) {
-				cmds := convert.PlansToPushCommands(tailPlans, false)
-				if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
-					return result, fmt.Errorf("create tail refs after bootstrap: %w", err)
+		st := groupPushState{
+			completedRefs:   completedRefs,
+			budget:          &selfImposedBudget,
+			fromObservation: &budgetFromObservation,
+			bytesPerObject:  &calibratedBytesPerObject,
+			announced:       &p.AnnouncedTargetLimit,
+			fetchLimit:      fetchLimit,
+		}
+		queue := []plannedBatch{{group: members}}
+		for len(queue) > 0 {
+			batch := queue[0]
+			queue = queue[1:]
+			if len(batch.group) == 0 {
+				// A ref too big to share a pack. It has no checkpoints to
+				// split along, so it goes in a pack of its own.
+				if err := pushTailRefs(ctx, p, []planner.BranchPlan{batch.Plan}, completedRefs); err != nil {
+					return result, err
 				}
-			} else {
-				return result, fmt.Errorf("fetch bootstrap tail pack: %w", err)
+				continue
 			}
-		} else {
-			packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
-			packReader = gitproto.CloseOnce(packReader)
-			cmds := convert.PlansToPushCommands(tailPlans, false)
-			if err := p.TargetPusher.PushPack(ctx, cmds, packReader); err != nil {
-				_ = packReader.Close()
-				return result, fmt.Errorf("push bootstrap tail refs: %w", err)
+			next, err := pushBranchGroups(ctx, p, batch.group, st, &result)
+			if err != nil {
+				return result, err
 			}
-			_ = packReader.Close()
+			queue = append(next, queue...)
 		}
 	}
 
@@ -1092,14 +1255,14 @@ func resolvePendingMarkers(ctx context.Context, p Params, pending []pendingMarke
 	}
 	if p.TargetRefsNow == nil {
 		for _, marker := range pending {
-			keepMarker(p, marker, "no way to list the target's refs")
+			keepMarker(ctx, p, marker, "no way to list the target's refs")
 		}
 		return
 	}
 	refsNow, err := p.TargetRefsNow(ctx)
 	if err != nil {
 		for _, marker := range pending {
-			keepMarker(p, marker, fmt.Sprintf("could not list the target's refs: %v", err))
+			keepMarker(ctx, p, marker, fmt.Sprintf("could not list the target's refs: %v", err))
 		}
 		return
 	}
@@ -1109,15 +1272,19 @@ func resolvePendingMarkers(ctx context.Context, p Params, pending []pendingMarke
 	for _, marker := range pending {
 		switch onTarget := refsNow[marker.branch]; {
 		case onTarget.IsZero():
-			keepMarker(p, marker, fmt.Sprintf("%s is not on the target", marker.branch))
+			keepMarker(ctx, p, marker, fmt.Sprintf("%s is not on the target", marker.branch))
 		case onTarget != marker.createHash:
 			// Someone else's branch, at their commit. Everything between it
 			// and this import's tip is reachable from the marker and nothing
 			// else, so the marker is still the only thing holding it.
-			keepMarker(p, marker, fmt.Sprintf("%s is on the target at %s, not the %s this run pushed",
+			keepMarker(ctx, p, marker, fmt.Sprintf("%s is on the target at %s, not the %s this run pushed",
 				marker.branch, planner.ShortHash(onTarget), planner.ShortHash(marker.createHash)))
 		default:
-			p.log("bootstrap deleting resume marker; branch present at pushed hash",
+			// The listing is the confirmation the push's status could not
+			// give, so this is where the create is reported as progress. The
+			// marker delete that follows is not.
+			p.progress(ProgressRefCreated, marker.branch, marker.createHash)
+			p.log(ctx, "bootstrap deleting resume marker; branch present at pushed hash",
 				"branch", marker.branch.String(), "temp_ref", marker.tempRef.String(),
 				"target_hash", planner.ShortHash(onTarget), "doubt", marker.doubt)
 			cmds = append(cmds, gitproto.PushCommand{Name: marker.tempRef, Old: marker.resumeHash, Delete: true})
@@ -1128,8 +1295,8 @@ func resolvePendingMarkers(ctx context.Context, p Params, pending []pendingMarke
 		return
 	}
 	if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
-		p.log("bootstrap resume marker cleanup failed; markers left on target",
-			"marker_count", len(cmds), "error", err.Error())
+		p.warn(ctx, "bootstrap resume marker cleanup failed; markers left on target",
+			"marker_count", len(cmds), "error", sanitize.Line(err.Error()))
 		p.notice(fmt.Sprintf("could not delete %d stale resume marker(s) — remove them by hand or let a --prune run reap them", len(cmds)))
 		return
 	}
@@ -1138,7 +1305,7 @@ func resolvePendingMarkers(ctx context.Context, p Params, pending []pendingMarke
 	// longer matches because a concurrent run moved the marker, returns nil.
 	for _, marker := range deleted {
 		if reason, refused := p.refRefused(marker.tempRef); refused {
-			p.log("bootstrap temp ref delete refused; marker left on target",
+			p.warn(ctx, "bootstrap temp ref delete refused; marker left on target",
 				"branch", marker.branch.String(), "temp_ref", marker.tempRef.String(),
 				"reason", reason)
 			p.notice(fmt.Sprintf("target refused to delete %s (%s) — remove it by hand or let a --prune run reap it",
@@ -1157,13 +1324,49 @@ func resolvePendingMarkers(ctx context.Context, p Params, pending []pendingMarke
 // deliberately, in that order of harm: a marker is inert scaffolding — the
 // resume route requires the branch to be absent, so a stale one cannot
 // misroute anything — while a marker deleted in error costs a full re-import.
-func keepMarker(p Params, marker pendingMarker, why string) {
-	p.log("bootstrap keeping resume marker",
+func keepMarker(ctx context.Context, p Params, marker pendingMarker, why string) {
+	p.warn(ctx, "bootstrap keeping resume marker",
 		"branch", marker.branch.String(), "temp_ref", marker.tempRef.String(),
 		"resume_hash", planner.ShortHash(marker.resumeHash),
-		"doubt", marker.doubt, "reason", why)
+		"doubt", marker.doubt, "reason", sanitize.Line(why))
 	p.notice(fmt.Sprintf("%s (%s) — keeping %s at %s so the next run resumes instead of re-importing",
 		why, marker.doubt, marker.tempRef, planner.ShortHash(marker.resumeHash)))
+}
+
+// pushTailRefs pushes the tail refs in plans in one pack, with no size
+// checks: the target decides.
+func pushTailRefs(ctx context.Context, p Params, plans []planner.BranchPlan, completedRefs map[plumbing.ReferenceName]plumbing.Hash) error {
+	if p.OnPhase != nil {
+		p.OnPhase(tailPhaseLabel(plans))
+	}
+	haves := planner.OrderedHaves(completedRefs, planner.PlannedHaveRefs(plans), p.defaultBranch())
+	cmds := convert.PlansToPushCommands(plans, false)
+	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, convert.DesiredRefsForPlans(p.DesiredRefs, plans), haves)
+	switch {
+	case errors.Is(err, git.NoErrAlreadyUpToDate):
+		if err := p.TargetPusher.PushCommands(ctx, cmds); err != nil {
+			p.progressAppliedCreates(cmds)
+			return fmt.Errorf("create tail refs after bootstrap: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("fetch bootstrap tail pack: %w", err)
+	default:
+		packReader = gitproto.LimitPackReader(packReader, p.MaxPackBytes)
+		packReader = gitproto.CloseOnce(packReader)
+		if err := p.TargetPusher.PushPack(ctx, cmds, packReader); err != nil {
+			_ = packReader.Close()
+			p.progressAppliedCreates(cmds)
+			return fmt.Errorf("push bootstrap tail refs: %w", err)
+		}
+		_ = packReader.Close()
+	}
+	for _, cmd := range cmds {
+		p.progressCreated(cmd.Name, cmd.New)
+		if confirmed, _ := p.createConfirmed(cmd.Name); confirmed {
+			completedRefs[cmd.Name] = cmd.New
+		}
+	}
+	return nil
 }
 
 // tailPhaseLabel returns a phase label matching what's in plans.
@@ -1190,81 +1393,133 @@ func tailPhaseLabel(plans []planner.BranchPlan) string {
 
 // --- Checkpoint planning ---
 
-func planBatches(ctx context.Context, p Params, desired []planner.DesiredRef) ([]plannedBatch, error) {
+// deferredBranches is the work planBatches leaves for after the trunk: the
+// branches still to plan, and the history to plan them against. That history
+// is the trunk's, or the refs already on the target when the trunk is one of
+// them. stopAt is nil in the second case: planAfterTrunk takes it from the
+// commit-graph fetch, which stops where the haves begin.
+type deferredBranches struct {
+	refs   []planner.DesiredRef
+	haves  []plumbing.Hash
+	stopAt map[plumbing.Hash]struct{}
+}
+
+// planBatches plans the trunk alone and defers every other branch to
+// planAfterTrunk, which runs after the trunk is pushed. Without a trunk to
+// push, the refs already on the target are the shared history, and every
+// branch is deferred to plan against them. With neither there is no shared
+// history to plan against, so each branch is planned in turn.
+//
+// stats.BranchesPlanned counts each branch as its checkpoints are derived, so
+// an error leaves it at the number planned before the failure.
+func planBatches(ctx context.Context, p Params, desired []planner.DesiredRef, stats *PlanningStats) ([]plannedBatch, *deferredBranches, error) {
 	ordered, trunkIdx := orderTrunkFirst(desired, p.SourceHeadTarget)
 	switch {
 	case p.SourceHeadTarget == "":
-		p.log("bootstrap batch trunk unset", "reason", "source did not advertise a HEAD symref")
+		p.log(ctx, "bootstrap batch trunk unset", "reason", "source did not advertise a HEAD symref")
 	case trunkIdx < 0:
-		p.log("bootstrap batch trunk unset",
+		p.log(ctx, "bootstrap batch trunk unset",
 			"reason", "HEAD ref not in desired set (filtered by --branch or --map)",
 			"source_head_target", p.SourceHeadTarget.String())
 	default:
-		p.log("bootstrap batch trunk selected",
+		p.log(ctx, "bootstrap batch trunk selected",
 			"source_head_target", p.SourceHeadTarget.String(),
 			"trunk_target_ref", ordered[trunkIdx].TargetRef.String())
 	}
-	out := make([]plannedBatch, 0, len(ordered))
 
-	var (
-		trunkStopSet map[plumbing.Hash]struct{}
-		trunkHaves   []plumbing.Hash
-	)
-
-	for i, ref := range ordered {
-		// Branches whose tip is already reachable from trunk's ancestry need
-		// no pack transfer — trunk's batches already delivered every object.
-		// Emit a subsumed batch that the executor handles with a single ref
-		// create command.
-		if i != trunkIdx && trunkStopSet != nil {
-			if _, subsumed := trunkStopSet[ref.SourceHash]; subsumed {
-				p.log("bootstrap batch branch subsumed by trunk",
-					"branch", ref.TargetRef.String(),
-					"source_hash", planner.ShortHash(ref.SourceHash))
-				out = append(out, plannedBatch{
-					BootstrapBatch: planner.BootstrapBatch{
-						Plan: planner.BranchPlan{
-							Branch: ref.Label, SourceRef: ref.SourceRef,
-							TargetRef: ref.TargetRef, SourceHash: ref.SourceHash,
-							Kind: ref.Kind, Action: planner.ActionCreate,
-						},
-					},
-					subsumed: true,
-				})
-				continue
+	if trunkIdx < 0 {
+		// A replicate run that follows an interrupted bootstrap lands here: the
+		// trunk is on the target already, so it is not in the desired set.
+		if haves := targetHaves(p); len(haves) > 0 {
+			p.log(ctx, "bootstrap batch planning against refs already on target", "have_count", len(haves))
+			return nil, &deferredBranches{refs: ordered, haves: haves}, nil
+		}
+		out := make([]plannedBatch, 0, len(ordered))
+		for _, ref := range ordered {
+			checkpoints, chain, _, err := planCheckpointsFromChain(ctx, p, ref, nil, nil)
+			if err != nil {
+				return nil, nil, err
 			}
+			stats.BranchesPlanned++
+			out = append(out, newPlannedBatch(p, ref, checkpoints, chain))
 		}
-		var (
-			haves  []plumbing.Hash
-			stopAt map[plumbing.Hash]struct{}
-		)
-		if i != trunkIdx && trunkStopSet != nil {
-			haves = trunkHaves
-			stopAt = trunkStopSet
-		}
-		checkpoints, chain, ancestors, err := planCheckpointsFromChain(ctx, p, ref, haves, stopAt)
-		if err != nil {
-			return nil, err
-		}
-		if i == trunkIdx && trunkIdx >= 0 {
-			trunkStopSet = ancestors
-			trunkHaves = []plumbing.Hash{ref.SourceHash}
-		}
-		out = append(out, plannedBatch{
-			BootstrapBatch: planner.BootstrapBatch{
-				Plan: planner.BranchPlan{
-					Branch: ref.Label, SourceRef: ref.SourceRef,
-					TargetRef: ref.TargetRef, SourceHash: ref.SourceHash,
-					Kind: ref.Kind, Action: planner.ActionCreate,
-				},
-				TempRef:     planner.BootstrapTempRef(ref.TargetRef),
-				ResumeHash:  p.TargetRefs[planner.BootstrapTempRef(ref.TargetRef)],
-				Checkpoints: checkpoints,
-			},
-			chain: chain,
-		})
+		return out, nil, nil
 	}
-	return out, nil
+
+	trunk := ordered[trunkIdx]
+	checkpoints, chain, ancestors, err := planCheckpointsFromChain(ctx, p, trunk, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	stats.BranchesPlanned++
+	batches := []plannedBatch{newPlannedBatch(p, trunk, checkpoints, chain)}
+	if len(ordered) == 1 {
+		return batches, nil, nil
+	}
+	return batches, &deferredBranches{
+		refs:   ordered[trunkIdx+1:],
+		haves:  []plumbing.Hash{trunk.SourceHash},
+		stopAt: ancestors,
+	}, nil
+}
+
+// newPlannedBatch builds the checkpointed batch that creates ref.
+func newPlannedBatch(p Params, ref planner.DesiredRef, checkpoints, chain []plumbing.Hash) plannedBatch {
+	return plannedBatch{
+		BootstrapBatch: planner.BootstrapBatch{
+			Plan: planner.BranchPlan{
+				Branch: ref.Label, SourceRef: ref.SourceRef,
+				TargetRef: ref.TargetRef, SourceHash: ref.SourceHash,
+				Kind: ref.Kind, Action: planner.ActionCreate,
+			},
+			TempRef:     planner.BootstrapTempRef(ref.TargetRef),
+			ResumeHash:  p.TargetRefs[planner.BootstrapTempRef(ref.TargetRef)],
+			Checkpoints: checkpoints,
+		},
+		chain: chain,
+	}
+}
+
+// subsumedBatch builds the batch for a branch whose tip the trunk already
+// delivered: a single ref create, with no pack.
+func subsumedBatch(ref planner.DesiredRef) plannedBatch {
+	return plannedBatch{
+		BootstrapBatch: planner.BootstrapBatch{
+			Plan: planner.BranchPlan{
+				Branch: ref.Label, SourceRef: ref.SourceRef,
+				TargetRef: ref.TargetRef, SourceHash: ref.SourceHash,
+				Kind: ref.Kind, Action: planner.ActionCreate,
+			},
+		},
+		subsumed: true,
+	}
+}
+
+// targetHaves returns the distinct hashes the target's refs point at, the
+// ones the remaining branches most likely build on first. A fetch offers only
+// the front of the list, and a target can hold far more refs than that.
+//
+// The trunk comes first. On this path it is already on the target, so it is
+// not among DesiredRefs, and only TrunkTargetRef names it. Then come main and
+// master and the other branches, as planner.OrderedHaves orders them.
+//
+// Resume markers are left out: a marker's commit has to stay inside its
+// branch's planned chain, or the resume reads the marker as stale and starts
+// the branch over.
+func targetHaves(p Params) []plumbing.Hash {
+	refs := make(map[plumbing.ReferenceName]plumbing.Hash, len(p.TargetRefs))
+	for name, hash := range p.TargetRefs {
+		if _, marker := planner.BootstrapTempRefTarget(name); !marker {
+			refs[name] = hash
+		}
+	}
+	ordered := planner.OrderedHaves(refs, nil, p.defaultBranch())
+	seen := make(map[plumbing.Hash]struct{}, len(ordered))
+	return slices.DeleteFunc(ordered, func(h plumbing.Hash) bool {
+		_, dup := seen[h]
+		seen[h] = struct{}{}
+		return dup
+	})
 }
 
 // orderTrunkFirst returns desired reordered so the branch matching
@@ -1311,7 +1566,7 @@ func planCheckpointsFromChain(
 	trunkHaves []plumbing.Hash,
 	trunkStopAt map[plumbing.Hash]struct{},
 ) ([]plumbing.Hash, []plumbing.Hash, map[plumbing.Hash]struct{}, error) {
-	p.log("bootstrap batch fetching commit graph",
+	p.log(ctx, "bootstrap batch fetching commit graph",
 		"branch", ref.TargetRef.String(),
 		"have_count", len(trunkHaves),
 		"stop_at_count", len(trunkStopAt))
@@ -1324,27 +1579,13 @@ func planCheckpointsFromChain(
 	// cache). See internal/gitproto.ExtractCommitParents. With trunk
 	// haves the source sends only divergent commits, so feature
 	// branches' planning is already small either way.
-	gpRef := gitproto.DesiredRef{SourceRef: ref.SourceRef, TargetRef: ref.TargetRef, SourceHash: ref.SourceHash}
-	parentsMap, err := p.SourceService.FetchCommitParents(ctx, p.SourceConn, gpRef, trunkHaves)
+	parentsMap, err := p.SourceService.FetchCommitParents(ctx, p.SourceConn, []plumbing.Hash{ref.SourceHash}, trunkHaves)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("fetch bootstrap commit parents for %s: %w", ref.TargetRef, err)
 	}
-	var chain []plumbing.Hash
-	switch p.Strategy {
-	case "", "first-parent":
-		c, walkErr := planner.FirstParentChainFromParents(parentsMap, ref.SourceHash, trunkStopAt)
-		if walkErr != nil {
-			return nil, nil, nil, fmt.Errorf("walk first-parent chain for %s: %w", ref.TargetRef, walkErr)
-		}
-		chain = c
-	case "topo":
-		c, walkErr := planner.TopoChainFromParents(parentsMap, ref.SourceHash, trunkStopAt)
-		if walkErr != nil {
-			return nil, nil, nil, fmt.Errorf("walk topo chain for %s: %w", ref.TargetRef, walkErr)
-		}
-		chain = c
-	default:
-		return nil, nil, nil, fmt.Errorf("unsupported bootstrap strategy %q (want \"first-parent\" or \"topo\")", p.Strategy)
+	checkpoints, chain, err := checkpointsFromParents(ctx, p, slog.LevelInfo, ref, parentsMap, trunkStopAt)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	// Every commit the source sent is now an ancestor we can use as a
 	// stop set for subsequent branches. Map keys give us the set
@@ -1352,6 +1593,40 @@ func planCheckpointsFromChain(
 	ancestors := make(map[plumbing.Hash]struct{}, len(parentsMap))
 	for h := range parentsMap {
 		ancestors[h] = struct{}{}
+	}
+	return checkpoints, chain, ancestors, nil
+}
+
+// checkpointsFromParents derives a branch's chain and checkpoints from a
+// commit-parents map that is already fetched, so several branches can share
+// one commit-graph fetch. The walk stops at stopAt.
+//
+// level is the level of its "planned checkpoints" line: Info for the trunk,
+// Debug for each remaining branch, of which there can be thousands.
+func checkpointsFromParents(
+	ctx context.Context,
+	p Params,
+	level slog.Level,
+	ref planner.DesiredRef,
+	parentsMap map[plumbing.Hash][]plumbing.Hash,
+	stopAt map[plumbing.Hash]struct{},
+) ([]plumbing.Hash, []plumbing.Hash, error) {
+	var chain []plumbing.Hash
+	switch p.Strategy {
+	case "", "first-parent":
+		c, walkErr := planner.FirstParentChainFromParents(parentsMap, ref.SourceHash, stopAt)
+		if walkErr != nil {
+			return nil, nil, fmt.Errorf("walk first-parent chain for %s: %w", ref.TargetRef, walkErr)
+		}
+		chain = c
+	case "topo":
+		c, walkErr := planner.TopoChainFromParents(parentsMap, ref.SourceHash, stopAt)
+		if walkErr != nil {
+			return nil, nil, fmt.Errorf("walk topo chain for %s: %w", ref.TargetRef, walkErr)
+		}
+		chain = c
+	default:
+		return nil, nil, fmt.Errorf("unsupported bootstrap strategy %q (want \"first-parent\" or \"topo\")", p.Strategy)
 	}
 
 	if len(chain) == 0 {
@@ -1364,12 +1639,12 @@ func planCheckpointsFromChain(
 	numBatches := estimateBatchCount(int64(len(chain)), p.TargetMaxPack)
 	checkpoints := evenCheckpoints(chain, numBatches)
 
-	p.log("bootstrap batch planned checkpoints",
+	p.logAt(ctx, level, "bootstrap batch planned checkpoints",
 		"branch", ref.TargetRef.String(),
 		"chain_len", len(chain),
 		"estimated_batches", len(checkpoints))
 
-	return checkpoints, chain, ancestors, nil
+	return checkpoints, chain, nil
 }
 
 func estimateBatchCount(chainLen int64, batchMaxPack int64) int {
@@ -1778,31 +2053,29 @@ func evenCheckpoints(chain []plumbing.Hash, numBatches int) []plumbing.Hash {
 	return checkpoints
 }
 
-// buildCheckpointHaves merges every checkpoint already pushed in this
-// batch with the already-completed branch tips into a single haves
-// map for the next checkpoint fetch. Under topo ordering each
-// checkpoint covers a different region of the graph: the latest one
-// is on the chain's frontier, but earlier checkpoints capture side
-// branches that aren't ancestors of the latest. Declaring all of
-// them keeps merge commits' deltas to genuinely-new content instead
-// of re-sending side-branch ancestry we already pushed.
+// buildCheckpointHaves lists the haves for the next checkpoint fetch: every
+// checkpoint already pushed in this batch, newest first, then the
+// already-completed branch tips. Under topo ordering each checkpoint covers
+// a different region of the graph: the latest one is on the chain's
+// frontier, but earlier checkpoints capture side branches that aren't
+// ancestors of the latest. Declaring all of them keeps merge commits' deltas
+// to genuinely-new content instead of re-sending side-branch ancestry we
+// already pushed.
 //
-// Each pushed checkpoint gets a synthetic ref name so the map
-// deduplicates by position; the wire only carries the hash values.
+// When the haves are capped (gitproto.RefService.MaxHaves), the fetch offers
+// only the ones at the front of the list.
 func buildCheckpointHaves(
-	tempRef plumbing.ReferenceName,
 	pushedCheckpoints []plumbing.Hash,
 	completedRefs map[plumbing.ReferenceName]plumbing.Hash,
-) map[plumbing.ReferenceName]plumbing.Hash {
-	haves := planner.CopyRefHashMap(completedRefs)
-	for i, h := range pushedCheckpoints {
-		if h.IsZero() {
-			continue
+	defaultBranch plumbing.ReferenceName,
+) []plumbing.Hash {
+	haves := make([]plumbing.Hash, 0, len(pushedCheckpoints)+len(completedRefs))
+	for _, h := range slices.Backward(pushedCheckpoints) {
+		if !h.IsZero() {
+			haves = append(haves, h)
 		}
-		name := plumbing.ReferenceName(fmt.Sprintf("%s-have-%d", tempRef, i))
-		haves[name] = h
 	}
-	return haves
+	return append(haves, planner.OrderedHaves(completedRefs, nil, defaultBranch)...)
 }
 
 func packReaderForCheckpoint(
@@ -1815,90 +2088,12 @@ func packReaderForCheckpoint(
 	batchLimit int64,
 ) (io.ReadCloser, error) {
 	desired := singleGP(batch.Plan.SourceRef, batch.TempRef, checkpoint)
-	haves := buildCheckpointHaves(batch.TempRef, pushedCheckpoints, completedRefs)
+	haves := buildCheckpointHaves(pushedCheckpoints, completedRefs, p.defaultBranch())
 	packReader, err := p.SourceService.FetchPack(ctx, p.SourceConn, desired, haves)
 	if err != nil {
 		return nil, fmt.Errorf("fetch checkpoint pack: %w", err)
 	}
 	return gitproto.LimitPackReader(packReader, batchLimit), nil
-}
-
-// --- GitHub preflight ---
-
-func githubBatchLimit(ctx context.Context, p Params) (int64, bool) {
-	if p.TargetMaxPack > 0 || p.SourceConn == nil || p.SourceConn.Endpoint() == nil {
-		return 0, false
-	}
-	if p.SourceService == nil || !p.SourceService.SupportsBootstrapBatch() {
-		return 0, false
-	}
-	repoSizeKB, ok := lookupGitHubRepoSizeKB(ctx, p.SourceConn)
-	if !ok || repoSizeKB < githubLargeRepoThresholdKB {
-		return 0, false
-	}
-	limit := int64(defaultTargetMaxPackBytes)
-	if p.MaxPackBytes > 0 && p.MaxPackBytes < limit {
-		limit = p.MaxPackBytes
-	}
-	if limit <= 0 {
-		return 0, false
-	}
-	return limit, true
-}
-
-func lookupGitHubRepoSizeKB(ctx context.Context, conn gitproto.Conn) (int64, bool) {
-	httpConn, ok := conn.(*gitproto.HTTPConn)
-	if !ok {
-		return 0, false
-	}
-	owner, repo, ok := GitHubOwnerRepo(conn)
-	if !ok {
-		return 0, false
-	}
-	apiURL := strings.TrimRight(GitHubRepoAPIBaseURL, "/") + "/repos/" + owner + "/" + repo
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return 0, false
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-Github-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", useragent.Plain())
-	req.Header.Set(gitproto.StatsPhaseHeader, "github repo metadata")
-	resp, err := httpConn.HTTP.Do(req)
-	if err != nil {
-		return 0, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, false
-	}
-	var payload struct {
-		Size int64 `json:"size"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil || payload.Size <= 0 {
-		return 0, false
-	}
-	return payload.Size, true
-}
-
-// GitHubOwnerRepo extracts the owner/repo from a GitHub endpoint.
-func GitHubOwnerRepo(conn gitproto.Conn) (string, string, bool) {
-	if conn == nil || conn.Endpoint() == nil {
-		return "", "", false
-	}
-	ep := conn.Endpoint()
-	if ep.Scheme != "http" && ep.Scheme != "https" {
-		return "", "", false
-	}
-	if !strings.EqualFold(ep.Hostname(), "github.com") {
-		return "", "", false
-	}
-	path := strings.TrimSuffix(strings.Trim(ep.Path, "/"), ".git")
-	parts := strings.Split(path, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		return "", "", false
-	}
-	return parts[0], parts[1], true
 }
 
 func autoTargetMaxPackBytes(p Params, err error) (int64, bool) {
@@ -1967,6 +2162,13 @@ func isBatchableTargetPushError(err error) bool {
 	return isTargetBodyLimitError(err) || isTargetPushDeadlineError(err)
 }
 
+// IsBatchableTargetPushError reports whether err is a push the target refused
+// for its size or did not finish receiving in time, which batched bootstrap
+// can retry in smaller pushes.
+func IsBatchableTargetPushError(err error) bool {
+	return isBatchableTargetPushError(err)
+}
+
 // actionableTargetPushError augments a one-shot push failure with guidance
 // when the target couldn't receive the pack — too large or too slow — but batched
 // bootstrap couldn't take over — which, on the one-shot path, means the source
@@ -2009,9 +2211,73 @@ func singleGP(sourceRef, targetRef plumbing.ReferenceName, hash plumbing.Hash) m
 	}
 }
 
-func (p Params) log(msg string, args ...any) {
-	if p.Logger == nil {
-		return
+// newDiagnostics puts the -v log and PushLogger behind one handler, so each
+// planning line reaches each sink once, at one level, with the caller's
+// context (and any trace IDs an embedder's handler reads from it). Planning
+// can run for many minutes before the first push on a large or branch-heavy
+// repo; without these lines in PushLogger an embedder sees nothing between
+// the size lookup and a timeout. Nil when neither logger is set.
+func newDiagnostics(verbose, push *slog.Logger) *slog.Logger {
+	switch {
+	case push == nil || push == verbose:
+		return verbose
+	case verbose == nil:
+		return push
 	}
-	p.Logger.Info(msg, args...)
+	return slog.New(slog.NewMultiHandler(verbose.Handler(), push.Handler()))
+}
+
+// diagnostics returns the logger built by Execute, or builds one for Params
+// that did not come through it.
+func (p Params) diagnostics() *slog.Logger {
+	if p.diag != nil {
+		return p.diag
+	}
+	return newDiagnostics(p.Logger, p.PushLogger)
+}
+
+func (p Params) logAt(ctx context.Context, level slog.Level, msg string, args ...any) {
+	if l := p.diagnostics(); l != nil {
+		l.Log(ctx, level, msg, args...)
+	}
+}
+
+// log writes a planning or progress line.
+func (p Params) log(ctx context.Context, msg string, args ...any) {
+	p.logAt(ctx, slog.LevelInfo, msg, args...)
+}
+
+// warn writes a line a monitor should see: a push the target refused or
+// timed out, or scaffolding left on the target.
+func (p Params) warn(ctx context.Context, msg string, args ...any) {
+	p.logAt(ctx, slog.LevelWarn, msg, args...)
+}
+
+// pushSetbackLevel is the level for a push that did not land. Info when the
+// run recovers by splitting and the target refused nothing: git-sync stopped
+// its own upload at the byte budget, which is how a large bootstrap normally
+// finds its pack size. Warn when the target refused or timed out the push, or
+// when splitting cannot help.
+func pushSetbackLevel(pushErr error, recoverable bool) slog.Level {
+	if recoverable && !isBatchableTargetPushError(pushErr) {
+		return slog.LevelInfo
+	}
+	return slog.LevelWarn
+}
+
+// debug writes a per-branch line. On a repository with thousands of branches
+// these would be thousands of records per attempt; the counts reach Info
+// through "bootstrap batch planned remaining branches".
+func (p Params) debug(ctx context.Context, msg string, args ...any) {
+	p.logAt(ctx, slog.LevelDebug, msg, args...)
+}
+
+// defaultBranch is the target ref the source's HEAD syncs to, or empty.
+// TrunkTargetRef names it when the caller set it. Otherwise it is looked up in
+// DesiredRefs, which lack it once the trunk is on the target.
+func (p Params) defaultBranch() plumbing.ReferenceName {
+	if p.TrunkTargetRef != "" {
+		return p.TrunkTargetRef
+	}
+	return planner.DefaultBranchTargetRef(p.DesiredRefs, p.SourceHeadTarget)
 }

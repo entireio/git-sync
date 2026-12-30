@@ -37,9 +37,10 @@ import (
 //
 // A literal IP address has no subdomains, so those must match exactly.
 //
-// Credentials obtained from the git credential helper are out of scope here:
-// those are looked up keyed on the host actually being challenged, so they are
-// already bound to their destination by construction.
+// Credentials obtained from the git credential helper are measured from the
+// URL the helper looked them up for, not the endpoint: outgoingAuth and
+// CredentialsFor both apply this rule from the URL each credential was bound
+// to.
 func sameSite(orig, dest *url.URL) bool {
 	if orig == nil || dest == nil {
 		return false
@@ -98,4 +99,10 @@ func effectivePort(u *url.URL) string {
 	default:
 		return port
 	}
+}
+
+// UsesDefaultPort reports whether u addresses its scheme's default port,
+// spelled out or not.
+func UsesDefaultPort(u *url.URL) bool {
+	return effectivePort(u) == ""
 }

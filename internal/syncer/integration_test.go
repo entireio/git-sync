@@ -306,7 +306,7 @@ func TestRun_IntegrationSkipsLocalFetchOnRelayOnlySync(t *testing.T) {
 
 // TestRun_IntegrationKeepsLocalFetchWhenAncestryNeeded ensures the fetch is
 // still performed for a fast-forward update where BuildPlans calls
-// ReachesCommit on the local store. Skipping it would crash the planner.
+// CheckAncestry on the local store. Skipping it would crash the planner.
 func TestRun_IntegrationKeepsLocalFetchWhenAncestryNeeded(t *testing.T) {
 	sourceRepo, sourceFS := newSourceRepo(t)
 	makeCommits(t, sourceRepo, sourceFS, 2)
@@ -442,9 +442,9 @@ func TestRunSyncLazyFetchOnRelayRejection(t *testing.T) {
 }
 
 // TestRun_IntegrationIncrementalRelayCreatesNewBranchOnNoThinTarget covers the
-// no-thin variant of the above: the relayed pack is always self-contained
-// (gitproto.FetchPack never sets thin-pack), so a no-thin receive-pack
-// accepts it just fine.
+// no-thin variant of the above: the relay asks the source for a thin pack
+// only when the target accepts one (planner.ThinPackAllowed), so a no-thin
+// receive-pack gets a self-contained pack and accepts it just fine.
 func TestRun_IntegrationIncrementalRelayCreatesNewBranchOnNoThinTarget(t *testing.T) {
 	sourceRepo, sourceFS := newSourceRepo(t)
 	makeCommits(t, sourceRepo, sourceFS, 3)
@@ -2325,12 +2325,11 @@ func TestRun_IntegrationSyncPruneTagsPreservesTagCreatedDuringSync(t *testing.T)
 }
 
 func TestRun_IntegrationReplicateAgainstNoThinTarget(t *testing.T) {
-	// Replicate must tolerate targets that advertise no-thin. Source upload-pack
-	// never receives a thin-pack request from us (see gitproto/fetch.go), so
-	// the relayed pack is self-contained and acceptable to a no-thin
-	// receive-pack. This is the main reason the capability was reconsidered:
-	// go-git's own receive-pack advertises no-thin, and so does any server
-	// built on it (e.g. entire-server).
+	// Replicate must tolerate targets that advertise no-thin. For them the
+	// relay never asks the source for a thin pack (planner.ThinPackAllowed),
+	// so the relayed pack is self-contained and acceptable to a no-thin
+	// receive-pack. go-git's own receive-pack advertises no-thin, and so does
+	// any server built on it (e.g. entire-server).
 	sourceRepo, sourceFS := newSourceRepo(t)
 	makeCommits(t, sourceRepo, sourceFS, 2)
 
@@ -2573,6 +2572,67 @@ func TestRun_IntegrationReplicateOverwritesDivergentBranch(t *testing.T) {
 	}
 }
 
+func TestRun_IntegrationReplicateKeepsRelayResultPastRefusedDelete(t *testing.T) {
+	sourceRepo, sourceFS := newSourceRepo(t)
+	targetRepo, _ := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+
+	sourceServer := newSmartHTTPRepoServer(t, sourceRepo)
+	targetServer := newSmartHTTPRepoServer(t, targetRepo)
+	targetServer.receivePackThinCap = true
+	defer sourceServer.Close()
+	defer targetServer.Close()
+
+	head, err := sourceRepo.Reference(plumbing.NewBranchReferenceName(testBranch), true)
+	if err != nil {
+		t.Fatalf("source head: %v", err)
+	}
+	staleRef := plumbing.NewBranchReferenceName("stale")
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(staleRef, head.Hash())); err != nil {
+		t.Fatalf("create source stale branch: %v", err)
+	}
+	if _, err := Run(context.Background(), Config{
+		Source: Endpoint{URL: sourceServer.RepoURL()},
+		Target: Endpoint{URL: targetServer.RepoURL()},
+	}); err != nil {
+		t.Fatalf("seed sync failed: %v", err)
+	}
+
+	if err := sourceRepo.Storer.RemoveReference(staleRef); err != nil {
+		t.Fatalf("remove source stale branch: %v", err)
+	}
+	makeCommits(t, sourceRepo, sourceFS, 1)
+
+	targetServer.commandHook = func(req *packp.UpdateRequests) *packp.ReportStatus {
+		report := &packp.ReportStatus{UnpackStatus: "ok"}
+		for _, cmd := range req.Commands {
+			if cmd.Name != staleRef || !cmd.New.IsZero() {
+				return nil
+			}
+			report.CommandStatuses = append(report.CommandStatuses, &packp.CommandStatus{
+				ReferenceName: cmd.Name,
+				Status:        "deletion prohibited",
+			})
+		}
+		return report
+	}
+
+	result, err := Run(context.Background(), Config{
+		Source: Endpoint{URL: sourceServer.RepoURL()},
+		Target: Endpoint{URL: targetServer.RepoURL()},
+		Mode:   modeReplicate,
+		Prune:  true,
+	})
+	var rejected *gitproto.RefRejectedError
+	if !errors.As(err, &rejected) || rejected.Ref != staleRef.String() {
+		t.Fatalf("Run() error = %v, want the refused delete of %s", err, staleRef)
+	}
+	if !result.Relay || result.RelayMode != "replicate" || result.RelayReason != "replicate-overwrite-relay" {
+		t.Fatalf("expected the relay that landed to be reported, got %+v", result)
+	}
+	assertHeadsMatch(t, sourceRepo, targetRepo, testBranch)
+}
+
 func TestRun_IntegrationReplicateBootstrapBatchesWhenConfigured(t *testing.T) {
 	// Large bootstrap-relay pushes can overwhelm targets with body-size
 	// limits (e.g. go-git-based receive-pack on raft-backed storage).
@@ -2613,6 +2673,363 @@ func TestRun_IntegrationReplicateBootstrapBatchesWhenConfigured(t *testing.T) {
 	}
 
 	assertHeadsMatch(t, sourceRepo, targetRepo, testBranch)
+}
+
+// TestRun_IntegrationReplicateBatchesMissingRefsAfterTargetBodyLimit covers the
+// replicate run after a bootstrap cut short once the trunk landed: the trunk
+// is on the target, the other branches are not, and the pack that would create
+// them all is over the target's body limit. Replicate must create them in
+// batches instead of sending that pack again on every run.
+func TestRun_IntegrationReplicateBatchesMissingRefsAfterTargetBodyLimit(t *testing.T) {
+	sourceRepo, sourceFS := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+	trunkRef := plumbing.NewBranchReferenceName(testBranch)
+	trunk, err := sourceRepo.Reference(trunkRef, true)
+	if err != nil {
+		t.Fatalf("resolve trunk: %v", err)
+	}
+
+	targetRepo, err := git.Init(memory.NewStorage())
+	if err != nil {
+		t.Fatalf("init target repo: %v", err)
+	}
+	if err := copyRefsAndObjects(sourceRepo.Storer, targetRepo.Storer, []plumbing.ReferenceName{trunkRef}); err != nil {
+		t.Fatalf("copy trunk to target: %v", err)
+	}
+
+	// Stack one branch on each large commit, then move the trunk back so only
+	// the branches carry them.
+	const branches = 6
+	makeLargeCommits(t, sourceRepo, sourceFS, branches, 100_000)
+	tip, err := sourceRepo.Reference(trunkRef, true)
+	if err != nil {
+		t.Fatalf("resolve tip: %v", err)
+	}
+	hash := tip.Hash()
+	branchRefs := make([]plumbing.ReferenceName, 0, branches)
+	for i := branches - 1; i >= 0; i-- {
+		ref := plumbing.NewBranchReferenceName(fmt.Sprintf("feature-%d", i))
+		if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(ref, hash)); err != nil {
+			t.Fatalf("set %s: %v", ref, err)
+		}
+		branchRefs = append(branchRefs, ref)
+		commit, err := sourceRepo.CommitObject(hash)
+		if err != nil {
+			t.Fatalf("read commit %s: %v", hash, err)
+		}
+		hash = commit.ParentHashes[0]
+	}
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(trunkRef, trunk.Hash())); err != nil {
+		t.Fatalf("reset trunk: %v", err)
+	}
+
+	sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+	targetServer := newSmartHTTPRepoServer(t, targetRepo)
+	targetServer.receivePackBodyLimit = 300_000
+	defer sourceServer.Close()
+	defer targetServer.Close()
+
+	created := map[plumbing.ReferenceName]plumbing.Hash{}
+	result, err := Run(context.Background(), Config{
+		Source:       Endpoint{URL: sourceServer.RepoURL()},
+		Target:       Endpoint{URL: targetServer.RepoURL()},
+		Mode:         modeReplicate,
+		Prune:        true,
+		ProtocolMode: protocolModeAuto,
+		OnProgress: func(e ProgressEvent) {
+			if e.Kind == ProgressRefCreated {
+				created[e.Ref] = e.Hash
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("replicate after target body limit failed: %v", err)
+	}
+	if result.RelayMode != relayModeBootstrapBatch || result.RelayReason != planner.ReasonReplicatePackRejected || !result.Batching {
+		t.Fatalf("expected batched creates after the rejected replicate pack, got %+v", result)
+	}
+	if result.Pushed != branches {
+		t.Fatalf("Pushed = %d, want %d", result.Pushed, branches)
+	}
+	for _, ref := range append(branchRefs, trunkRef) {
+		assertHeadsMatch(t, sourceRepo, targetRepo, ref.Short())
+	}
+	// The fallback into batched bootstrap reports like any other bootstrap:
+	// its planning figures and a progress event for every branch it created.
+	planned := result.Planning
+	if planned.SourceRefs < branches+1 || planned.BranchesTotal != branches ||
+		planned.BranchesPlanned+planned.BranchesSubsumed != branches || planned.PlanningNanos <= 0 {
+		t.Errorf("Planning = %+v, want all %d missing branches planned", planned, branches)
+	}
+	for _, ref := range branchRefs {
+		want, err := sourceRepo.Reference(ref, true)
+		if err != nil {
+			t.Fatalf("resolve %s: %v", ref, err)
+		}
+		if created[ref] != want.Hash() {
+			t.Errorf("progress for %s = %s, want created at %s", ref, created[ref], want.Hash())
+		}
+	}
+	if _, ok := created[trunkRef]; ok {
+		t.Errorf("progress reported %s created, but it was already on the target", trunkRef)
+	}
+}
+
+// TestRun_IntegrationReplicateRejectedPackUpdateUsesCreatedRefs covers the
+// update pushed after the batched creates. The trunk moves onto a branch
+// those creates delivered, so the update pack must offer that branch as a
+// have, or it re-sends the branch's history and hits the limit again.
+func TestRun_IntegrationReplicateRejectedPackUpdateUsesCreatedRefs(t *testing.T) {
+	sourceRepo, sourceFS := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+	trunkRef := plumbing.NewBranchReferenceName(testBranch)
+
+	targetRepo, err := git.Init(memory.NewStorage())
+	if err != nil {
+		t.Fatalf("init target repo: %v", err)
+	}
+	if err := copyRefsAndObjects(sourceRepo.Storer, targetRepo.Storer, []plumbing.ReferenceName{trunkRef}); err != nil {
+		t.Fatalf("copy trunk to target: %v", err)
+	}
+
+	makeLargeCommits(t, sourceRepo, sourceFS, 4, 100_000)
+	featureRef := plumbing.NewBranchReferenceName("feature")
+	syncertest.SetRefAtBranch(t, sourceRepo, featureRef, testBranch)
+	makeCommits(t, sourceRepo, sourceFS, 1)
+
+	sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+	targetServer := newSmartHTTPRepoServer(t, targetRepo)
+	targetServer.receivePackBodyLimit = 300_000
+	defer sourceServer.Close()
+	defer targetServer.Close()
+
+	result, err := Run(context.Background(), Config{
+		Source:       Endpoint{URL: sourceServer.RepoURL()},
+		Target:       Endpoint{URL: targetServer.RepoURL()},
+		Mode:         modeReplicate,
+		Prune:        true,
+		ProtocolMode: protocolModeAuto,
+	})
+	if err != nil {
+		t.Fatalf("replicate after target body limit failed: %v", err)
+	}
+	if result.RelayReason != planner.ReasonReplicatePackRejected || result.Pushed != 2 {
+		t.Fatalf("expected the batched create and the update, got %+v", result)
+	}
+	assertHeadsMatch(t, sourceRepo, targetRepo, testBranch)
+	assertHeadsMatch(t, sourceRepo, targetRepo, "feature")
+}
+
+// TestRun_IntegrationReplicateRejectedPackCreateMovedConcurrently covers a
+// create that another sync of the same target delivers at a different hash
+// while this run's pack is being refused. Two syncs can overlap when the lease
+// fails open, and the run cannot tell whether the other one saw an older
+// source or a newer one. So it must neither treat the ref as done nor
+// overwrite it: it resends the create, the target refuses it as existing, and
+// the run fails with the retryable ErrTargetRefMoved, leaving the ref as the
+// other sync wrote it.
+func TestRun_IntegrationReplicateRejectedPackCreateMovedConcurrently(t *testing.T) {
+	fx := newReplicateConcurrentCreateFixture(t)
+	// The other sync installs the ref at the trunk's commit, which the
+	// target already holds. Which commit it is does not matter, only that
+	// it is not this run's source commit.
+	fx.writer.install = func() {
+		if err := fx.targetRepo.Storer.SetReference(plumbing.NewHashReference(fx.ref, fx.trunk)); err != nil {
+			t.Errorf("install %s concurrently: %v", fx.ref, err)
+		}
+	}
+	// Refuse a create whose ref exists the way entire-server does, with
+	// "already exists". go-git's server says "failed to update ref", which
+	// fails the run too but is not classified as a concurrent move.
+	fx.targetServer.receivePackHook = func(req *packp.UpdateRequests, _ bool) *packp.ReportStatus {
+		var exists []plumbing.ReferenceName
+		for _, cmd := range req.Commands {
+			if _, err := fx.targetRepo.Reference(cmd.Name, false); err == nil && cmd.Old.IsZero() {
+				exists = append(exists, cmd.Name)
+			}
+		}
+		if len(exists) == 0 {
+			return nil
+		}
+		// The report applies nothing, so it may only cover refused commands.
+		if len(exists) != len(req.Commands) {
+			t.Errorf("request mixes refused creates %v with other commands: %+v", exists, req.Commands)
+		}
+		return syncertest.DenyRefsReport(req, "already exists", exists...)
+	}
+
+	result, err := fx.run(t)
+	if !errors.Is(err, gitproto.ErrTargetRefMoved) {
+		t.Fatalf("expected an error satisfying errors.Is(err, ErrTargetRefMoved), got %v", err)
+	}
+	if result.RelayReason != planner.ReasonReplicatePackRejected {
+		t.Fatalf("expected the rejected-pack fallback, got %+v", result)
+	}
+	// The batched create landed; only x was refused.
+	assertHeadsMatch(t, fx.sourceRepo, fx.targetRepo, "feature")
+	got, err := fx.targetRepo.Reference(fx.ref, false)
+	if err != nil {
+		t.Fatalf("resolve target %s: %v", fx.ref, err)
+	}
+	if got.Hash() != fx.trunk {
+		t.Fatalf("target %s = %s, want %s as the other sync left it", fx.ref, got.Hash(), fx.trunk)
+	}
+
+	// Both commands for x must be creates: the retry may not name the hash
+	// the other sync left as its old value, or it would overwrite it.
+	cmds := fx.writer.seen()
+	if len(cmds) != 2 {
+		t.Fatalf("expected the refused pack's create and one retried create for %s, got %d commands: %+v", fx.ref, len(cmds), cmds)
+	}
+	if retry := cmds[1]; !retry.Old.IsZero() || retry.New != fx.source {
+		t.Fatalf("expected retried create %s 0 -> %s, got %s -> %s", fx.ref, fx.source, retry.Old, retry.New)
+	}
+}
+
+// TestRun_IntegrationReplicateRejectedPackCreateAppliedConcurrently covers a
+// create that another sync delivers at exactly this run's source hash while
+// this run's pack is being refused. The target already holds what the run
+// wants, so the ref is done and must not be pushed again.
+func TestRun_IntegrationReplicateRejectedPackCreateAppliedConcurrently(t *testing.T) {
+	fx := newReplicateConcurrentCreateFixture(t)
+	// The other sync delivered the ref together with its history.
+	fx.writer.install = func() {
+		if err := copyRefsAndObjects(fx.sourceRepo.Storer, fx.targetRepo.Storer, []plumbing.ReferenceName{fx.ref}); err != nil {
+			t.Errorf("install %s concurrently: %v", fx.ref, err)
+		}
+	}
+
+	result, err := fx.run(t)
+	if err != nil {
+		t.Fatalf("replicate after target body limit failed: %v", err)
+	}
+	if result.RelayReason != planner.ReasonReplicatePackRejected {
+		t.Fatalf("expected the rejected-pack fallback, got %+v", result)
+	}
+	assertHeadsMatch(t, fx.sourceRepo, fx.targetRepo, "feature")
+	assertHeadsMatch(t, fx.sourceRepo, fx.targetRepo, fx.ref.Short())
+	if cmds := fx.writer.seen(); len(cmds) != 1 {
+		t.Fatalf("expected only the refused create for %s, got %d commands: %+v", fx.ref, len(cmds), cmds)
+	}
+}
+
+// replicateConcurrentCreateFixture is a replicate run whose single pack the
+// target refuses for its size: the trunk is already on the target, and the
+// run creates feature, whose history is over the limit, and x, one small
+// commit past it.
+type replicateConcurrentCreateFixture struct {
+	sourceRepo, targetRepo     *git.Repository
+	sourceServer, targetServer *smartHTTPRepoServer
+	writer                     *concurrentRefWriter
+	ref                        plumbing.ReferenceName
+	trunk, source              plumbing.Hash
+}
+
+func newReplicateConcurrentCreateFixture(t *testing.T) *replicateConcurrentCreateFixture {
+	t.Helper()
+	sourceRepo, sourceFS := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+	trunkRef := plumbing.NewBranchReferenceName(testBranch)
+	trunk, err := sourceRepo.Reference(trunkRef, true)
+	if err != nil {
+		t.Fatalf("resolve trunk: %v", err)
+	}
+
+	targetRepo, err := git.Init(memory.NewStorage())
+	if err != nil {
+		t.Fatalf("init target repo: %v", err)
+	}
+	if err := copyRefsAndObjects(sourceRepo.Storer, targetRepo.Storer, []plumbing.ReferenceName{trunkRef}); err != nil {
+		t.Fatalf("copy trunk to target: %v", err)
+	}
+
+	makeLargeCommits(t, sourceRepo, sourceFS, 4, 100_000)
+	syncertest.SetRefAtBranch(t, sourceRepo, plumbing.NewBranchReferenceName("feature"), testBranch)
+	makeCommits(t, sourceRepo, sourceFS, 1)
+	ref := plumbing.NewBranchReferenceName("x")
+	source := syncertest.SetRefAtBranch(t, sourceRepo, ref, testBranch)
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(trunkRef, trunk.Hash())); err != nil {
+		t.Fatalf("reset trunk: %v", err)
+	}
+
+	fx := &replicateConcurrentCreateFixture{
+		sourceRepo: sourceRepo, targetRepo: targetRepo,
+		sourceServer: newSmartHTTPRepoServerV2(t, sourceRepo),
+		targetServer: newSmartHTTPRepoServer(t, targetRepo),
+		writer:       &concurrentRefWriter{ref: ref},
+		ref:          ref, trunk: trunk.Hash(), source: source,
+	}
+	fx.targetServer.receivePackBodyLimit = 300_000
+	fx.targetServer.receivePackRaw = fx.writer.observe
+	t.Cleanup(fx.sourceServer.Close)
+	t.Cleanup(fx.targetServer.Close)
+	return fx
+}
+
+// run replicates the fixture and checks that the first command for ref was
+// the refused pack's create. The caller checks the run's outcome.
+func (fx *replicateConcurrentCreateFixture) run(t *testing.T) (Result, error) {
+	t.Helper()
+	result, err := Run(context.Background(), Config{
+		Source:       Endpoint{URL: fx.sourceServer.RepoURL()},
+		Target:       Endpoint{URL: fx.targetServer.RepoURL()},
+		Mode:         modeReplicate,
+		Prune:        true,
+		ProtocolMode: protocolModeAuto,
+	})
+	if got := fx.writer.seen(); len(got) == 0 || !got[0].Old.IsZero() || got[0].New != fx.source {
+		t.Fatalf("expected the refused pack to create %s at %s first, got %+v", fx.ref, fx.source, got)
+	}
+	return result, err
+}
+
+// concurrentRefWriter stands in for another sync of the same target. It is a
+// receivePackRaw hook that records every command for ref and, while the first
+// request carrying one is being received — the pack the body limit refuses —
+// runs install to write the ref the way the other sync would. It then hands
+// the request on to the server unchanged.
+type concurrentRefWriter struct {
+	ref plumbing.ReferenceName
+	// install runs on the server goroutine before the request is answered,
+	// so the run cannot observe the target between its push and the write.
+	// It runs while mu is held, so it must not call seen.
+	install func()
+
+	mu   sync.Mutex
+	cmds []packp.Command
+}
+
+func (w *concurrentRefWriter) observe(_ http.ResponseWriter, r *http.Request) bool {
+	body, err := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	if err != nil {
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+
+	req := &packp.UpdateRequests{}
+	if err := req.Decode(bytes.NewReader(body)); err != nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, cmd := range req.Commands {
+		if cmd.Name != w.ref {
+			continue
+		}
+		if len(w.cmds) == 0 && w.install != nil {
+			w.install()
+		}
+		w.cmds = append(w.cmds, *cmd)
+	}
+	return false
+}
+
+// seen returns the commands for ref the target has received, in order.
+func (w *concurrentRefWriter) seen() []packp.Command {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]packp.Command(nil), w.cmds...)
 }
 
 // refCreateDenier is a receive-pack hook that refuses to create one ref while
@@ -4675,7 +5092,7 @@ func signature() object.Signature {
 	}
 }
 
-func assertHeadsMatch(t *testing.T, sourceRepo, targetRepo *git.Repository, branch string) { //nolint:unparam // kept as param for test readability
+func assertHeadsMatch(t *testing.T, sourceRepo, targetRepo *git.Repository, branch string) {
 	syncertest.AssertBranchHeadsMatch(t, sourceRepo, targetRepo, branch)
 }
 
@@ -5249,17 +5666,6 @@ func (s *smartHTTPRepoServer) handleReceivePack(w http.ResponseWriter, r *http.R
 		}
 	}
 
-	if s.receivePackNoReportStatus {
-		// go-git's server-side ReceivePack returns as soon as it has unpacked
-		// the objects when the client does not support report-status — it has
-		// nowhere to report the outcome, so it never applies the ref commands.
-		// A real receive-pack applies them regardless of what the client can
-		// be told, which is the whole point of a target that cannot report,
-		// so supply that here.
-		s.applyReceivePackBody(w, body)
-		return
-	}
-
 	var buf bytes.Buffer
 	reader := io.NopCloser(bytes.NewReader(body))
 	writer := nopWriteCloser{&buf}
@@ -5279,9 +5685,9 @@ func (s *smartHTTPRepoServer) handleReceivePack(w http.ResponseWriter, r *http.R
 }
 
 // applyReceivePackBody unpacks a receive-pack request's objects and applies
-// its ref commands, answering with an empty body — what a client that did not
-// negotiate report-status expects. Used only where go-git's server-side
-// ReceivePack declines to apply the commands itself.
+// its ref commands, answering with an empty body, which is what a client that
+// did not negotiate report-status expects. The pack-less path uses it, as
+// it applies commands without go-git's server-side ReceivePack.
 func (s *smartHTTPRepoServer) applyReceivePackBody(w http.ResponseWriter, body []byte) {
 	req := &packp.UpdateRequests{}
 	if err := req.Decode(bytes.NewReader(body)); err != nil {
@@ -5526,5 +5932,127 @@ func TestBootstrap_IntegrationFailedRunStillReportsItsRoute(t *testing.T) {
 	}
 	if result.RelayReason == "" {
 		t.Fatal("expected the failed run to carry its relay reason")
+	}
+}
+
+// TestRun_IntegrationFastForwardsTipTheTargetHolds covers a branch whose new
+// tip the target already holds under another ref, as nixos-unstable trails
+// master in NixOS/nixpkgs. The planning fetch prunes that tip, so the sync
+// settles the fast-forward against the source: a real one updates, a rewind
+// blocks, and neither aborts the run.
+func TestRun_IntegrationFastForwardsTipTheTargetHolds(t *testing.T) {
+	sourceRepo, sourceFS := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 2)
+	trailingRef := plumbing.NewBranchReferenceName("trailing")
+	old := branchTip(t, sourceRepo, testBranch)
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(trailingRef, old)); err != nil {
+		t.Fatalf("seed trailing: %v", err)
+	}
+	makeCommits(t, sourceRepo, sourceFS, 2)
+	tip, err := sourceRepo.CommitObject(branchTip(t, sourceRepo, testBranch))
+	if err != nil {
+		t.Fatalf("load %s tip: %v", testBranch, err)
+	}
+	// One commit past old; the target holds it under master.
+	next := tip.ParentHashes[0]
+
+	targetRepo, _ := newSourceRepo(t)
+	sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+	targetServer := newSmartHTTPRepoServer(t, targetRepo)
+	defer sourceServer.Close()
+	defer targetServer.Close()
+	cfg := Config{
+		Source: Endpoint{URL: sourceServer.RepoURL()},
+		Target: Endpoint{URL: targetServer.RepoURL()},
+	}
+	if _, err := Run(context.Background(), cfg); err != nil {
+		t.Fatalf("seed sync: %v", err)
+	}
+
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(trailingRef, next)); err != nil {
+		t.Fatalf("advance trailing: %v", err)
+	}
+	result, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("fast-forward resync: %v (plans %+v)", err, result.Plans)
+	}
+	if result.Blocked != 0 || result.Pushed != 1 {
+		t.Fatalf("expected 1 push and no blocks, got %+v", result)
+	}
+	if got := branchTip(t, targetRepo, "trailing"); got != next {
+		t.Fatalf("target trailing at %s, want %s", got, next)
+	}
+
+	// Rewind trailing behind its target: a block, not an update.
+	if err := sourceRepo.Storer.SetReference(plumbing.NewHashReference(trailingRef, old)); err != nil {
+		t.Fatalf("rewind trailing: %v", err)
+	}
+	result, err = Run(context.Background(), cfg)
+	if err == nil || result.Blocked != 1 {
+		t.Fatalf("expected the rewind to block, got err=%v result=%+v", err, result)
+	}
+	for _, plan := range result.Plans {
+		if plan.TargetRef != trailingRef {
+			continue
+		}
+		if plan.Action != ActionBlock || !strings.Contains(plan.Reason, "is not an ancestor of") {
+			t.Fatalf("rewind plan: got %s (%s)", plan.Action, plan.Reason)
+		}
+	}
+	if got := branchTip(t, targetRepo, "trailing"); got != next {
+		t.Fatalf("rewind moved target trailing to %s", got)
+	}
+}
+
+func branchTip(t *testing.T, repo *git.Repository, branch string) plumbing.Hash {
+	t.Helper()
+	ref, err := repo.Reference(plumbing.NewBranchReferenceName(branch), true)
+	if err != nil {
+		t.Fatalf("resolve %s: %v", branch, err)
+	}
+	return ref.Hash()
+}
+
+// Fetch reports the haves it offered: all it was given, or with a cap the
+// first MaxHaves of them.
+func TestFetch_IntegrationReportsOfferedHaves(t *testing.T) {
+	t.Parallel()
+	const given = gitproto.RecommendedMaxHaves + 45
+	tests := []struct {
+		name     string
+		maxHaves int
+		want     int
+	}{
+		{name: "no cap", want: given},
+		{name: "capped", maxHaves: gitproto.RecommendedMaxHaves, want: gitproto.RecommendedMaxHaves},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			sourceRepo, sourceFS := newSourceRepo(t)
+			makeCommits(t, sourceRepo, sourceFS, 2)
+			sourceServer := newSmartHTTPRepoServerV2(t, sourceRepo)
+			defer sourceServer.Close()
+
+			haves := make([]plumbing.Hash, given)
+			for i := range haves {
+				haves[i] = plumbing.NewHash(fmt.Sprintf("%040x", i+1))
+			}
+			result, err := Fetch(context.Background(), Config{
+				Source:       Endpoint{URL: sourceServer.RepoURL()},
+				ProtocolMode: protocolModeV2,
+				Branches:     []string{testBranch},
+				MaxHaves:     tt.maxHaves,
+			}, nil, haves)
+			if err != nil {
+				t.Fatalf("fetch: %v", err)
+			}
+			if len(result.Haves) != tt.want {
+				t.Fatalf("reported %d haves, want %d", len(result.Haves), tt.want)
+			}
+			if got := sourceServer.Haves(serviceUploadPack, metricPack); got != tt.want {
+				t.Fatalf("source received %d haves, want %d", got, tt.want)
+			}
+		})
 	}
 }

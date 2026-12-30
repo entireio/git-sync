@@ -1,6 +1,7 @@
 package validation
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/go-git/go-git/v6/plumbing"
@@ -115,6 +116,32 @@ func TestValidateEndpoints(t *testing.T) {
 	}
 }
 
+func TestValidateEndpointsDoesNotLeakCredentials(t *testing.T) {
+	t.Parallel()
+
+	const secret = "s3cr3t"
+	urls := []string{
+		"https://user:" + secret + "@example.com/r.git",
+		"https://" + secret + "@example.com/r.git",
+		"ssh://user:" + secret + "@example.com/r.git",
+		"entire://user:" + secret + "@example.com/r.git",
+		secret + "@example.com:r.git",
+	}
+	for _, u := range urls {
+		t.Run(u, func(t *testing.T) {
+			t.Parallel()
+
+			err := ValidateEndpoints(u, u)
+			if err == nil {
+				t.Fatalf("ValidateEndpoints(%q, %q) = nil, want error", u, u)
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("error leaks the credential: %v", err)
+			}
+		})
+	}
+}
+
 func TestNormalizeMappingAllowOther(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -216,6 +243,21 @@ func TestValidateIncludeRefPrefixes(t *testing.T) {
 	for _, bad := range [][]string{{""}, {"  "}, {"heads/entire/"}, {"refs/heads/", "entire/"}} {
 		if err := ValidateIncludeRefPrefixes(bad); err == nil {
 			t.Errorf("ValidateIncludeRefPrefixes(%q) = nil, want an error", bad)
+		}
+	}
+}
+
+// A bad independent-history prefix never fails a sync, it quietly keeps the
+// full have list, so the shape is rejected up front.
+func TestValidateIndependentHistoryRefPrefixes(t *testing.T) {
+	for _, ok := range [][]string{nil, {}, {"refs/entire/checkpoints/"}, {"refs/notes/", "refs/entire/"}, {" refs/entire/ "}} {
+		if err := ValidateIndependentHistoryRefPrefixes(ok); err != nil {
+			t.Errorf("ValidateIndependentHistoryRefPrefixes(%q) = %v, want nil", ok, err)
+		}
+	}
+	for _, bad := range [][]string{{""}, {"  "}, {"entire/checkpoints/"}, {"refs/heads/", "heads/"}} {
+		if err := ValidateIndependentHistoryRefPrefixes(bad); err == nil {
+			t.Errorf("ValidateIndependentHistoryRefPrefixes(%q) = nil, want an error", bad)
 		}
 	}
 }

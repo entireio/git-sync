@@ -37,6 +37,8 @@ git-sync sync \
   <target-url>
 ```
 
+A bootstrap from a `github.com` source without `--target-max-pack-bytes` first asks the GitHub REST API (`GET /repos/{owner}/{repo}`) for the repository size, sending the source credentials git-sync already holds so a private repository answers too (see [Credentials and redirects](#credentials-and-redirects)). At 1.5 GiB or more it switches to batches of 512 MiB (or `--max-pack-bytes`, if smaller). A reported size of 0 counts as unknown: bootstrap only runs on a repository with refs, so 0 means GitHub has not sized it yet. If the lookup fails or the size is unknown, the bootstrap starts with a single pack and git-sync prints a notice naming the cause; it still switches to batches if the target rejects the pack as too large. The outcome goes to the library's `Options.BootstrapLogger` (warning level on failure) and, on success, to `-v`. Pass `--target-max-pack-bytes` to choose batching yourself and skip the lookup.
+
 ### Bootstrap chain ordering
 
 Batched bootstrap walks a chain of source commits and places sub-pack
@@ -49,6 +51,12 @@ boundaries (checkpoints) along it, so each push fits under
   planner can subdivide.
 - `topo` includes every reachable commit in topological order
   (parents before children, hash-tie-broken for stable resume).
+
+Tags and refs outside `refs/heads/` and `refs/tags/` (for example
+`refs/entire/checkpoints/*`) are not walked. They go after the branches,
+in groups sized to fit under the same limit, as many groups as the
+target needs. A single such ref too big for the limit is pushed on its
+own, and the target decides.
 
 The default is fine for most repos. `topo` is for the case where a
 single first-parent step pulls in a large side-branch ancestry and
@@ -165,7 +173,8 @@ This requires `git-remote-entire` (installed by the Entire CLI) on `PATH`.
 Authentication — including the Entire context model and OAuth token refresh —
 is handled entirely by the helper, so no `--target-token` is needed when you're
 already logged in via the CLI. Both fetch (upload-pack, protocol v2) and push
-(receive-pack) work through the helper.
+(receive-pack) work through the helper. Fetches through a helper are v2 only,
+so `--protocol v1` is refused for a helper source.
 
 `http`/`https`/`ssh` are never routed to a helper: `git-sync` always uses its
 own optimized transports for those, even though `git` ships
@@ -322,7 +331,7 @@ $ git-sync probe --json <source-url> | jq .sourceHead
 "refs/heads/main"
 ```
 
-**Bootstrap pushes the source HEAD's branch first.** When initializating a new 
+**Bootstrap pushes the source HEAD's branch first.** When initializing a new 
 repository, the default branch is based on the first push to a fresh repo (GitHub, GitLab,
 others), this makes the mirror's default branch match the source
 without any manual step. No flag needed — the ordering is always applied.
@@ -393,6 +402,17 @@ If a redirect target legitimately needs credentials and is not same-site, store
 them in your git credential helper against that host; git-sync will find them
 there.
 
+The GitHub repository-size lookup described under [Examples](#examples) sends
+the credentials git-sync holds when it runs: a `--source-token`, a
+`user:token@` in the source URL, or credentials the helper supplied when the
+git server asked for them (a public repository never asks, so it is looked up
+anonymously). It follows the same rule, measured from the host each credential
+is bound to: credentials for `github.com` go to `api.github.com` and no other
+host, helper credentials looked up for a redirect host stay with that host, and
+with TLS verification off none are sent. A token the API refuses (401 or 403)
+is retried once without credentials. A `github.com` URL with a non-default port
+is not treated as GitHub and gets no lookup.
+
 ## Protocol Notes
 
 - Source-side discovery and fetch can use protocol v2 when supported. Push stays on the existing v1 `receive-pack` path. `--protocol auto` tries v2 first and falls back to v1. `--protocol v2` requires the source to negotiate v2.
@@ -408,3 +428,11 @@ For the deeper protocol-level walkthrough (smart HTTP, pkt-line, capability nego
 `bootstrap`, `sync`, `replicate`, and `plan` accept `--bootstrap-fallback-max-pack-bytes`. The default `0` disables the fallback. A positive byte count supplies a local ceiling for indivisible bootstrap checkpoints when no target limit or observed server cutoff is available. This ceiling bypasses projection and the batching margin, even when configured below the ordinary batch budget. Source limits and deadlines still apply. Exceeding this local ceiling stays retryable and does not establish a target size rejection.
 
 For example, `git-sync bootstrap --bootstrap-fallback-max-pack-bytes 1073741824 SOURCE TARGET` opts into a 1 GiB fallback. The unstable API exposes the same setting through `AdvancedOptions.BootstrapFallbackMaxPackBytes` and accepts a diagnostic logger through `Options.BootstrapLogger`.
+
+### Capping the haves
+
+By default every fetch offers the source the tip of every ref the target holds, so the source sends only what the target lacks. On a target with thousands of refs the source can spend seconds on those haves before it sends the first pack byte.
+
+`bootstrap`, `sync`, `replicate`, `plan` and `fetch` accept `--max-haves N` to offer at most `N` haves per fetch. `256` is the limit `git fetch` uses. The library exposes it as `SyncPolicy.MaxHaves`, the unstable API also as `AdvancedOptions.MaxHaves`, and both export `RecommendedMaxHaves`. The default `0` offers them all.
+
+The copy is correct and complete either way. With a cap the source resends objects that only a tip past the cap would have covered, so packs can be larger, and a replicate run that changes many refs relays them in several fetches and pushes. [protocol.md](protocol.md#haves) describes which haves a capped fetch offers.

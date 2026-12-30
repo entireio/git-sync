@@ -42,6 +42,29 @@ type Endpoint struct {
 	FollowInfoRefsRedirect bool `json:"followInfoRefsRedirect,omitempty"`
 }
 
+// ProgressKind names what a ProgressEvent reports landing on the target.
+type ProgressKind string
+
+const (
+	// ProgressTempRefAdvanced reports a checkpoint push that moved a
+	// batched bootstrap's refs/gitsync/bootstrap/... resume marker forward.
+	ProgressTempRefAdvanced ProgressKind = "temp-ref-advanced"
+	// ProgressRefCreated reports a branch, tag or other ref created on the
+	// target.
+	ProgressRefCreated ProgressKind = "ref-created"
+)
+
+// ProgressEvent is one update a bootstrap landed on the target. See
+// Options.OnProgress.
+type ProgressEvent struct {
+	Kind ProgressKind
+	// Ref is the target ref the event is about: the temp ref for
+	// ProgressTempRefAdvanced, the created ref otherwise.
+	Ref string
+	// Hash is the hash Ref now points at.
+	Hash string
+}
+
 // EndpointAuth carries explicit per-request auth and TLS settings.
 // It is resolved through an AuthProvider rather than embedded in Endpoint so
 // endpoint identity does not also become the public auth-precedence boundary.
@@ -110,6 +133,28 @@ type RefScope struct {
 	// like refs/heads/entire without also excluding its children
 	// (refs/heads/entire/foo). Not applied to explicit Mappings.
 	ExcludeRefs []string `json:"excludeRefs,omitempty"`
+	// IndependentHistoryRefPrefixes names namespaces whose refs each carry
+	// their own history, sharing no commits and next to no objects with any
+	// other ref: one orphan history per ref, like per-session checkpoint refs.
+	// It does not change which refs are synced or pruned. It only shrinks the
+	// haves the relay fetch offers the source: a target ref under one of these
+	// prefixes is offered only when the run updates it, as its own old value,
+	// because an unchanged one cannot shorten a pack the other refs need.
+	// Replicate relays and sync's incremental relay honor it; sync's closure
+	// fetch for fast-forward checks and bootstrap keep every target tip.
+	//
+	// Each entry is matched as a literal string prefix, after trimming
+	// surrounding whitespace, against target ref names, which are the names
+	// after Mappings apply. No globs, and no implied path boundary: end a
+	// namespace with a slash, as in refs/entire/checkpoints/, or it also
+	// matches refs/entire/checkpoints-old. Every entry must start with refs/.
+	//
+	// Naming a namespace whose refs do share history keeps the copy correct
+	// and complete, but the source then resends objects the target already
+	// holds. The larger pack can exceed a pack size limit (unstable's
+	// MaxPackBytes) or a server's request or pack limits, so a transfer that
+	// succeeded without the option can fail with it.
+	IndependentHistoryRefPrefixes []string `json:"independentHistoryRefPrefixes,omitempty"`
 }
 
 // SyncPolicy controls high-level sync behavior. BestEffort downgrades per-ref
@@ -129,7 +174,61 @@ type SyncPolicy struct {
 	ForceBlind     bool          `json:"forceBlind,omitempty"`
 	Prune          bool          `json:"prune"`
 	BestEffort     bool          `json:"bestEffort,omitempty"`
-	Protocol       ProtocolMode  `json:"protocol"`
+	// Atomic applies to a sync that translates a SHA256 source into a SHA1
+	// target. It pushes every ref update, and the notes recording their
+	// origin, in one atomic receive-pack request: the target takes all of
+	// them or none. The request is never split, so it ignores the
+	// per-request ref-update limit (TargetMaxRefUpdates). A target that
+	// does not advertise atomic is refused, and so is a run that does not
+	// translate.
+	Atomic bool `json:"atomic,omitempty"`
+	// RetranslateTags applies to a sync that translates a SHA256 source into
+	// a SHA1 target. It translates the tags the target already has, which
+	// are otherwise skipped, and records the origin notes their commits
+	// lack, as when a push landed a tag but the target refused its notes.
+	// The tags themselves are never changed. A tag whose translation differs
+	// from the target's gets no notes. It translates the history of every
+	// tag on each run, so turn it on to repair notes, not on every run.
+	RetranslateTags bool `json:"retranslateTags,omitempty"`
+	// TrustOriginNotes applies to a sync that translates a SHA256 source
+	// into a SHA1 target. A commit the source's refs/notes/sha1-origin
+	// records must convert back to the SHA1 commit its note names before
+	// new commits are built on it or a ref is taken as up to date, or the
+	// sync fails. Commits converted by convert-sha256 before v0.11.0, or
+	// with --rewrite-messages, do not convert back. TrustOriginNotes
+	// builds on their notes unchecked, so anyone who can write that notes
+	// ref picks the SHA1 parents of the commits synced.
+	TrustOriginNotes bool `json:"trustOriginNotes,omitempty"`
+	// CopyCommitHeaders and TranslateCommitHeaders apply to a sync that
+	// translates a SHA256 source into a SHA1 target. They name commit
+	// headers git does not convert, which the translation otherwise
+	// refuses because one might embed an object ID. A copied header is kept
+	// byte for byte. A translated header holds one object ID, mapped as a
+	// parent is. change-id is always copied. Give the lists convert-sha256
+	// was given, or the commits do not convert back to their SHA1 originals.
+	CopyCommitHeaders      []string     `json:"copyCommitHeaders,omitempty"`
+	TranslateCommitHeaders []string     `json:"translateCommitHeaders,omitempty"`
+	Protocol               ProtocolMode `json:"protocol"`
+	// MaxHaves caps the haves each fetch offers the source. Zero, the
+	// default, offers the tip of every ref the target holds, so the source
+	// leaves out everything the target already has.
+	//
+	// On a target with thousands of refs that many haves cost the source
+	// seconds before it sends the first pack byte. A cap bounds that cost:
+	// RecommendedMaxHaves is the limit git fetch uses. The haves offered are
+	// then the old values of the refs the run changes, the default branch,
+	// main and master, and after those the other branches, tags and refs in
+	// name order, as many as fit. A replicate run that changes more refs
+	// than half the cap relays them in groups, each its own fetch and push,
+	// so a failure can leave the earlier groups on the target.
+	//
+	// The copy is correct and complete either way. With a cap the source
+	// resends objects that only a tip past the cap would have covered, such
+	// as the history of a new ref that builds on a branch outside the
+	// offered ones. The larger pack can exceed a pack size limit or a
+	// server's request limit, so a transfer that succeeds without a cap can
+	// fail with one.
+	MaxHaves int `json:"maxHaves,omitempty"`
 	// SourceAssertedEmpty and TargetAssertedEmpty are your authoritative
 	// statements that the source and target repositories hold no refs at all
 	// — from a repository-state query on each side, not from a ref listing.

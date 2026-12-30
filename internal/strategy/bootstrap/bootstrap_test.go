@@ -8,9 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/object"
@@ -1025,7 +1028,7 @@ func TestRecombineDropCount(t *testing.T) {
 func TestPackStreamObserverTracksBytes(t *testing.T) {
 	t.Parallel()
 	body := []byte("a packfile worth of bytes")
-	o := newPackStreamObserver(io.NopCloser(bytes.NewReader(body)))
+	o := newPackStreamObserver(io.NopCloser(bytes.NewReader(body)), formatcfg.UnsetObjectFormat)
 	out, err := io.ReadAll(o)
 	if err != nil {
 		t.Fatalf("read: %v", err)
@@ -1101,83 +1104,52 @@ func TestOrderTrunkFirstHEADNotInDesired(t *testing.T) {
 
 func TestBuildCheckpointHaves(t *testing.T) {
 	t.Parallel()
-	tempRef := plumbing.ReferenceName("refs/gitsync/bootstrap/heads/trunk")
 	completedTrunk := plumbing.NewHash("1111111111111111111111111111111111111111")
 	completedBranch := plumbing.ReferenceName("refs/heads/done")
 
 	t.Run("empty pushed list copies completed refs only", func(t *testing.T) {
 		t.Parallel()
 		completed := map[plumbing.ReferenceName]plumbing.Hash{completedBranch: completedTrunk}
-		got := buildCheckpointHaves(tempRef, nil, completed)
-		if len(got) != 1 || got[completedBranch] != completedTrunk {
-			t.Fatalf("expected only completed ref, got %#v", got)
+		got := buildCheckpointHaves(nil, completed, "")
+		if !slices.Equal(got, []plumbing.Hash{completedTrunk}) {
+			t.Fatalf("expected only completed ref, got %v", got)
 		}
 	})
 
-	t.Run("each pushed checkpoint contributes a have hash", func(t *testing.T) {
+	t.Run("pushed checkpoints come newest first, before completed refs", func(t *testing.T) {
 		t.Parallel()
 		// Topo ordering scenario: a side-branch commit (sideTip) was
 		// pushed as its own checkpoint earlier. It is *not* an
 		// ancestor of trunkTip, so declaring only trunkTip would let
 		// the source resend sideTip's ancestry on the next merge fetch.
-		// Verify both are in the resulting haves so the source can
-		// prune.
 		sideTip := plumbing.NewHash("2222222222222222222222222222222222222222")
 		trunkTip := plumbing.NewHash("3333333333333333333333333333333333333333")
-		got := buildCheckpointHaves(tempRef, []plumbing.Hash{sideTip, trunkTip}, nil)
+		completed := map[plumbing.ReferenceName]plumbing.Hash{completedBranch: completedTrunk}
+		got := buildCheckpointHaves([]plumbing.Hash{sideTip, trunkTip}, completed, "")
+		if want := []plumbing.Hash{trunkTip, sideTip, completedTrunk}; !slices.Equal(got, want) {
+			t.Fatalf("haves = %v, want %v", got, want)
+		}
+	})
 
-		hashes := make(map[plumbing.Hash]bool, len(got))
-		for _, h := range got {
-			hashes[h] = true
+	t.Run("default branch leads the completed refs", func(t *testing.T) {
+		t.Parallel()
+		developTip := plumbing.NewHash("5555555555555555555555555555555555555555")
+		completed := map[plumbing.ReferenceName]plumbing.Hash{
+			completedBranch:      completedTrunk,
+			"refs/heads/develop": developTip,
 		}
-		if !hashes[sideTip] {
-			t.Errorf("side-branch checkpoint %s missing from haves: %#v", sideTip, got)
-		}
-		if !hashes[trunkTip] {
-			t.Errorf("trunk-tip checkpoint %s missing from haves: %#v", trunkTip, got)
+		got := buildCheckpointHaves(nil, completed, "refs/heads/develop")
+		if want := []plumbing.Hash{developTip, completedTrunk}; !slices.Equal(got, want) {
+			t.Fatalf("haves = %v, want %v", got, want)
 		}
 	})
 
 	t.Run("zero hashes are skipped", func(t *testing.T) {
 		t.Parallel()
 		realHash := plumbing.NewHash("4444444444444444444444444444444444444444")
-		got := buildCheckpointHaves(tempRef, []plumbing.Hash{plumbing.ZeroHash, realHash}, nil)
-		if len(got) != 1 {
-			t.Fatalf("zero hash should be skipped; got %#v", got)
-		}
-		for _, h := range got {
-			if h != realHash {
-				t.Fatalf("expected only %s, got %#v", realHash, got)
-			}
-		}
-	})
-
-	t.Run("synthetic ref names disambiguate duplicate hashes", func(t *testing.T) {
-		t.Parallel()
-		// The same hash can legitimately appear at multiple positions
-		// (no constraint enforces uniqueness in pushedCheckpoints).
-		// Synthetic per-position keys must not collapse them down to
-		// one entry — though for the wire it doesn't matter because
-		// the protocol layer dedupes hashes anyway.
-		dup := plumbing.NewHash("5555555555555555555555555555555555555555")
-		got := buildCheckpointHaves(tempRef, []plumbing.Hash{dup, dup}, nil)
-		if len(got) != 2 {
-			t.Fatalf("expected two distinct map entries for duplicate hash; got %#v", got)
-		}
-	})
-
-	t.Run("completed refs are not overwritten by checkpoints", func(t *testing.T) {
-		t.Parallel()
-		// Synthetic checkpoint ref names follow tempRef-have-N. They
-		// must not collide with caller-provided completedRefs keys,
-		// or a topo run would silently lose a completed branch tip.
-		completed := map[plumbing.ReferenceName]plumbing.Hash{
-			completedBranch: completedTrunk,
-		}
-		other := plumbing.NewHash("6666666666666666666666666666666666666666")
-		got := buildCheckpointHaves(tempRef, []plumbing.Hash{other}, completed)
-		if got[completedBranch] != completedTrunk {
-			t.Fatalf("completed ref %s lost: %#v", completedBranch, got)
+		got := buildCheckpointHaves([]plumbing.Hash{plumbing.ZeroHash, realHash}, nil, "")
+		if !slices.Equal(got, []plumbing.Hash{realHash}) {
+			t.Fatalf("zero hash should be skipped; got %v", got)
 		}
 	})
 }
@@ -1202,16 +1174,16 @@ func TestExecuteBatchedSubsumedBranchSkipsPack(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, ref gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, wants []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				graphFetches++
-				if ref.SourceRef != mainRef {
-					t.Errorf("unexpected commit-graph fetch for %s; subsumed branch should have been skipped", ref.SourceRef)
+				if len(wants) != 1 || wants[0] != mainHash {
+					t.Errorf("unexpected commit-graph fetch for %v; subsumed branch should have been skipped", wants)
 				}
 				store := memory.NewStorage()
 				writeLinearCommitChain(t, store, 3)
 				return parentsFromCommitChainStore(t, store), nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				packFetches++
 				if _, ok := desired[featureRef]; ok {
 					t.Errorf("unexpected pack fetch including feature ref: %+v", desired)
@@ -1266,27 +1238,27 @@ func TestExecuteBatchedSubsumedBranchSkipsPack(t *testing.T) {
 }
 
 type fakeBootstrapSource struct {
-	fetchPack          func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error)
-	fetchCommitParents func(context.Context, gitproto.Conn, gitproto.DesiredRef, []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error)
+	fetchPack          func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error)
+	fetchCommitParents func(context.Context, gitproto.Conn, []plumbing.Hash, []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error)
 }
 
 func (f fakeBootstrapSource) FetchPack(
 	ctx context.Context,
 	conn gitproto.Conn,
 	desired map[plumbing.ReferenceName]gitproto.DesiredRef,
-	targetRefs map[plumbing.ReferenceName]plumbing.Hash,
+	haves []plumbing.Hash,
 ) (io.ReadCloser, error) {
-	return f.fetchPack(ctx, conn, desired, targetRefs)
+	return f.fetchPack(ctx, conn, desired, haves)
 }
 
 func (f fakeBootstrapSource) FetchCommitParents(
 	ctx context.Context,
 	conn gitproto.Conn,
-	ref gitproto.DesiredRef,
+	wants []plumbing.Hash,
 	haves []plumbing.Hash,
 ) (map[plumbing.Hash][]plumbing.Hash, error) {
 	if f.fetchCommitParents != nil {
-		return f.fetchCommitParents(ctx, conn, ref, haves)
+		return f.fetchCommitParents(ctx, conn, wants, haves)
 	}
 	return map[plumbing.Hash][]plumbing.Hash{}, nil
 }
@@ -1377,13 +1349,13 @@ func TestExecuteOneShotUsesTargetPusher(t *testing.T) {
 
 	result, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, targetRefs map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, desired map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
 				gotDesired = desired
 				// Target refs ride along as haves so a resume-marker route
 				// landing on the one-shot path only transfers the remainder;
 				// on the designed empty-target path the map is empty anyway.
-				if len(targetRefs) != 0 {
-					t.Fatalf("expected empty target-ref haves during empty-target one-shot fetch, got %v", targetRefs)
+				if len(haves) != 0 {
+					t.Fatalf("expected empty target-ref haves during empty-target one-shot fetch, got %v", haves)
 				}
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
@@ -1426,7 +1398,7 @@ func TestExecuteOneShotClosesPackOnPushError(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -1460,7 +1432,7 @@ func TestExecuteOneShotClosesPackWhenPusherDoesNot(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -1512,7 +1484,7 @@ func TestExecuteOneShotTimeoutWithoutBatchSupportIsActionable(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: noBatchSource{fakeBootstrapSource{
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		}},
@@ -1544,12 +1516,12 @@ func TestExecuteBatchedClosesCheckpointPackOnPushError(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				store := memory.NewStorage()
 				writeLinearCommitChain(t, store, 1)
 				return parentsFromCommitChainStore(t, store), nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -1585,12 +1557,12 @@ func TestExecuteBatchedClosesCheckpointPackOnReadInterruption(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				store := memory.NewStorage()
 				writeLinearCommitChain(t, store, 1)
 				return parentsFromCommitChainStore(t, store), nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return pack, nil
 			},
 		},
@@ -1637,7 +1609,7 @@ func TestExecuteRequiresTargetPusherBeforeFetch(t *testing.T) {
 			calledFetch := false
 			_, err := Execute(context.Background(), Params{
 				SourceService: fakeBootstrapSource{
-					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 						calledFetch = true
 						return io.NopCloser(bytes.NewReader(nil)), nil
 					},
@@ -1671,9 +1643,7 @@ func TestExecuteRequiresTargetPusherBeforeGitHubPreflight(t *testing.T) {
 	}))
 	defer server.Close()
 
-	prevBaseURL := GitHubRepoAPIBaseURL
-	GitHubRepoAPIBaseURL = server.URL
-	defer func() { GitHubRepoAPIBaseURL = prevBaseURL }()
+	useGitHubAPI(t, server.URL)
 
 	ep, err := transport.ParseURL("https://github.com/acme/repo.git")
 	if err != nil {
@@ -1686,7 +1656,7 @@ func TestExecuteRequiresTargetPusherBeforeGitHubPreflight(t *testing.T) {
 			HTTP:        server.Client(),
 		},
 		SourceService: fakeBootstrapSource{
-			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 				t.Fatal("unexpected fetch")
 				return nil, nil //nolint:nilnil // test fake returns nil to signal no data
 			},
@@ -1771,10 +1741,10 @@ func forkedCommitGraph(tb testing.TB, trunkLen int) (parents map[plumbing.Hash][
 }
 
 // reachableParents narrows a commit-parents map to the commits reachable from
-// tip.
-func reachableParents(parents map[plumbing.Hash][]plumbing.Hash, tip plumbing.Hash) map[plumbing.Hash][]plumbing.Hash {
+// tips.
+func reachableParents(parents map[plumbing.Hash][]plumbing.Hash, tips ...plumbing.Hash) map[plumbing.Hash][]plumbing.Hash {
 	out := map[plumbing.Hash][]plumbing.Hash{}
-	queue := []plumbing.Hash{tip}
+	queue := append([]plumbing.Hash(nil), tips...)
 	for len(queue) > 0 {
 		hash := queue[0]
 		queue = queue[1:]
@@ -1794,8 +1764,8 @@ type batchedRefusalHarness struct {
 	params              Params
 	trunkRef, forkRef   plumbing.ReferenceName
 	trunkTempRef        plumbing.ReferenceName
-	trunkTip            plumbing.Hash
-	fetchHaves          []map[plumbing.ReferenceName]plumbing.Hash
+	trunkTip, forkTip   plumbing.Hash
+	fetchHaves          [][]plumbing.Hash
 	pushCommandsBatches [][]gitproto.PushCommand
 	// refsNow is what the target answers when the run asks which refs it
 	// actually has, and refsNowErr makes that question unanswerable. Together
@@ -1837,19 +1807,20 @@ func newBatchedHarness(t *testing.T, refused map[plumbing.ReferenceName]string, 
 		trunkRef: plumbing.NewBranchReferenceName("main"),
 		forkRef:  plumbing.NewBranchReferenceName("release"),
 		trunkTip: trunkTip,
+		forkTip:  forkTip,
 		refsNow:  map[plumbing.ReferenceName]plumbing.Hash{},
 	}
 	h.trunkTempRef = planner.BootstrapTempRef(h.trunkRef)
 	h.params = Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, ref gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
-				// Only the requested ref's ancestry, as a real commit-graph
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, wants []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+				// Only the requested refs' ancestry, as a real commit-graph
 				// fetch answers: handing back the whole graph would put the
 				// fork tip in trunk's stop set and plan it as subsumed.
-				return reachableParents(parents, ref.SourceHash), nil
+				return reachableParents(parents, wants...), nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, haves map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
-				h.fetchHaves = append(h.fetchHaves, planner.CopyRefHashMap(haves))
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, haves []plumbing.Hash) (io.ReadCloser, error) {
+				h.fetchHaves = append(h.fetchHaves, slices.Clone(haves))
 				return io.NopCloser(bytes.NewReader([]byte("PACK"))), nil
 			},
 		},
@@ -2127,7 +2098,7 @@ func TestExecuteBatchedSubsumedRefusedCreateNotCounted(t *testing.T) {
 		t.Errorf("BatchCount=%d, want 1 (trunk only; the subsumed create was refused)", result.BatchCount)
 	}
 	for _, haves := range h.fetchHaves {
-		if _, ok := haves[forkRef]; ok {
+		if slices.Contains(haves, h.forkTip) {
 			t.Errorf("offered refused branch %s as a fetch have: %v", forkRef, haves)
 		}
 	}
@@ -2172,11 +2143,11 @@ func bottomOutParams(t *testing.T, budget, announced int64, push func(int, io.Re
 
 	return Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
 			// Fresh reader per attempt: a retry re-fetches.
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2353,10 +2324,10 @@ func TestExecuteBatchedNoSafetyMarginAtAnnouncedLimit(t *testing.T) {
 
 	result, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2406,10 +2377,10 @@ func TestExecuteOneShotRejectionCapturesAnnouncedLimitForRelaxedRetry(t *testing
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2460,10 +2431,10 @@ func TestExecuteBatchedInLoopRejectionCapturesAnnouncedLimit(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2509,7 +2480,7 @@ func TestExecuteBatchedReportsBatchingWhenCheckpointPlanningFails(t *testing.T) 
 
 	result, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return nil, errors.New("commit graph fetch exploded")
 			},
 		},
@@ -2565,10 +2536,10 @@ func TestExecuteBatchedDivisibleCheckpointKeepsTheSmallBudget(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2620,10 +2591,10 @@ func TestExecuteBatchedEscalatesWhenBudgetEqualsAnnouncedLimit(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2664,10 +2635,10 @@ func TestExecuteBatchedObservedCutoffBlocksAnnouncedEscalation(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2727,10 +2698,10 @@ func TestExecuteBatchedIndivisibleSpanIsNotRePushedWhileLaterGapsSplit(t *testin
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2780,10 +2751,10 @@ func TestExecuteBatchedDeadlineDoesNotDisableEscalation(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -2885,10 +2856,10 @@ func TestExecuteBatchedPreFlightDoesNotResplitAnIndivisibleSpan(t *testing.T) {
 	// The outcome is irrelevant here; the fetch count is the assertion.
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				fetches++
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
@@ -2966,10 +2937,10 @@ func TestExecuteBatchedObservedCutoffBlocksConfiguredFallback(t *testing.T) {
 
 	_, err := Execute(context.Background(), Params{
 		SourceService: fakeBootstrapSource{
-			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ gitproto.DesiredRef, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+			fetchCommitParents: func(_ context.Context, _ gitproto.Conn, _ []plumbing.Hash, _ []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 				return parents, nil
 			},
-			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			fetchPack: func(_ context.Context, _ gitproto.Conn, _ map[plumbing.ReferenceName]gitproto.DesiredRef, _ []plumbing.Hash) (io.ReadCloser, error) {
 				return io.NopCloser(bytes.NewReader(body)), nil
 			},
 		},
@@ -3047,10 +3018,10 @@ func TestObservedCutoffBlocksFallbackRegardlessOfBudgetMovement(t *testing.T) {
 				TargetMaxPack: budget, FallbackMaxPackBytes: budget * 4,
 				DesiredRefs: desired, TargetRefs: map[plumbing.ReferenceName]plumbing.Hash{},
 				SourceService: fakeBootstrapSource{
-					fetchCommitParents: func(context.Context, gitproto.Conn, gitproto.DesiredRef, []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
+					fetchCommitParents: func(context.Context, gitproto.Conn, []plumbing.Hash, []plumbing.Hash) (map[plumbing.Hash][]plumbing.Hash, error) {
 						return parents, nil
 					},
-					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+					fetchPack: func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 						fetches++
 						if fetches == 1 {
 							// Model a target cut racing a source-read error: bytes have flowed,
@@ -3145,7 +3116,7 @@ func TestCustomPusherCloseFailureDoesNotAdvanceCheckpoint(t *testing.T) {
 			if !ok {
 				t.Fatal("expected fixture source")
 			}
-			source.fetchPack = func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, map[plumbing.ReferenceName]plumbing.Hash) (io.ReadCloser, error) {
+			source.fetchPack = func(context.Context, gitproto.Conn, map[plumbing.ReferenceName]gitproto.DesiredRef, []plumbing.Hash) (io.ReadCloser, error) {
 				return src, nil
 			}
 			p.SourceService = source

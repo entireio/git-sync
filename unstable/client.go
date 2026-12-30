@@ -1,6 +1,7 @@
 package unstable
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,11 @@ import (
 
 const DefaultMaterializedMaxObjects = syncer.DefaultMaterializedMaxObjects
 
+// RecommendedMaxHaves is the cap to give AdvancedOptions.MaxHaves or
+// gitsync.SyncPolicy.MaxHaves when one is wanted. It is the limit git fetch
+// uses.
+const RecommendedMaxHaves = syncer.RecommendedMaxHaves
+
 type (
 	Result      = syncer.Result
 	ProbeResult = syncer.ProbeResult
@@ -22,19 +28,36 @@ type (
 	RefInfo     = syncer.RefInfo
 	Stats       = syncer.Stats
 	Measurement = syncer.Measurement
+	// PlanningStats is Result.Planning.
+	PlanningStats = syncer.PlanningStats
+	// ProgressKind and ProgressEvent are what Options.OnProgress receives.
+	ProgressKind  = syncer.ProgressKind
+	ProgressEvent = syncer.ProgressEvent
+)
+
+const (
+	ProgressTempRefAdvanced = syncer.ProgressTempRefAdvanced
+	ProgressRefCreated      = syncer.ProgressRefCreated
 )
 
 type Options struct {
 	HTTPClient *http.Client
 	Auth       gitsync.AuthProvider
-	// BootstrapLogger receives structured checkpoint diagnostics. Nil disables them.
+	// BootstrapLogger receives structured checkpoint, GitHub size-lookup and
+	// bootstrap planning diagnostics. Nil disables them.
 	BootstrapLogger *slog.Logger
+	// OnProgress, when non-nil, is called each time a bootstrap landed
+	// something on the target. Same contract as gitsync.Options.OnProgress:
+	// bootstrap only, synchronous, must return quickly and must not call back
+	// into the Client.
+	OnProgress func(ProgressEvent)
 }
 
 type Client struct {
 	httpClient      *http.Client
 	auth            gitsync.AuthProvider
 	bootstrapLogger *slog.Logger
+	onProgress      func(ProgressEvent)
 }
 
 type AdvancedOptions struct {
@@ -50,6 +73,10 @@ type AdvancedOptions struct {
 	TargetMaxRefUpdates           int    `json:"targetMaxRefUpdates"`
 	MaterializedMaxObjects        int    `json:"materializedMaxObjects"`
 	BootstrapStrategy             string `json:"bootstrapStrategy,omitempty"`
+	// MaxHaves caps the haves each fetch offers the source. Zero, the
+	// default, offers every target tip. See gitsync.SyncPolicy.MaxHaves for
+	// the trade. A sync request that leaves it zero uses its Policy.MaxHaves.
+	MaxHaves int `json:"maxHaves,omitempty"`
 }
 
 // BootstrapStrategy values accepted by AdvancedOptions.BootstrapStrategy.
@@ -121,7 +148,7 @@ type FetchRequest struct {
 }
 
 func New(opts Options) *Client {
-	return &Client{httpClient: opts.HTTPClient, auth: opts.Auth, bootstrapLogger: opts.BootstrapLogger}
+	return &Client{httpClient: opts.HTTPClient, auth: opts.Auth, bootstrapLogger: opts.BootstrapLogger, onProgress: opts.OnProgress}
 }
 
 func (c *Client) Probe(ctx context.Context, req ProbeRequest) (ProbeResult, error) {
@@ -279,6 +306,7 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest) (syncer.C
 		ExcludeRefPrefixes:            append([]string(nil), req.Scope.ExcludeRefPrefixes...),
 		ExcludeRefs:                   append([]string(nil), req.Scope.ExcludeRefs...),
 		IncludeRefPrefixes:            append([]string(nil), req.Scope.IncludeRefPrefixes...),
+		IndependentHistoryRefPrefixes: append([]string(nil), req.Scope.IndependentHistoryRefPrefixes...),
 		IncludeTags:                   req.Policy.IncludeTags,
 		DryRun:                        req.DryRun,
 		ShowStats:                     req.Options.CollectStats,
@@ -289,6 +317,11 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest) (syncer.C
 		ForceBlind:                    req.Policy.ForceBlind,
 		Prune:                         req.Policy.Prune,
 		BestEffort:                    req.Policy.BestEffort,
+		Atomic:                        req.Policy.Atomic,
+		RetranslateTags:               req.Policy.RetranslateTags,
+		TrustOriginNotes:              req.Policy.TrustOriginNotes,
+		CopyCommitHeaders:             req.Policy.CopyCommitHeaders,
+		TranslateCommitHeaders:        req.Policy.TranslateCommitHeaders,
 		AllowEmptySource:              req.Policy.AllowEmptySource,
 		AllowEmptyScope:               req.Policy.AllowEmptyScope,
 		SourceAssertedEmpty:           req.Policy.SourceAssertedEmpty,
@@ -297,9 +330,11 @@ func (c *Client) buildSyncConfig(ctx context.Context, req SyncRequest) (syncer.C
 		TargetMaxPackBytes:            req.Options.TargetMaxPackBytes,
 		BootstrapFallbackMaxPackBytes: req.Options.BootstrapFallbackMaxPackBytes,
 		BootstrapLogger:               c.bootstrapLogger,
+		OnProgress:                    c.onProgress,
 		TargetMaxRefUpdates:           req.Options.TargetMaxRefUpdates,
 		MaterializedMaxObjects:        maxObjects,
 		ProtocolMode:                  string(req.Policy.Protocol),
+		MaxHaves:                      cmp.Or(req.Options.MaxHaves, req.Policy.MaxHaves),
 		Verbose:                       req.Options.Verbose,
 		BootstrapStrategy:             req.Options.BootstrapStrategy,
 	}, nil
@@ -324,6 +359,7 @@ func (c *Client) buildBootstrapConfig(ctx context.Context, req BootstrapRequest)
 		ExcludeRefPrefixes:            append([]string(nil), req.Scope.ExcludeRefPrefixes...),
 		ExcludeRefs:                   append([]string(nil), req.Scope.ExcludeRefs...),
 		IncludeRefPrefixes:            append([]string(nil), req.Scope.IncludeRefPrefixes...),
+		IndependentHistoryRefPrefixes: append([]string(nil), req.Scope.IndependentHistoryRefPrefixes...),
 		IncludeTags:                   req.IncludeTags,
 		BestEffort:                    req.BestEffort,
 		ShowStats:                     req.Options.CollectStats,
@@ -333,8 +369,10 @@ func (c *Client) buildBootstrapConfig(ctx context.Context, req BootstrapRequest)
 		TargetMaxPackBytes:            req.Options.TargetMaxPackBytes,
 		BootstrapFallbackMaxPackBytes: req.Options.BootstrapFallbackMaxPackBytes,
 		BootstrapLogger:               c.bootstrapLogger,
+		OnProgress:                    c.onProgress,
 		TargetMaxRefUpdates:           req.Options.TargetMaxRefUpdates,
 		ProtocolMode:                  string(req.Protocol),
+		MaxHaves:                      req.Options.MaxHaves,
 		Verbose:                       req.Options.Verbose,
 		BootstrapStrategy:             req.Options.BootstrapStrategy,
 	}, nil
@@ -346,20 +384,22 @@ func (c *Client) buildFetchConfig(ctx context.Context, req FetchRequest) (syncer
 		return syncer.Config{}, err
 	}
 	return syncer.Config{
-		Source:             source,
-		HTTPClient:         c.httpClient,
-		Branches:           append([]string(nil), req.Scope.Branches...),
-		Mappings:           validationMappings(req.Scope.Mappings),
-		AllRefs:            req.Scope.AllRefs,
-		ExcludeRefPrefixes: append([]string(nil), req.Scope.ExcludeRefPrefixes...),
-		ExcludeRefs:        append([]string(nil), req.Scope.ExcludeRefs...),
-		IncludeRefPrefixes: append([]string(nil), req.Scope.IncludeRefPrefixes...),
-		IncludeTags:        req.IncludeTags,
-		ShowStats:          req.Options.CollectStats,
-		MeasureMemory:      req.Options.MeasureMemory,
-		Progress:           req.Options.Progress,
-		ProtocolMode:       string(req.Protocol),
-		Verbose:            req.Options.Verbose,
+		Source:                        source,
+		HTTPClient:                    c.httpClient,
+		Branches:                      append([]string(nil), req.Scope.Branches...),
+		Mappings:                      validationMappings(req.Scope.Mappings),
+		AllRefs:                       req.Scope.AllRefs,
+		ExcludeRefPrefixes:            append([]string(nil), req.Scope.ExcludeRefPrefixes...),
+		ExcludeRefs:                   append([]string(nil), req.Scope.ExcludeRefs...),
+		IncludeRefPrefixes:            append([]string(nil), req.Scope.IncludeRefPrefixes...),
+		IndependentHistoryRefPrefixes: append([]string(nil), req.Scope.IndependentHistoryRefPrefixes...),
+		IncludeTags:                   req.IncludeTags,
+		ShowStats:                     req.Options.CollectStats,
+		MeasureMemory:                 req.Options.MeasureMemory,
+		Progress:                      req.Options.Progress,
+		ProtocolMode:                  string(req.Protocol),
+		MaxHaves:                      req.Options.MaxHaves,
+		Verbose:                       req.Options.Verbose,
 		// Was silently dropped: AdvancedOptions carries the field, so a caller
 		// setting it had no way to tell it was being ignored. It is the only
 		// way to bound a fetch, since the fetch path applies no default.

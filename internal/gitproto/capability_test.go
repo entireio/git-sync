@@ -1,9 +1,11 @@
 package gitproto
 
 import (
+	"slices"
 	"testing"
 
 	"entire.io/entire/git-sync/internal/useragent"
+	formatcfg "github.com/go-git/go-git/v6/plumbing/format/config"
 	"github.com/go-git/go-git/v6/plumbing/protocol/capability"
 )
 
@@ -199,11 +201,11 @@ func TestRequestCapabilities(t *testing.T) {
 		},
 	}
 	got := caps.RequestCapabilities()
-	if len(got) != 1 {
-		t.Fatalf("RequestCapabilities() returned %d items, want 1", len(got))
+	if keys := got.All(); !slices.Equal(keys, []string{"agent"}) {
+		t.Fatalf("RequestCapabilities() = %q, want only agent", keys)
 	}
-	if got[0] != "agent="+useragent.GoGit() {
-		t.Errorf("RequestCapabilities()[0] = %q, want %q", got[0], "agent="+useragent.GoGit())
+	if values := got.Get(capability.Agent); !slices.Equal(values, []string{useragent.GoGit()}) {
+		t.Errorf("RequestCapabilities() agent = %q, want %q", values, useragent.GoGit())
 	}
 
 	// Without agent, RequestCapabilities should return empty.
@@ -214,7 +216,37 @@ func TestRequestCapabilities(t *testing.T) {
 		},
 	}
 	got = capsNoAgent.RequestCapabilities()
-	if len(got) != 0 {
-		t.Errorf("RequestCapabilities() without agent returned %d items, want 0", len(got))
+	if !got.IsEmpty() {
+		t.Errorf("RequestCapabilities() without agent = %q, want none", got.All())
+	}
+}
+
+// A sha256 server rejects any v2 command whose request omits object-format,
+// so the advertised value must be echoed back; a server that advertises none
+// must not be sent one.
+func TestRequestCapabilitiesEchoesObjectFormat(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		caps   map[string]string
+		want   []string
+		format formatcfg.ObjectFormat
+	}{
+		{name: "sha256", caps: map[string]string{"object-format": "sha256"}, want: []string{"sha256"}, format: formatcfg.SHA256},
+		{name: "sha1", caps: map[string]string{"object-format": "sha1"}, want: []string{"sha1"}, format: formatcfg.SHA1},
+		{name: "not advertised", caps: map[string]string{"ls-refs": ""}, want: nil, format: formatcfg.UnsetObjectFormat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caps := &V2Capabilities{Caps: tc.caps}
+			req := caps.RequestCapabilities()
+			if got := req.Get(capability.ObjectFormat); !slices.Equal(got, tc.want) {
+				t.Errorf("RequestCapabilities() object-format = %q, want %q", got, tc.want)
+			}
+			if tc.want == nil && !req.IsEmpty() {
+				t.Errorf("RequestCapabilities() = %q, want none", req.All())
+			}
+			if got := caps.ObjectFormat(); got != tc.format {
+				t.Errorf("ObjectFormat() = %q, want %q", got, tc.format)
+			}
+		})
 	}
 }

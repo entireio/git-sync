@@ -65,24 +65,3 @@ func BenchmarkDecodeV2Capabilities(b *testing.B) {
 		}
 	}
 }
-
-func BenchmarkEncodeCommand(b *testing.B) {
-	// Build a fetch command with 50 wants.
-	capArgs := []string{"agent=git-sync/bench"}
-	cmdArgs := make([]string, 0, 52)
-	cmdArgs = append(cmdArgs, "ofs-delta", "no-progress")
-	for i := range 50 {
-		cmdArgs = append(cmdArgs, fmt.Sprintf("want %040x", i+1))
-	}
-
-	b.ResetTimer()
-	for range b.N {
-		data, err := EncodeCommand("fetch", capArgs, cmdArgs)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if len(data) == 0 {
-			b.Fatal("empty encoded command")
-		}
-	}
-}
