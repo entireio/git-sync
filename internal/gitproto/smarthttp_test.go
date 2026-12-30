@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -563,6 +564,49 @@ func TestRequestInfoRefs_FlagOffPOSTRedirectToADifferentHostIsStillRefused(t *te
 	}
 	if otherGotPOST {
 		t.Error("POST must not reach a host other than the one /info/refs resolved, without the flag")
+	}
+}
+
+// Go resends a POST as a GET without its body on a 301, 302 or 303, so those
+// stay refused even to the host /info/refs reached.
+func TestRequestInfoRefs_FlagOffPOSTRedirectThatDropsTheBodyIsRefused(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			var nodeGotRPC bool
+			node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/git-upload-pack") {
+					nodeGotRPC = true
+					return
+				}
+				w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+				if _, err := w.Write([]byte("001e# service=git-upload-pack\n0000")); err != nil {
+					t.Errorf("node write: %v", err)
+				}
+			}))
+			defer node.Close()
+			entry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, node.URL+r.URL.String(), status)
+			}))
+			defer entry.Close()
+
+			ep, err := transport.ParseURL(entry.URL + "/repo.git")
+			if err != nil {
+				t.Fatalf("parse endpoint: %v", err)
+			}
+			conn := NewHTTPConn(ep, "test", nil, http.DefaultTransport)
+			if _, err := RequestInfoRefs(t.Context(), conn, transport.UploadPackService, ""); err != nil {
+				t.Fatalf("RequestInfoRefs: %v", err)
+			}
+
+			_, err = PostRPC(t.Context(), conn, transport.UploadPackService, []byte("0000"), false, "phase")
+			var refused *PostRedirectError
+			if !errors.As(err, &refused) {
+				t.Errorf("PostRPC error = %v, want a *PostRedirectError", err)
+			}
+			if nodeGotRPC {
+				t.Error("the RPC must not reach the redirect target without its body")
+			}
+		})
 	}
 }
 
@@ -2057,13 +2101,13 @@ func TestGuardRedirectsPostBehavior(t *testing.T) {
 	}
 }
 
-// TestPostRPC_RefusedRedirectErrorNamesLocationAndFlags exercises the real
+// TestPostRPC_RefusedRedirectErrorNamesLocationAndSide exercises the real
 // PostRPC -> httpError path (TestGuardRedirectsPostBehavior above calls
 // conn.HTTP.Do directly and never reaches httpError), so this is the only
 // test that would catch httpError's message regressing. PR #122 review:
 // the caller previously only got "http 307: <url>", with no indication a
 // redirect was involved or how to allow it.
-func TestPostRPC_RefusedRedirectErrorNamesLocationAndFlags(t *testing.T) {
+func TestPostRPC_RefusedRedirectErrorNamesLocationAndSide(t *testing.T) {
 	const location = "https://replica.example/repo.git/git-upload-pack"
 	conn := newTestConn(t, roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		res := &http.Response{
@@ -2087,8 +2131,15 @@ func TestPostRPC_RefusedRedirectErrorNamesLocationAndFlags(t *testing.T) {
 	if !strings.Contains(err.Error(), location) {
 		t.Errorf("error must name the Location the server redirected to, got %q", err)
 	}
-	if !strings.Contains(err.Error(), "--source-follow-info-refs-redirect") || !strings.Contains(err.Error(), "--target-follow-info-refs-redirect") {
-		t.Errorf("error must hint both flags that would allow the redirect, got %q", err)
+	var refused *PostRedirectError
+	if !errors.As(err, &refused) {
+		t.Fatalf("error must be a *PostRedirectError, got %T", err)
+	}
+	if refused.Side != conn.Label {
+		t.Errorf("Side = %q, want %q", refused.Side, conn.Label)
+	}
+	if strings.Contains(err.Error(), "--") {
+		t.Errorf("error must not name CLI flags, got %q", err)
 	}
 }
 
@@ -2124,33 +2175,35 @@ func TestPostRPC_RefusedRedirectErrorRedactsCredentialsInLocation(t *testing.T) 
 	}
 }
 
-// TestHTTPError_HintOnlyShownWhenOurGuardBlocked guards Soph's other review
-// point: the --follow-info-refs-redirect hint must not appear for a 3xx that
-// reached httpError some other way, e.g. a caller-supplied CheckRedirect
-// refusing the /info/refs GET for its own reasons — turning the flag on
-// wouldn't change that outcome.
-func TestHTTPError_HintOnlyShownWhenOurGuardBlocked(t *testing.T) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "https://example.com/repo.git/info/refs", nil)
+// A 3xx that surfaces for another reason, here the caller's own CheckRedirect
+// refusing the /info/refs GET, is not a refused POST redirect, even after the
+// auth probe on the same connection had one refused.
+func TestRequestInfoRefs_CallerRefusedRedirectIsNotAPostRedirectError(t *testing.T) {
+	entry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://replica.example"+r.URL.String(), http.StatusTemporaryRedirect)
+	}))
+	defer entry.Close()
+	ep, err := transport.ParseURL(entry.URL + "/repo.git")
 	if err != nil {
-		t.Fatalf("NewRequestWithContext: %v", err)
+		t.Fatalf("parse endpoint: %v", err)
 	}
-	res := &http.Response{
-		StatusCode: http.StatusTemporaryRedirect,
-		Request:    req,
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader("")),
-	}
-	res.Header.Set("Location", "https://replica.example/repo.git/info/refs")
+	conn := NewHTTPConnWithClient(ep, "target", nil, &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	})
+	conn.CredentialHelper = &fakeCredentialHelper{}
 
-	conn := &HTTPConn{EndpointURL: req.URL}
-	// redirectGuardBlocked intentionally left false: this 3xx did not come
-	// from guardRedirects refusing a POST.
-	gotErr := conn.httpError(res)
-	if gotErr == nil {
+	conn.EnsureAuthForService(t.Context(), transport.ReceivePackService)
+	if conn.refusedRedirect == nil {
+		t.Fatal("the auth probe's redirect should have been refused")
+	}
+
+	_, err = RequestInfoRefs(t.Context(), conn, transport.ReceivePackService, "")
+	if err == nil {
 		t.Fatal("expected an error for the 3xx status")
 	}
-	if strings.Contains(gotErr.Error(), "follow-info-refs-redirect") {
-		t.Errorf("hint must not appear when our guard did not block this response, got %q", gotErr)
+	var refused *PostRedirectError
+	if errors.As(err, &refused) {
+		t.Errorf("got a *PostRedirectError for a refused GET: %v", err)
 	}
 }
 

@@ -49,6 +49,12 @@ var ErrUnsupportedObjectFormat = gitproto.ErrUnsupportedObjectFormat
 // target-ref moves also satisfy errors.Is(err, ErrTargetRefMoved).
 type RefRejectedError = gitproto.RefRejectedError
 
+// PostRedirectError is returned (wrapped) when an endpoint redirected an RPC
+// POST and the redirect was refused, reachable with errors.As. Side is "source"
+// or "target". Setting Endpoint.FollowInfoRefsRedirect on that endpoint allows
+// such redirects.
+type PostRedirectError = gitproto.PostRedirectError
+
 // ErrNoRefsSelected is returned (wrapped) by Replicate under
 // SyncPolicy.AllowEmptySource when the source advertises refs but
 // RefScope.ExcludeRefPrefixes / ExcludeRefs subtracted all of them. The source

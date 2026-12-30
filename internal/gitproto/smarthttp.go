@@ -37,21 +37,28 @@ var diagnosticHeaders = []string{
 	"Content-Type",
 }
 
+// PostRedirectError reports a redirect of an RPC POST that was refused because
+// FollowInfoRefsRedirect is off. Re-exported publicly as
+// gitsync.PostRedirectError.
+type PostRedirectError struct {
+	Side string // the connection that was redirected: "source" or "target"
+
+	msg string
+}
+
+func (e *PostRedirectError) Error() string {
+	if e.msg == "" {
+		return e.Side + " redirected a POST, which was refused"
+	}
+	return e.msg
+}
+
 // httpError checks an HTTP response status and returns an error for non-2xx
-// responses.
-//
-// The --follow-info-refs-redirect hint is shown only when redirectGuardBlocked
-// is set — i.e. only for the 3xx that this connection's own POST-redirect
-// guard produced (see guardRedirects). A 3xx can reach here some other way,
-// e.g. a caller-supplied CheckRedirect refusing the /info/refs GET for its
-// own reasons; the flag wouldn't change that outcome, so it gets the ordinary
-// non-2xx handling below instead, diagnostic headers and all.
+// responses: a *PostRedirectError when guardRedirects refused the redirect.
 func (c *HTTPConn) httpError(res *http.Response) error {
 	if res.StatusCode >= http.StatusOK && res.StatusCode < http.StatusMultipleChoices {
 		return nil
 	}
-	guardBlocked := c.redirectGuardBlocked
-	c.redirectGuardBlocked = false
 	var reason string
 	if res.Body != nil {
 		limited := io.LimitReader(res.Body, maxHTTPErrorBody+1)
@@ -75,25 +82,16 @@ func (c *HTTPConn) httpError(res *http.Response) error {
 	// leaving a token in the username position (https://<token>@host/...) in
 	// the clear — the form GitHub App and PAT URLs normally take.
 	loc := redact.Endpoint(res.Request.URL)
-	if guardBlocked {
-		if location := res.Header.Get("Location"); location != "" {
-			// Location is server-controlled and, like the body and
-			// diagnostic headers above, can carry control characters or
-			// embed credentials (https://user:token@host/...), so it gets
-			// the same redaction rather than going into the error as-is.
-			// It's resolved against the request URL first since a server
-			// may send a relative Location.
-			locHint := sanitize.Text(location)
-			if target, err := res.Request.URL.Parse(location); err == nil {
-				locHint = redact.Endpoint(target)
-			}
-			hint := fmt.Sprintf("server redirected to %s — use --source-follow-info-refs-redirect or --target-follow-info-refs-redirect to follow a POST redirect to a different host",
-				locHint)
-			if len(diag) > 0 {
-				return fmt.Errorf("http %d: %s [%s] %s", res.StatusCode, loc, strings.Join(diag, ", "), hint)
-			}
-			return fmt.Errorf("http %d: %s %s", res.StatusCode, loc, hint)
+	if res == c.refusedRedirect {
+		// Location is server-controlled, so it is redacted like the URL above.
+		// It parsed once already for guardRedirects to run.
+		target, _ := res.Location() //nolint:errcheck // redact.Endpoint handles nil
+		reason = "refused to follow the redirect of a POST to " + sanitize.Text(redact.Endpoint(target))
+		msg := fmt.Sprintf("http %d: %s %s", res.StatusCode, loc, reason)
+		if len(diag) > 0 {
+			msg = fmt.Sprintf("http %d: %s [%s] %s", res.StatusCode, loc, strings.Join(diag, ", "), reason)
 		}
+		return &PostRedirectError{Side: c.Label, msg: msg}
 	}
 	if len(diag) > 0 {
 		return fmt.Errorf("http %d: %s [%s] %s", res.StatusCode, loc, strings.Join(diag, ", "), reason)
@@ -272,8 +270,8 @@ type HTTPConn struct {
 	//     PostRPC* redirects are gated — see below), but the endpoint is
 	//     never adopted for later calls.
 	//   - POST (/git-upload-pack, /git-receive-pack): when false (the
-	//     default), a POST redirect is refused unless it lands on the same
-	//     host /info/refs's own redirect already reached (infoRefsRedirectHost)
+	//     default), a POST redirect is refused unless it is a 307 or 308 to
+	//     the host /info/refs's own redirect already reached (infoRefsRedirectHost)
 	//     — guardRedirects returns the 3xx to the caller for anywhere else,
 	//     instead of following it, matching vanilla git's
 	//     http.followRedirects=initial, which auto-follows the GET and then
@@ -357,13 +355,10 @@ type HTTPConn struct {
 	// Scheme/Host are meaningful here — there is no path/userinfo to carry.
 	infoRefsRedirectHost *url.URL
 
-	// redirectGuardBlocked is set by guardRedirects immediately before it
-	// refuses a POST redirect, and consumed (read-and-reset) by the next
-	// httpError call. It is how httpError tells "our guard produced this
-	// 3xx" apart from any other way a 3xx reached it, so the
-	// --follow-info-refs-redirect hint only shows when turning the flag on
-	// would actually change the outcome.
-	redirectGuardBlocked bool
+	// refusedRedirect is the last 3xx response guardRedirects refused to
+	// follow. httpError compares against it to tell that refusal from a 3xx
+	// that surfaced for another reason, such as the caller's CheckRedirect.
+	refusedRedirect *http.Response
 }
 
 // requestURL returns the URL outgoing requests should build from on this
@@ -520,9 +515,12 @@ func guardRedirects(conn *HTTPConn, client *http.Client) *http.Client {
 		// follows that case — it resolves the real host via /info/refs and
 		// sends the POSTs there directly. A redirect anywhere else is still
 		// refused unless the flag is set.
+		//
+		// Even to that host, a redirect that turned the POST into a GET is
+		// refused: it would reach the RPC endpoint without its body.
 		if len(via) > 0 && via[0].Method == http.MethodPost && !conn.FollowInfoRefsRedirect {
-			if !sameSite(conn.infoRefsRedirectHost, req.URL) {
-				conn.redirectGuardBlocked = true
+			if req.Method != http.MethodPost || !sameSite(conn.infoRefsRedirectHost, req.URL) {
+				conn.refusedRedirect = req.Response
 				return http.ErrUseLastResponse
 			}
 		}

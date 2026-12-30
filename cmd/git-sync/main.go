@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	gitsync "entire.io/entire/git-sync"
 	"entire.io/entire/git-sync/cmd/git-sync/internal/versioninfo"
 	"entire.io/entire/git-sync/internal/useragent"
 	"github.com/spf13/cobra"
@@ -33,7 +34,7 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	rootCmd := newRootCmd()
 	rootCmd.SetArgs(args)
-	err := rootCmd.ExecuteContext(ctx)
+	cmd, err := rootCmd.ExecuteContextC(ctx)
 	if err == nil {
 		return nil
 	}
@@ -51,8 +52,23 @@ func run(ctx context.Context, args []string) error {
 		showUsage(target, err)
 		return errSilent
 	}
-	//nolint:wrapcheck // cobra surfaces errors that are already user-facing (RunE-prefixed or cobra arg validation); main prints them with an "error:" prefix
-	return err
+	// cobra surfaces errors that are already user-facing (RunE-prefixed or
+	// cobra arg validation); main prints them with an "error:" prefix.
+	return withRedirectHint(cmd, err)
+}
+
+// withRedirectHint names the flag that allows a refused POST redirect, when
+// cmd has one for the side that was redirected.
+func withRedirectHint(cmd *cobra.Command, err error) error {
+	var refused *gitsync.PostRedirectError
+	if !errors.As(err, &refused) {
+		return err
+	}
+	flag := refused.Side + "-follow-info-refs-redirect"
+	if cmd.Flags().Lookup(flag) == nil {
+		return err
+	}
+	return fmt.Errorf("%w (pass --%s to follow it)", err, flag)
 }
 
 // errSilent signals that main should exit non-zero without re-printing the
