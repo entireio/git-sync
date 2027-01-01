@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	gitsync "entire.io/entire/git-sync"
 	"entire.io/entire/git-sync/internal/auth"
 	"entire.io/entire/git-sync/internal/syncertest"
 	"entire.io/entire/git-sync/unstable"
@@ -668,6 +669,48 @@ func TestRun_Fetch_SourceFollowInfoRefsRedirectFlag(t *testing.T) {
 	}
 	if got, ok := result["fetchedObjects"].(float64); !ok || got == 0 {
 		t.Fatalf("expected fetched objects from redirected source, got %#v", result["fetchedObjects"])
+	}
+}
+
+func TestRun_RefusedPostRedirectNamesTheSourceFlag(t *testing.T) {
+	sourceRepo, sourceFS := newSourceRepo(t)
+	makeCommits(t, sourceRepo, sourceFS, 1)
+	sourceServer := newSmartHTTPRepoServer(t, sourceRepo)
+	defer sourceServer.Close()
+	entry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.Redirect(w, r, "https://replica.example"+r.URL.Path, http.StatusTemporaryRedirect)
+			return
+		}
+		sourceServer.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer entry.Close()
+
+	_, err := captureStdout(func() error {
+		return run(context.Background(), []string{"fetch", "--branch", testBranch, entry.URL + sourceServer.repoPath})
+	})
+	if err == nil {
+		t.Fatal("expected the redirected POST to be refused")
+	}
+	if !strings.Contains(err.Error(), "--source-follow-info-refs-redirect") {
+		t.Errorf("error must name the source flag, got %q", err)
+	}
+	if strings.Contains(err.Error(), "--target-follow-info-refs-redirect") {
+		t.Errorf("error must not name the target flag, got %q", err)
+	}
+}
+
+func TestWithRedirectHint_OnlyNamesFlagsTheCommandHas(t *testing.T) {
+	refused := fmt.Errorf("push: %w", &gitsync.PostRedirectError{Side: "target"})
+	for name, want := range map[string]bool{"sync": true, "convert-sha256": false} {
+		cmd, _, err := newRootCmd().Find([]string{name})
+		if err != nil {
+			t.Fatalf("find %s: %v", name, err)
+		}
+		got := withRedirectHint(cmd, refused)
+		if strings.Contains(got.Error(), "--target-follow-info-refs-redirect") != want {
+			t.Errorf("%s: hint shown = %v, want %v: %q", name, !want, want, got)
+		}
 	}
 }
 
